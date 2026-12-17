@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  go:
+    name: Go vet, staticcheck, race tests & build
+    runs-on: ubuntu-latest
+    env:
+      NATS_VERSION: v2.15.4
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install nats-server
+        run: |
+          mkdir -p bin
+          curl -fsSL "https://github.com/nats-io/nats-server/releases/download/${NATS_VERSION}/nats-server-${NATS_VERSION}-linux-amd64.tar.gz" \
+            | tar -xz --strip-components=1 -C bin "nats-server-${NATS_VERSION}-linux-amd64/nats-server"
+          ./bin/nats-server --version
+
+      - name: Install staticcheck
+        run: go install honnef.co/go/tools/cmd/staticcheck@latest
+
+      - name: Run Go checks and race tests
+        run: |
+          go vet ./...
+          staticcheck ./...
+          go test -race -count=1 ./...
+
+      - name: Build static Go binaries
+        run: make build-go
+
+  web:
+    name: Web Vitest & production build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  docker:
+    name: Docker Compose config & image build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config --quiet
+      - run: docker compose --profile demo build

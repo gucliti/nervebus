@@ -1,0 +1,17 @@
+jetstream/
+bin/nats-server
+bin/bus-bridge
+bin/sim
+bin/bus-runner
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+*.log
+.DS_Store
+.agents/
+auth.json
+.env
+.env.*
+*.pem
+*.key
+docs/adr/REVIEW*.md

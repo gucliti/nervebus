@@ -1,0 +1,14 @@
+.git
+.agents
+bin
+jetstream
+web/node_modules
+web/dist
+*.log
+*.jsonl
+*.tsbuildinfo
+auth.json
+.env
+.env.*
+*.pem
+*.key

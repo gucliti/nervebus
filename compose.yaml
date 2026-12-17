@@ -1,0 +1,72 @@
+services:
+  nats:
+    image: nats:2.15-alpine
+    command: ["-js", "-sd", "/data/jetstream"]
+    volumes:
+      - jetstream_data:/data/jetstream
+    networks:
+      - msgbus_net
+    restart: unless-stopped
+    stop_grace_period: 10s
+
+  bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: bridge
+    command:
+      - -addr=0.0.0.0:8081
+      - -nats=nats://nats:4222
+      - -auth-file=/etc/msgbus/auth.json
+      - -cors-origins=${MSGBUS_CORS_ORIGINS:-http://127.0.0.1:8080,http://localhost:8080}
+    volumes:
+      - ${MSGBUS_AUTH_FILE:-./auth.example.json}:/etc/msgbus/auth.json:ro
+    depends_on:
+      - nats
+    networks:
+      - msgbus_net
+    healthcheck:
+      test: ["CMD", "/bus-bridge", "-healthcheck", "-addr=127.0.0.1:8081"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    restart: unless-stopped
+    stop_grace_period: 10s
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    ports:
+      - "${MSGBUS_BIND:-127.0.0.1}:${MSGBUS_PORT:-8080}:80"
+    depends_on:
+      bridge:
+        condition: service_healthy
+    networks:
+      - msgbus_net
+    restart: unless-stopped
+    stop_grace_period: 5s
+
+  sim:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: sim
+    command:
+      - -nats=nats://nats:4222
+      - -interval=${SIM_INTERVAL:-4s}
+    depends_on:
+      bridge:
+        condition: service_healthy
+    networks:
+      - msgbus_net
+    restart: unless-stopped
+
+networks:
+  msgbus_net:
+    driver: bridge
+
+volumes:
+  jetstream_data:

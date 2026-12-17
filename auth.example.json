@@ -1,0 +1,23 @@
+[
+  {
+    "token": "tok-frontend-agent",
+    "name": "frontend-agent",
+    "team": "frontend-squad",
+    "allowed_workspaces": ["web_ui"],
+    "role": "agent"
+  },
+  {
+    "token": "tok-platform-agent",
+    "name": "platform-agent",
+    "team": "platform-team",
+    "allowed_workspaces": ["core_api"],
+    "role": "agent"
+  },
+  {
+    "token": "tok-board-operator",
+    "name": "human_ops",
+    "team": "frontend-squad",
+    "allowed_workspaces": ["*"],
+    "role": "operator"
+  }
+]

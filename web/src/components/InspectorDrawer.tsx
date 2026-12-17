@@ -1,0 +1,532 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Clock,
+  ExternalLink,
+  Filter,
+  Send,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import { BusState, Envelope } from '../types';
+import { postEvent } from '../api';
+import { ReviewQueue } from './ReviewQueue';
+
+const DRAWER_WIDTH_KEY = 'msgbus_drawer_width_v1';
+const DEFAULT_DRAWER_WIDTH = 460;
+const MIN_DRAWER_WIDTH = 320;
+const DEFAULT_DETAIL_HEIGHT = 280;
+const MIN_DETAIL_HEIGHT = 160;
+
+const KIND_BADGE: Record<string, string> = {
+  request: 'bg-sky-50 text-sky-700 border border-sky-200',
+  response: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
+  event: 'bg-slate-100 text-slate-700 border border-slate-200',
+  artifact: 'bg-purple-50 text-purple-700 border border-purple-200',
+};
+
+function saveDrawerWidth(width: number): void {
+  try {
+    window.localStorage.setItem(DRAWER_WIDTH_KEY, String(Math.round(width)));
+  } catch (err) {
+    console.warn('msgbus: failed to persist drawer width', err);
+  }
+}
+
+function loadDrawerWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(DRAWER_WIDTH_KEY);
+    const n = raw ? Number(raw) : NaN;
+    if (!Number.isNaN(n) && n >= MIN_DRAWER_WIDTH) {
+      return Math.min(n, Math.max(MIN_DRAWER_WIDTH, window.innerWidth - 280));
+    }
+  } catch (err) {
+    console.warn('msgbus: failed to load drawer width', err);
+  }
+  return DEFAULT_DRAWER_WIDTH;
+}
+
+function beginPointerResize(opts: {
+  axis: 'x' | 'y';
+  startCoord: number;
+  startSize: number;
+  min: number;
+  max: () => number;
+  setActive: (active: boolean) => void;
+  setSize: (size: number) => void;
+  onFinish?: () => void;
+}) {
+  const { axis, startCoord, startSize, min, max, setActive, setSize, onFinish } = opts;
+  setActive(true);
+  document.body.style.userSelect = 'none';
+  document.body.style.cursor = axis === 'x' ? 'col-resize' : 'row-resize';
+
+  const onMove = (ev: PointerEvent) => {
+    const coord = axis === 'x' ? ev.clientX : ev.clientY;
+    const next = Math.min(max(), Math.max(min, startSize + (startCoord - coord)));
+    setSize(next);
+  };
+
+  const onUp = () => {
+    setActive(false);
+    document.body.style.userSelect = '';
+    document.body.style.cursor = '';
+    onFinish?.();
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+  };
+
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+}
+
+function matchesEventFilter(
+  env: Envelope,
+  traceFilter: string,
+  onlyPending: boolean,
+  pendingCorrs: Map<string, Envelope>,
+  agentFilter: string | null,
+): boolean {
+  if (traceFilter && env.trace_id !== traceFilter) return false;
+  if (onlyPending && (!env.corr_id || !pendingCorrs.has(env.corr_id))) return false;
+  if (!agentFilter) return true;
+  if (agentFilter.startsWith('inbox/')) {
+    return env.to_team === agentFilter.slice('inbox/'.length);
+  }
+  const srcKey = `${env.ws}/${env.from}`;
+  const dstKey = env.to ? `${env.to_ws || env.ws}/${env.to}` : '';
+  return srcKey === agentFilter || dstKey === agentFilter;
+}
+
+interface EventListItemProps {
+  env: Envelope;
+  isSelected: boolean;
+  isPendingCorr: boolean;
+  onSelect: (id: string) => void;
+  onSelectTrace: (traceId: string) => void;
+}
+
+const EventListItem: React.FC<EventListItemProps> = ({
+  env,
+  isSelected,
+  isPendingCorr,
+  onSelect,
+  onSelectTrace,
+}) => (
+  <div
+    onClick={() => onSelect(env.id)}
+    className={`cursor-pointer p-3.5 text-sm transition ${
+      isSelected ? 'bg-sky-50/90' : 'hover:bg-slate-50'
+    }`}
+  >
+    <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+        <span
+          className={`rounded px-2 py-0.5 text-xs font-semibold uppercase ${
+            KIND_BADGE[env.kind] || 'bg-slate-100 text-slate-700'
+          }`}
+        >
+          {env.kind}
+        </span>
+        {env.state && (
+          <span className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800">
+            {env.state}
+          </span>
+        )}
+        {env.to_team && env.to_team !== env.team && (
+          <span className="rounded border border-purple-200 bg-purple-50 px-2 py-0.5 text-xs font-medium text-purple-700">
+            → {env.to_team}
+          </span>
+        )}
+        {isPendingCorr && (
+          <span className="rounded border border-amber-300 bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900">
+            pending
+          </span>
+        )}
+      </div>
+      <span className="shrink-0 font-mono text-xs text-slate-500">
+        {env.ts.slice(11, 19)}
+      </span>
+    </div>
+
+    <div className="mt-1.5 truncate font-mono text-sm font-semibold text-slate-900">
+      {env.from}
+      {env.to ? ` → ${env.to}` : ''}
+      <span className="ml-1.5 text-xs font-normal text-slate-500">({env.ws})</span>
+    </div>
+
+    {env.summary && (
+      <div className="mt-1 line-clamp-2 text-sm leading-snug text-slate-700">
+        {env.summary}
+      </div>
+    )}
+
+    {env.trace_id && (
+      <button
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectTrace(env.trace_id || '');
+        }}
+        className="mt-1.5 font-mono text-xs font-medium text-sky-600 hover:underline"
+      >
+        trace:{env.trace_id}
+      </button>
+    )}
+  </div>
+);
+
+interface EventDetailPaneProps {
+  event: Envelope;
+  height: number;
+  resizingV: boolean;
+  onStartResizeV: (e: React.PointerEvent) => void;
+  onClose: () => void;
+  operatorToken?: string;
+  onNotice: (msg: string) => void;
+}
+
+const EventDetailPane: React.FC<EventDetailPaneProps> = ({
+  event,
+  height,
+  resizingV,
+  onStartResizeV,
+  onClose,
+  operatorToken,
+  onNotice,
+}) => {
+  const [replyText, setReplyText] = useState('');
+  const [sending, setSending] = useState(false);
+
+  const handleSendReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!replyText.trim()) return;
+    setSending(true);
+    try {
+      const targetAgent = event.from === 'human' ? event.to || event.from : event.from;
+      await postEvent(
+        {
+          trace_id: event.trace_id,
+          corr_id: event.corr_id || event.id,
+          team: event.team || event.ws,
+          ws: event.ws,
+          from: 'human',
+          to: targetAgent,
+          kind: 'response',
+          summary: replyText.trim(),
+          payload: { reply_to: event.id, message: replyText.trim() },
+        },
+        operatorToken,
+      );
+      setReplyText('');
+      onNotice(`Sent L1 human reply to ${event.ws}/${targetAgent}`);
+    } catch (err) {
+      onNotice(`Reply failed: ${(err as Error).message}`);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div
+      style={{ height }}
+      className="relative flex shrink-0 flex-col border-t border-slate-200 bg-slate-50 p-3.5 text-sm"
+    >
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        title="Drag to resize detail pane"
+        onPointerDown={onStartResizeV}
+        className={`absolute inset-x-0 -top-1 z-20 flex h-2.5 cursor-row-resize items-center justify-center ${
+          resizingV ? 'bg-sky-500/20' : 'hover:bg-sky-500/10'
+        }`}
+      >
+        <div
+          className={`h-1 w-10 rounded-full transition ${
+            resizingV ? 'bg-sky-500' : 'bg-slate-300 hover:bg-sky-500'
+          }`}
+        />
+      </div>
+
+      <div className="flex shrink-0 items-center justify-between">
+        <span className="font-mono text-xs font-semibold text-sky-700">{event.id}</span>
+        <button onClick={onClose} className="text-slate-400 hover:text-slate-700">
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      {event.refs && event.refs.length > 0 && (
+        <div className="mt-2 shrink-0 space-y-1">
+          {event.refs.map((r, i) => (
+            <a
+              key={i}
+              href={r.uri}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-1.5 text-xs font-medium text-sky-700 hover:underline"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              {r.title || r.uri}
+            </a>
+          ))}
+        </div>
+      )}
+
+      <pre className="mt-2 min-h-0 flex-1 overflow-auto rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-xs leading-relaxed text-slate-800">
+        {JSON.stringify(event, null, 2)}
+      </pre>
+
+      <form onSubmit={handleSendReply} className="mt-2.5 shrink-0">
+        <div className="mb-1.5 text-xs text-slate-600">
+          L1 Reply / Unblock as <span className="font-semibold text-sky-700">human</span> →{' '}
+          <span className="font-mono font-semibold text-slate-900">
+            {event.ws}/{event.from}
+          </span>
+        </div>
+        <div className="flex gap-2">
+          <input
+            value={replyText}
+            onChange={(e) => setReplyText(e.target.value)}
+            placeholder="Type decision or reply..."
+            className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={sending || !replyText.trim()}
+            className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+          >
+            <Send className="h-3.5 w-3.5" />
+            Reply
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
+
+interface Props {
+  busState: BusState;
+  agentFilter: string | null;
+  onClearAgentFilter: () => void;
+  activeTab: 'events' | 'reviews';
+  onTabChange: (tab: 'events' | 'reviews') => void;
+  operatorToken?: string;
+  onNotice: (msg: string) => void;
+  onReviewsChanged: () => void;
+}
+
+export const InspectorDrawer: React.FC<Props> = ({
+  busState,
+  agentFilter,
+  onClearAgentFilter,
+  activeTab,
+  onTabChange,
+  operatorToken,
+  onNotice,
+  onReviewsChanged,
+}) => {
+  const [traceFilter, setTraceFilter] = useState('');
+  const [onlyPending, setOnlyPending] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const [drawerWidth, setDrawerWidth] = useState<number>(() => loadDrawerWidth());
+  const [resizingH, setResizingH] = useState(false);
+  const [detailHeight, setDetailHeight] = useState<number>(DEFAULT_DETAIL_HEIGHT);
+  const [resizingV, setResizingV] = useState(false);
+  const drawerWidthRef = useRef(drawerWidth);
+  drawerWidthRef.current = drawerWidth;
+
+  const startResizeHorizontal = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    beginPointerResize({
+      axis: 'x',
+      startCoord: e.clientX,
+      startSize: drawerWidthRef.current,
+      min: MIN_DRAWER_WIDTH,
+      max: () => Math.max(MIN_DRAWER_WIDTH, window.innerWidth - 280),
+      setActive: setResizingH,
+      setSize: setDrawerWidth,
+      onFinish: () => saveDrawerWidth(drawerWidthRef.current),
+    });
+  }, []);
+
+  const startResizeVertical = useCallback(
+    (e: React.PointerEvent) => {
+      e.preventDefault();
+      beginPointerResize({
+        axis: 'y',
+        startCoord: e.clientY,
+        startSize: detailHeight,
+        min: MIN_DETAIL_HEIGHT,
+        max: () => Math.max(MIN_DETAIL_HEIGHT, Math.floor(window.innerHeight * 0.65)),
+        setActive: setResizingV,
+        setSize: setDetailHeight,
+      });
+    },
+    [detailHeight],
+  );
+
+  useEffect(() => {
+    const onResize = () => {
+      const maxW = Math.max(MIN_DRAWER_WIDTH, window.innerWidth - 280);
+      setDrawerWidth((w) => Math.min(w, maxW));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const pendingReviewsCount = useMemo(
+    () => Array.from(busState.reviews.values()).filter((r) => r.status === 'pending').length,
+    [busState.reviews],
+  );
+
+  const visibleEvents = useMemo(() => {
+    const out: Envelope[] = [];
+    for (let i = busState.eventOrder.length - 1; i >= 0 && out.length < 150; i--) {
+      const env = busState.events.get(busState.eventOrder[i]);
+      if (env && matchesEventFilter(env, traceFilter, onlyPending, busState.pendingCorrs, agentFilter)) {
+        out.push(env);
+      }
+    }
+    return out;
+  }, [busState, traceFilter, onlyPending, agentFilter]);
+
+  const selectedEvent = selectedId ? busState.events.get(selectedId) ?? null : null;
+
+  return (
+    <aside
+      style={{ width: drawerWidth }}
+      className="relative flex h-full shrink-0 flex-col border-l border-slate-200 bg-white"
+    >
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        title="Drag to resize panel (double-click to reset)"
+        onPointerDown={startResizeHorizontal}
+        onDoubleClick={() => {
+          setDrawerWidth(DEFAULT_DRAWER_WIDTH);
+          saveDrawerWidth(DEFAULT_DRAWER_WIDTH);
+        }}
+        className={`group absolute inset-y-0 -left-1 z-20 flex w-2.5 cursor-col-resize items-center justify-center ${
+          resizingH ? 'bg-sky-500/20' : 'hover:bg-sky-500/10'
+        }`}
+      >
+        <div
+          className={`h-10 w-1 rounded-full transition ${
+            resizingH ? 'bg-sky-500' : 'bg-slate-300 group-hover:bg-sky-500'
+          }`}
+        />
+      </div>
+
+      <div className="flex border-b border-slate-200 bg-slate-50/70 text-sm font-medium">
+        <button
+          onClick={() => onTabChange('events')}
+          className={`flex-1 py-3 text-center transition ${
+            activeTab === 'events'
+              ? 'border-b-2 border-sky-600 bg-white text-sky-700'
+              : 'text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          Event Stream ({busState.events.size})
+        </button>
+        <button
+          onClick={() => onTabChange('reviews')}
+          className={`flex flex-1 items-center justify-center gap-1.5 py-3 text-center transition ${
+            activeTab === 'reviews'
+              ? 'border-b-2 border-purple-600 bg-white text-purple-700'
+              : 'text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <ShieldAlert className="h-4 w-4" />
+          L2 Review Gate
+          {pendingReviewsCount > 0 && (
+            <span className="rounded-full bg-purple-600 px-2 py-0.5 text-xs font-bold text-white">
+              {pendingReviewsCount}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {activeTab === 'reviews' ? (
+        <div className="flex-1 overflow-y-auto bg-white">
+          <ReviewQueue
+            reviews={Array.from(busState.reviews.values())}
+            operatorToken={operatorToken}
+            onNotice={onNotice}
+            onChanged={onReviewsChanged}
+          />
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-slate-50/50 p-3 text-sm">
+            <div className="flex flex-1 items-center gap-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
+              <Filter className="h-3.5 w-3.5 text-slate-400" />
+              <input
+                value={traceFilter}
+                onChange={(e) => setTraceFilter(e.target.value.trim())}
+                placeholder="Filter trace_id..."
+                className="w-full bg-transparent text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none"
+              />
+              {traceFilter && (
+                <button onClick={() => setTraceFilter('')}>
+                  <X className="h-3.5 w-3.5 text-slate-500" />
+                </button>
+              )}
+            </div>
+            <button
+              onClick={() => setOnlyPending((v) => !v)}
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+                onlyPending
+                  ? 'border-amber-400 bg-amber-50 text-amber-800'
+                  : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-100'
+              }`}
+              title="Show unacknowledged requests & cross-team artifacts"
+            >
+              <Clock className="h-3.5 w-3.5" />
+              Pending ({busState.pendingCorrs.size})
+            </button>
+            {agentFilter && (
+              <button
+                onClick={onClearAgentFilter}
+                className="flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-sky-700"
+              >
+                {agentFilter}
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex-1 divide-y divide-slate-200/80 overflow-y-auto bg-white">
+            {visibleEvents.map((env) => (
+              <EventListItem
+                key={env.id}
+                env={env}
+                isSelected={selectedId === env.id}
+                isPendingCorr={
+                  Boolean(env.corr_id && busState.pendingCorrs.get(env.corr_id)?.id === env.id)
+                }
+                onSelect={setSelectedId}
+                onSelectTrace={setTraceFilter}
+              />
+            ))}
+            {visibleEvents.length === 0 && (
+              <div className="p-6 text-center text-sm text-slate-400">
+                Waiting for events on /api/stream...
+              </div>
+            )}
+          </div>
+
+          {selectedEvent && (
+            <EventDetailPane
+              event={selectedEvent}
+              height={detailHeight}
+              resizingV={resizingV}
+              onStartResizeV={startResizeVertical}
+              onClose={() => setSelectedId(null)}
+              operatorToken={operatorToken}
+              onNotice={onNotice}
+            />
+          )}
+        </>
+      )}
+    </aside>
+  );
+};
