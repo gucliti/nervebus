@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gucliti/nervebus/internal/api"
 	"github.com/gucliti/nervebus/internal/bus"
 
 	"github.com/nats-io/nats.go"
@@ -94,21 +95,6 @@ func decodeAndValidateAckSubject(token string) (replySubject, consumerName strin
 	return subj, consumerName, nil
 }
 
-type inboxMessage struct {
-	Seq          uint64          `json:"seq"`
-	Subject      string          `json:"subject"`
-	NumDelivered uint64          `json:"num_delivered,omitempty"`
-	AckToken     string          `json:"ack_token,omitempty"`
-	Envelope     json.RawMessage `json:"envelope"`
-}
-
-func (s *Server) effectiveInboxAckWait() time.Duration {
-	if s.inboxAckWait > 0 {
-		return s.inboxAckWait
-	}
-	return inboxAckWait
-}
-
 func parseWaitParam(raw string) (time.Duration, error) {
 	if raw == "" {
 		return 0, nil
@@ -134,9 +120,10 @@ func parseWaitParam(raw string) (time.Duration, error) {
 }
 
 type inboxFetchOpts struct {
-	maxMsgs int
-	waitDur time.Duration
-	autoAck bool
+	maxMsgs    int
+	waitDur    time.Duration
+	autoAck    bool
+	deliverNew bool
 }
 
 func (s *Server) resolveInboxTarget(r *http.Request, principal *Principal) (consumerName, filterSubject string, status int, err error) {
@@ -176,8 +163,9 @@ func (s *Server) resolveInboxTarget(r *http.Request, principal *Principal) (cons
 func parseInboxFetchOpts(r *http.Request) (inboxFetchOpts, error) {
 	q := r.URL.Query()
 	opts := inboxFetchOpts{
-		maxMsgs: defaultInboxMax,
-		autoAck: q.Get("auto_ack") == "true" || q.Get("auto_ack") == "1",
+		maxMsgs:    defaultInboxMax,
+		autoAck:    q.Get("auto_ack") == "true" || q.Get("auto_ack") == "1",
+		deliverNew: q.Get("deliver_new") == "true" || q.Get("deliver_new") == "1",
 	}
 	if raw := q.Get("max"); raw != "" {
 		v, err := strconv.Atoi(raw)
@@ -257,10 +245,10 @@ func fetchInboxMessages(ctx context.Context, cons jetstream.Consumer, opts inbox
 	return msgs, nil
 }
 
-func encodeInboxMessages(rawMsgs []jetstream.Msg, autoAck bool) []inboxMessage {
-	out := make([]inboxMessage, 0, len(rawMsgs))
+func encodeInboxMessages(rawMsgs []jetstream.Msg, autoAck bool) []api.InboxItem {
+	out := make([]api.InboxItem, 0, len(rawMsgs))
 	for _, m := range rawMsgs {
-		seq, envBytes, valid := sanitizeForSSE(m, "")
+		seq, envBytes, valid := sanitizeStoredEnvelope(m, "")
 		if !valid {
 			_ = m.Term()
 			continue
@@ -269,7 +257,7 @@ func encodeInboxMessages(rawMsgs []jetstream.Msg, autoAck bool) []inboxMessage {
 		if meta, err := m.Metadata(); err == nil {
 			numDelivered = meta.NumDelivered
 		}
-		item := inboxMessage{
+		item := api.InboxItem{
 			Seq:          seq,
 			Subject:      m.Subject(),
 			NumDelivered: numDelivered,
@@ -285,13 +273,7 @@ func encodeInboxMessages(rawMsgs []jetstream.Msg, autoAck bool) []inboxMessage {
 	return out
 }
 
-func (s *Server) handleInboxGet(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.auth.Authenticate(r)
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
+func (s *Server) handleInboxGet(w http.ResponseWriter, r *http.Request, principal *Principal) {
 	consumerName, filterSubject, status, err := s.resolveInboxTarget(r, principal)
 	if err != nil {
 		writeJSONError(w, status, err.Error())
@@ -304,15 +286,9 @@ func (s *Server) handleInboxGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cons, err := s.stream.CreateOrUpdateConsumer(r.Context(), jetstream.ConsumerConfig{
-		Durable:       consumerName,
-		FilterSubject: filterSubject,
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       s.effectiveInboxAckWait(),
-		MaxDeliver:    inboxMaxDeliver,
-	})
+	cons, status, err := s.ensureInboxConsumer(r.Context(), consumerName, filterSubject, opts.deliverNew)
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("inbox consumer error: %v", err))
+		writeJSONError(w, status, err.Error())
 		return
 	}
 
@@ -333,16 +309,11 @@ func (s *Server) handleInboxGet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"consumer":    consumerName,
-		"max_deliver": inboxMaxDeliver,
-		"messages":    encodeInboxMessages(rawMsgs, opts.autoAck),
+	writeJSON(w, http.StatusOK, api.InboxResponse{
+		Consumer:   consumerName,
+		MaxDeliver: inboxMaxDeliver,
+		Messages:   encodeInboxMessages(rawMsgs, opts.autoAck),
 	})
-}
-
-type inboxAckRequest struct {
-	AckToken string `json:"ack_token"`
-	Action   string `json:"action,omitempty"` // "ack" (default) | "nak" | "in_progress"
 }
 
 func sendInboxAckAction(nc *nats.Conn, replySubj, action string) error {
@@ -379,19 +350,14 @@ func (s *Server) authorizeAckToken(principal *Principal, token string) (replySub
 	return replySubj, consumerName, http.StatusOK, nil
 }
 
-func (s *Server) handleInboxAck(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.auth.Authenticate(r)
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
+func (s *Server) handleInboxAck(w http.ResponseWriter, r *http.Request, principal *Principal) {
 	if !isJSONContentType(r) {
 		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	var req inboxAckRequest
+	var req api.InboxAckRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid json body")
 		return
@@ -419,9 +385,9 @@ func (s *Server) handleInboxAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"action":   req.Action,
-		"consumer": consumerName,
+	writeJSON(w, http.StatusOK, api.InboxAckResponse{
+		OK:       true,
+		Action:   req.Action,
+		Consumer: consumerName,
 	})
 }

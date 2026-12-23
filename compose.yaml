@@ -14,6 +14,8 @@ services:
       context: .
       dockerfile: Dockerfile
       target: bridge
+      args:
+        VERSION: ${VERSION:-dev}
     command:
       - -addr=0.0.0.0:8081
       - -nats=nats://nats:4222
@@ -54,8 +56,12 @@ services:
       context: .
       dockerfile: Dockerfile
       target: sim
+      args:
+        VERSION: ${VERSION:-dev}
+    environment:
+      MSGBUS_TOKEN: ${SIM_TOKEN:-tok-board-operator}
     command:
-      - -nats=nats://nats:4222
+      - -url=http://bridge:8081
       - -interval=${SIM_INTERVAL:-4s}
     depends_on:
       bridge:

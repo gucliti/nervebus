@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/gucliti/nervebus/internal/bus"
 )
@@ -33,7 +34,13 @@ func (p *Principal) OperatorName() string {
 
 type AuthStore struct {
 	enabled bool
-	tokens  map[string]Principal
+	tokens  atomic.Pointer[map[string]Principal]
+}
+
+func newAuthStore(tokens map[string]Principal) *AuthStore {
+	a := &AuthStore{enabled: true}
+	a.tokens.Store(&tokens)
+	return a
 }
 
 func NewDisabledAuth() *AuthStore {
@@ -57,7 +64,7 @@ func (p *Principal) validate() error {
 	}
 }
 
-func LoadAuthFile(path string) (*AuthStore, error) {
+func parseAuthFile(path string) (map[string]Principal, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read auth file: %w", err)
@@ -71,9 +78,34 @@ func LoadAuthFile(path string) (*AuthStore, error) {
 		if err := p.validate(); err != nil {
 			return nil, fmt.Errorf("auth entry %d: %w", i, err)
 		}
+		if _, dup := m[p.Token]; dup {
+			return nil, fmt.Errorf("auth entry %d: duplicate token", i)
+		}
 		m[p.Token] = p
 	}
-	return &AuthStore{enabled: true, tokens: m}, nil
+	return m, nil
+}
+
+func LoadAuthFile(path string) (*AuthStore, error) {
+	m, err := parseAuthFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return newAuthStore(m), nil
+}
+
+// Reload atomically replaces the active token map from path.
+// On any error, the previous valid snapshot stays active (ADR-0014 S1.5).
+func (a *AuthStore) Reload(path string) error {
+	if !a.Enabled() {
+		return fmt.Errorf("cannot reload disabled auth store")
+	}
+	m, err := parseAuthFile(path)
+	if err != nil {
+		return err
+	}
+	a.tokens.Store(&m)
+	return nil
 }
 
 func (a *AuthStore) Enabled() bool {
@@ -90,15 +122,30 @@ func extractToken(r *http.Request) string {
 	return ""
 }
 
+func (p *Principal) DefaultWorkspace() string {
+	if p == nil || len(p.AllowedWorkspaces) != 1 {
+		return ""
+	}
+	ws := p.AllowedWorkspaces[0]
+	if ws == "*" || ws == bus.ReservedInboxToken || !bus.IsValidToken(ws) {
+		return ""
+	}
+	return ws
+}
+
 func (a *AuthStore) Authenticate(r *http.Request) (*Principal, bool) {
 	if !a.Enabled() {
-		return &Principal{Name: "human", Role: RoleOperator}, true
+		return &Principal{Name: "human", AllowedWorkspaces: []string{"*"}, Role: RoleOperator}, true
 	}
 	tok := extractToken(r)
 	if tok == "" {
 		return nil, false
 	}
-	p, ok := a.tokens[tok]
+	snap := a.tokens.Load()
+	if snap == nil {
+		return nil, false
+	}
+	p, ok := (*snap)[tok]
 	if !ok {
 		return nil, false
 	}
@@ -145,13 +192,8 @@ func authorizeAgentPublish(p *Principal, env *bus.Envelope) error {
 	if isReservedHumanSender(env.From) {
 		return fmt.Errorf("forbidden: agent tokens cannot spoof human sender %q", env.From)
 	}
-	if env.ApprovedBy != "" || env.RejectedBy != "" {
-		return fmt.Errorf("forbidden: only operator tokens may set approved_by or rejected_by")
-	}
-	// Review rejections are authoritative operator decisions; agents may not forge them.
-	if env.State == bus.StateRejected {
-		return fmt.Errorf("forbidden: only operator tokens may publish state=%q", bus.StateRejected)
-	}
+	// Review fields (approved_by, rejected_by, draft_id, state=rejected) are already
+	// blocked for all callers in AuthorizePublish above.
 	// Server-enforced L2 outbound gate: agent cross-team artifacts must enter pending_review.
 	// Cross-team requests and responses remain allowed for autonomous agent coordination.
 	if env.IsCrossTeam() && env.Kind == bus.KindArtifact && env.State != bus.StatePendingReview {

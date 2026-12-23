@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Lightweight intranet HTTP CLI helper for independent Pi Agents (no MCP / NATS SDK needed).
+# Shell fallback helper for independent agents (uses curl + python3 to build JSON).
+# Prefer the single static binary `bin/nervebus` (see README.md) when available.
 # Configure via environment variables:
-#   MSGBUS_URL   (default: http://127.0.0.1:8081)
+#   MSGBUS_URL   (default: http://127.0.0.1:8081 for local dev; use http://127.0.0.1:8080 for Docker Compose)
 #   MSGBUS_TOKEN (optional Bearer token for multi-team auth mode)
 #   MSGBUS_TEAM  (default: frontend-squad)
 #   MSGBUS_WS    (default: web_ui)

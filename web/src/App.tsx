@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   Clock,
+  Eye,
+  EyeOff,
   KeyRound,
   Radio,
   ShieldAlert,
@@ -12,23 +14,130 @@ import {
   applyEnvelope,
   createInitialBusState,
   isAgentOnline,
+  mergePresence,
   mergeReviews,
 } from './reducer';
-import { fetchReviews, StreamStatus, subscribeStream } from './api';
-import { ViewMode } from './types';
+import {
+  fetchPresence,
+  fetchReviews,
+  StreamStatus,
+  subscribeStream,
+} from './api';
+import { buildTraceHighlight } from './filters';
+import { EdgeFilter, ViewMode } from './types';
 import { TopologyCanvas } from './components/TopologyCanvas';
 import { InspectorDrawer } from './components/InspectorDrawer';
+
+const HeaderTogglePill: React.FC<{
+  active: boolean;
+  hasCount: boolean;
+  tone: 'amber' | 'sky';
+  title: string;
+  onClick: () => void;
+  children: React.ReactNode;
+}> = ({ active, hasCount, tone, title, onClick, children }) => {
+  const toneCls =
+    tone === 'amber'
+      ? active
+        ? 'border-amber-500 bg-amber-100 text-amber-900 ring-2 ring-amber-400/30'
+        : hasCount
+          ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+          : 'border-slate-200 bg-slate-50 text-slate-400 hover:bg-slate-100'
+      : active
+        ? 'border-sky-500 bg-sky-100 text-sky-900 ring-2 ring-sky-400/30'
+        : hasCount
+          ? 'border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100'
+          : 'border-slate-200 bg-slate-50 text-slate-400 hover:bg-slate-100';
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className={`flex items-center gap-1 rounded-full border px-3 py-1 font-medium transition ${toneCls}`}
+    >
+      {children}
+    </button>
+  );
+};
+
+const HideOfflineToggle: React.FC<{ active: boolean; onToggle: () => void }> = ({
+  active,
+  onToggle,
+}) => (
+  <button
+    type="button"
+    onClick={onToggle}
+    className={`flex items-center gap-1 rounded-full border px-3 py-1 font-medium transition ${
+      active
+        ? 'border-slate-400 bg-slate-200 text-slate-800'
+        : 'border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100'
+    }`}
+    title="Toggle hiding offline agents and empty offline workspaces"
+  >
+    {active ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+    {active ? 'Offline hidden' : 'Hide offline'}
+  </button>
+);
+
+const StreamStatusBadge: React.FC<{ status: StreamStatus }> = ({ status }) => {
+  const styles =
+    status === 'open'
+      ? { pill: 'border-emerald-200 bg-emerald-50 text-emerald-700', dot: 'bg-emerald-500', text: status }
+      : status === 'auth_error'
+        ? { pill: 'border-rose-200 bg-rose-50 text-rose-700', dot: 'bg-rose-500', text: 'auth failed' }
+        : { pill: 'border-amber-200 bg-amber-50 text-amber-700', dot: 'bg-amber-500 animate-pulse', text: status };
+  return (
+    <span className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${styles.pill}`}>
+      <span className={`h-2 w-2 rounded-full ${styles.dot}`} />
+      {styles.text}
+    </span>
+  );
+};
+
+function usePresencePolling(
+  token: string,
+  onSnapshot: (snap: Parameters<typeof mergePresence>[1]) => void,
+) {
+  useEffect(() => {
+    const trimmed = token.trim() || undefined;
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = () => {
+      void fetchPresence(trimmed).then((res) => {
+        if (stopped) return;
+        if (res.ok) {
+          onSnapshot(res.snapshot);
+        } else if (res.stop) {
+          stopped = true;
+          if (timer !== undefined) window.clearInterval(timer);
+        }
+        // Transient errors hold last-known liveness until TTL expires.
+      });
+    };
+    poll();
+    timer = window.setInterval(poll, 12_000);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [token, onSnapshot]);
+}
 
 export const App: React.FC = () => {
   const [busState, setBusState] = useState(createInitialBusState);
   const [status, setStatus] = useState<StreamStatus>('connecting');
   const [view, setView] = useState<ViewMode>({ level: 'global' });
   const [agentFilter, setAgentFilter] = useState<string | null>(null);
+  const [edgeFilter, setEdgeFilter] = useState<EdgeFilter | null>(null);
+  const [traceFilter, setTraceFilter] = useState('');
+  const [onlyPending, setOnlyPending] = useState(false);
+  const [onlyAlerts, setOnlyAlerts] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'events' | 'reviews'>('events');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [notice, setNotice] = useState<string | null>(null);
   const [token, setToken] = useState<string>('');
   const [showTokenInput, setShowTokenInput] = useState(false);
+  const [hideOffline, setHideOffline] = useState(false);
 
   // Reload the authoritative review queue from JetStream; surface failures instead of an empty panel.
   const refreshReviews = useCallback(
@@ -50,11 +159,26 @@ export const App: React.FC = () => {
       onMessage: (env, seq) => {
         setBusState((prev) => applyEnvelope(prev, env, seq, Date.now()));
       },
+      onReset: (info) => {
+        setNotice(`Stream ${info.reason}: replayed from seq ${info.first_seq} (after ${info.requested_since}); refreshed reviews & presence`);
+        refreshReviews(trimmed);
+        void fetchPresence(trimmed).then((res) => {
+          if (res.ok) setBusState((prev) => mergePresence(prev, res.snapshot, Date.now()));
+        });
+      },
     });
     return unsub;
   }, [token, refreshReviews]);
 
-  // 1s tick keeps 3s edge animations and 120s presence TTL fresh
+  const handlePresenceSnapshot = useCallback(
+    (snap: Parameters<typeof mergePresence>[1]) => {
+      setBusState((prev) => mergePresence(prev, snap, Date.now()));
+    },
+    [],
+  );
+  usePresencePolling(token, handlePresenceSnapshot);
+
+  // 1s tick keeps 3s edge animations and 180s presence TTL fresh
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
@@ -84,6 +208,43 @@ export const App: React.FC = () => {
       pendingCorrs: busState.pendingCorrs.size,
     };
   }, [busState, nowMs]);
+
+  const traceHighlight = useMemo(
+    () => buildTraceHighlight(busState, traceFilter),
+    [busState, traceFilter],
+  );
+
+  const handleSelectEdge = useCallback((filter: EdgeFilter) => {
+    setAgentFilter(null);
+    setEdgeFilter((prev) =>
+      prev &&
+      prev.kind === filter.kind &&
+      prev.label === filter.label
+        ? null
+        : filter,
+    );
+    setDrawerTab('events');
+  }, []);
+
+  const handleClearSharedFilters = useCallback(() => {
+    setAgentFilter(null);
+    setEdgeFilter(null);
+    setTraceFilter('');
+    setOnlyPending(false);
+    setOnlyAlerts(false);
+  }, []);
+
+  const handleToggleAlerts = useCallback(() => {
+    setDrawerTab('events');
+    setOnlyAlerts((v) => !v);
+    setOnlyPending(false);
+  }, []);
+
+  const handleTogglePending = useCallback(() => {
+    setDrawerTab('events');
+    setOnlyPending((v) => !v);
+    setOnlyAlerts(false);
+  }, []);
 
   return (
     <div className="flex h-screen w-screen flex-col bg-slate-50 text-slate-900">
@@ -123,16 +284,16 @@ export const App: React.FC = () => {
             {metrics.online}/{metrics.total} online
           </span>
 
-          <span
-            className={`flex items-center gap-1 rounded-full border px-3 py-1 font-medium transition ${
-              metrics.alerts > 0
-                ? 'border-amber-300 bg-amber-50 text-amber-800'
-                : 'border-slate-200 bg-slate-50 text-slate-400'
-            }`}
+          <HeaderTogglePill
+            active={onlyAlerts}
+            hasCount={metrics.alerts > 0}
+            tone="amber"
+            title="Filter blocked/error events"
+            onClick={handleToggleAlerts}
           >
             <AlertTriangle className="h-3.5 w-3.5" />
             {metrics.alerts} blocked/err
-          </span>
+          </HeaderTogglePill>
 
           <button
             onClick={() => setDrawerTab('reviews')}
@@ -146,16 +307,18 @@ export const App: React.FC = () => {
             {metrics.pendingReviews} review
           </button>
 
-          <span
-            className={`flex items-center gap-1 rounded-full border px-3 py-1 font-medium transition ${
-              metrics.pendingCorrs > 0
-                ? 'border-sky-300 bg-sky-50 text-sky-800'
-                : 'border-slate-200 bg-slate-50 text-slate-400'
-            }`}
+          <HeaderTogglePill
+            active={onlyPending}
+            hasCount={metrics.pendingCorrs > 0}
+            tone="sky"
+            title="Filter unacknowledged requests & cross-team artifacts"
+            onClick={handleTogglePending}
           >
             <Clock className="h-3.5 w-3.5" />
             {metrics.pendingCorrs} pending
-          </span>
+          </HeaderTogglePill>
+
+          <HideOfflineToggle active={hideOffline} onToggle={() => setHideOffline((v) => !v)} />
 
           <button
             onClick={() => setShowTokenInput((v) => !v)}
@@ -165,20 +328,7 @@ export const App: React.FC = () => {
             <KeyRound className="h-4 w-4" />
           </button>
 
-          <span
-            className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
-              status === 'open'
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                : 'border-amber-200 bg-amber-50 text-amber-700'
-            }`}
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                status === 'open' ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'
-              }`}
-            />
-            {status}
-          </span>
+          <StreamStatusBadge status={status} />
         </div>
       </header>
 
@@ -208,14 +358,20 @@ export const App: React.FC = () => {
             busState={busState}
             view={view}
             nowMs={nowMs}
+            hideOffline={hideOffline}
+            selectedEdge={edgeFilter}
+            traceHighlight={traceHighlight}
             onSelectWorkspace={(ws) => {
               setView({ level: 'workspace', ws });
               setAgentFilter(null);
+              setEdgeFilter(null);
             }}
             onSelectAgent={(agentKey) => {
+              setEdgeFilter(null);
               setAgentFilter(agentKey);
               setDrawerTab('events');
             }}
+            onSelectEdge={handleSelectEdge}
           />
         </div>
 
@@ -223,6 +379,15 @@ export const App: React.FC = () => {
           busState={busState}
           agentFilter={agentFilter}
           onClearAgentFilter={() => setAgentFilter(null)}
+          edgeFilter={edgeFilter}
+          onClearEdgeFilter={() => setEdgeFilter(null)}
+          traceFilter={traceFilter}
+          onTraceFilterChange={setTraceFilter}
+          onlyPending={onlyPending}
+          onTogglePending={() => setOnlyPending((v) => !v)}
+          onlyAlerts={onlyAlerts}
+          onToggleAlerts={() => setOnlyAlerts((v) => !v)}
+          onClearAllFilters={handleClearSharedFilters}
           activeTab={drawerTab}
           onTabChange={setDrawerTab}
           operatorToken={token.trim() || undefined}

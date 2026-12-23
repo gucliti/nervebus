@@ -5,12 +5,12 @@ import {
   Controls,
   Edge,
   Handle,
-  MarkerType,
   Node,
   NodeChange,
   NodeProps,
   Position,
   ReactFlow,
+  useReactFlow,
   XYPosition,
 } from '@xyflow/react';
 import {
@@ -20,12 +20,17 @@ import {
   Layers,
   ShieldAlert,
 } from 'lucide-react';
-import { AgentRecord, AgentState, BusState, ViewMode } from '../types';
-import { isAgentOnline } from '../reducer';
+import { AgentState, BusState, EdgeFilter, ViewMode } from '../types';
+import { edgeFilterKey, TraceHighlight } from '../filters';
 import {
-  BidirectionalEdge,
-  BidirectionalEdgeData,
-} from './BidirectionalEdge';
+  AgentNodeData,
+  buildGlobalGraph,
+  buildWorkspaceGraph,
+  GraphBuildOpts,
+  PositionLookup,
+  WorkspaceNodeData,
+} from '../graphBuilder';
+import { BidirectionalEdge, BidirectionalEdgeData } from './BidirectionalEdge';
 
 const STATE_STYLES: Record<
   AgentState,
@@ -56,35 +61,17 @@ const STATE_STYLES: Record<
     badge: 'bg-rose-50 text-rose-700 border-rose-300',
     dot: 'bg-rose-500 animate-pulse',
   },
+  offline: {
+    border: 'border-slate-200 border-dashed opacity-60',
+    badge: 'bg-slate-100 text-slate-400 border-slate-200',
+    dot: 'bg-slate-300',
+  },
   unknown: {
     border: 'border-slate-200',
     badge: 'bg-slate-100 text-slate-500 border-slate-200',
     dot: 'bg-slate-400',
   },
 };
-
-type WorkspaceNodeData = {
-  ws: string;
-  team: string;
-  onlineCount: number;
-  totalCount: number;
-  blockedCount: number;
-  pendingReviews: number;
-  onInspect: (ws: string) => void;
-};
-
-type AgentNodeData = {
-  agentKey: string;
-  id: string;
-  ws: string;
-  team: string;
-  state: AgentState;
-  summary: string;
-  online: boolean;
-  isExternal?: boolean;
-};
-
-type PositionLookup = (nodeId: string, fallback: XYPosition) => XYPosition;
 
 function WorkspaceNode({ data, selected }: NodeProps<Node<WorkspaceNodeData>>) {
   return (
@@ -139,15 +126,19 @@ function WorkspaceNode({ data, selected }: NodeProps<Node<WorkspaceNodeData>>) {
   );
 }
 
+function agentCardClasses(data: AgentNodeData, isInbox: boolean, selected?: boolean): string {
+  const st = STATE_STYLES[data.state];
+  const ext = data.isExternal ? 'border-dashed bg-purple-50/40' : '';
+  const dim = !data.online && !isInbox && data.state !== 'offline' ? 'opacity-75' : '';
+  const ring = selected ? 'ring-2 ring-sky-500/25' : '';
+  return `min-w-[290px] max-w-[360px] rounded-xl border bg-white p-3.5 shadow-sm transition ${st.border} ${ext} ${dim} ${ring}`;
+}
+
 function AgentNode({ data, selected }: NodeProps<Node<AgentNodeData>>) {
   const st = STATE_STYLES[data.state];
   const isInbox = Boolean(data.isExternal && data.ws === 'inbox');
   return (
-    <div
-      className={`min-w-[290px] max-w-[360px] rounded-xl border bg-white p-3.5 shadow-sm transition ${st.border} ${
-        data.isExternal ? 'border-dashed bg-purple-50/40' : ''
-      } ${selected ? 'ring-2 ring-sky-500/25' : ''}`}
-    >
+      <div className={agentCardClasses(data, isInbox, selected)}>
       <Handle type="target" position={Position.Left} className="!opacity-0 !pointer-events-none" />
       <Handle type="source" position={Position.Right} className="!opacity-0 !pointer-events-none" />
       <div className="flex items-start justify-between gap-2.5">
@@ -169,7 +160,7 @@ function AgentNode({ data, selected }: NodeProps<Node<AgentNodeData>>) {
             className={`h-2 w-2 rounded-full ${
               data.online ? 'bg-emerald-500' : 'bg-slate-300'
             }`}
-            title={data.online ? 'Online (<120s)' : 'Offline / Stale'}
+            title={data.online ? 'Online (<180s)' : 'Offline / Stale'}
           />
           {isInbox ? (
             <span className="rounded-full border border-purple-200 bg-purple-50 px-2 py-0.5 text-[10px] font-medium uppercase text-purple-700">
@@ -219,254 +210,51 @@ function loadSavedPositions(): Record<string, XYPosition> {
   }
 }
 
-function buildGlobalGraph(
-  busState: BusState,
-  nowMs: number,
-  getPosition: PositionLookup,
-  onSelectWorkspace: (ws: string) => void,
-): { desiredNodes: Node[]; edges: Edge[] } {
-  const allAgents = Array.from(busState.agents.values());
-  const allReviews = Array.from(busState.reviews.values());
-
-  const desiredNodes: Node[] = Array.from(busState.workspaces.values()).map((entry, idx) => {
-    const wsAgents = allAgents.filter((a) => a.ws === entry.ws);
-    return {
-      id: entry.ws,
-      type: 'workspace',
-      position: getPosition(entry.ws, {
-        x: 80 + (idx % 3) * 420,
-        y: 120 + Math.floor(idx / 3) * 240,
-      }),
-      data: {
-        ws: entry.ws,
-        team: entry.team,
-        onlineCount: wsAgents.filter((a) => isAgentOnline(a, nowMs)).length,
-        totalCount: wsAgents.length,
-        blockedCount: wsAgents.filter((a) => a.state === 'blocked' || a.state === 'error').length,
-        pendingReviews: allReviews.filter((r) => r.status === 'pending' && r.draft.ws === entry.ws).length,
-        onInspect: onSelectWorkspace,
-      } satisfies WorkspaceNodeData,
-    };
-  });
-
-  const edges: Edge[] = Array.from(busState.crossWs.values()).map((rec) => {
-    const active = rec.activeUntil > nowMs;
-    const stroke = active ? '#9333ea' : '#6366f1';
-    return {
-      id: `xws-${rec.key}`,
-      type: 'bidirectional',
-      source: rec.fromWs,
-      target: rec.toWs,
-      animated: active,
-      data: {
-        bidirectional: busState.crossWs.has(`${rec.toWs}->${rec.fromWs}`),
-        label: `${rec.count} msg${rec.count > 1 ? 's' : ''}`,
-        labelColor: active ? '#6b21a8' : '#3730a3',
-        labelBg: 'rgba(255, 255, 255, 0.96)',
-      } satisfies BidirectionalEdgeData,
-      style: { stroke, strokeWidth: active ? 3 : 2 },
-      markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
-    };
-  });
-
-  return { desiredNodes, edges };
-}
-
-function makeAgentNode(
-  agent: AgentRecord,
-  position: XYPosition,
-  nowMs: number,
-  isExternal = false,
-): Node {
-  return {
-    id: agent.key,
-    type: 'agent',
-    position,
-    data: {
-      agentKey: agent.key,
-      id: agent.id,
-      ws: agent.ws,
-      team: agent.team,
-      state: agent.state,
-      summary: agent.summary,
-      online: isAgentOnline(agent, nowMs),
-      isExternal,
-    } satisfies AgentNodeData,
-  };
-}
-
-interface WorkspaceGraphCtx {
-  busState: BusState;
-  targetWs: string;
-  nowMs: number;
-  getPosition: PositionLookup;
-  externalNodes: Map<string, Node>;
-  edges: Edge[];
-}
-
-function ensureExternalPeer(ctx: WorkspaceGraphCtx, localSet: Set<string>, peerKey: string) {
-  if (localSet.has(peerKey) || ctx.externalNodes.has(peerKey)) return;
-  const peer = ctx.busState.agents.get(peerKey);
-  const pos = ctx.getPosition(peerKey, { x: 920, y: 80 + ctx.externalNodes.size * 240 });
-  ctx.externalNodes.set(
-    peerKey,
-    peer
-      ? makeAgentNode(peer, pos, ctx.nowMs, true)
-      : {
-          id: peerKey,
-          type: 'agent',
-          position: pos,
-          data: {
-            agentKey: peerKey,
-            id: peerKey.split('/')[1],
-            ws: peerKey.split('/')[0],
-            team: 'external',
-            state: 'unknown',
-            summary: 'External workspace peer',
-            online: false,
-            isExternal: true,
-          } satisfies AgentNodeData,
-        },
-  );
-}
-
-function appendExternalPeersAndEdges(ctx: WorkspaceGraphCtx, localSet: Set<string>) {
-  for (const edge of ctx.busState.edges.values()) {
-    if (edge.srcWs !== ctx.targetWs && edge.dstWs !== ctx.targetWs) continue;
-    ensureExternalPeer(ctx, localSet, edge.srcKey);
-    ensureExternalPeer(ctx, localSet, edge.dstKey);
-
-    const active = edge.activeUntil > ctx.nowMs;
-    ctx.edges.push({
-      id: edge.key,
-      type: 'bidirectional',
-      source: edge.srcKey,
-      target: edge.dstKey,
-      animated: active,
-      data: {
-        bidirectional: ctx.busState.edges.has(`${edge.dstKey}->${edge.srcKey}`),
-        label: `${edge.lastKind} (${edge.count})`,
-        labelColor: active ? '#0369a1' : '#334155',
-        labelBg: 'rgba(255, 255, 255, 0.96)',
-      } satisfies BidirectionalEdgeData,
-      style: { stroke: active ? '#0284c7' : '#94a3b8', strokeWidth: active ? 2.5 : 1.75 },
-      markerEnd: { type: MarkerType.ArrowClosed, color: active ? '#0284c7' : '#64748b' },
-    });
-  }
-}
-
-function appendCrossTeamInboxEdges(ctx: WorkspaceGraphCtx, localAgents: AgentRecord[]) {
-  const teamOfWs = ctx.busState.workspaces.get(ctx.targetWs)?.team;
-  if (!teamOfWs) return;
-
-  for (const ct of ctx.busState.crossTeam.values()) {
-    if (ct.fromTeam !== teamOfWs) continue;
-    const inboxNodeId = `inbox/${ct.toTeam}`;
-    if (!ctx.externalNodes.has(inboxNodeId)) {
-      ctx.externalNodes.set(inboxNodeId, {
-        id: inboxNodeId,
-        type: 'agent',
-        position: ctx.getPosition(inboxNodeId, { x: 920, y: 80 + ctx.externalNodes.size * 240 }),
-        data: {
-          agentKey: inboxNodeId,
-          id: `inbox:${ct.toTeam}`,
-          ws: 'inbox',
-          team: ct.toTeam,
-          state: 'idle',
-          summary: ct.lastSummary || `Cross-team durable inbox (${ct.count} msgs)`,
-          online: true,
-          isExternal: true,
-        } satisfies AgentNodeData,
-      });
-    }
-    const sender = localAgents[0];
-    if (!sender) continue;
-    const active = ct.activeUntil > ctx.nowMs;
-    ctx.edges.push({
-      id: `ct-${ct.key}`,
-      type: 'bidirectional',
-      source: sender.key,
-      target: inboxNodeId,
-      animated: active,
-      data: {
-        bidirectional: false,
-        label: `to_team (${ct.count})`,
-        labelColor: '#6b21a8',
-        labelBg: 'rgba(250, 245, 255, 0.96)',
-      } satisfies BidirectionalEdgeData,
-      style: {
-        stroke: active ? '#9333ea' : '#a855f7',
-        strokeWidth: active ? 3 : 2,
-        strokeDasharray: '6 3',
-      },
-      markerEnd: { type: MarkerType.ArrowClosed, color: '#9333ea' },
-    });
-  }
-}
-
-function buildWorkspaceGraph(
-  busState: BusState,
-  targetWs: string,
-  nowMs: number,
-  getPosition: PositionLookup,
-): { desiredNodes: Node[]; edges: Edge[] } {
-  const localAgents = Array.from(busState.agents.values()).filter((a) => a.ws === targetWs);
-  const localSet = new Set(localAgents.map((a) => a.key));
-  const localNodes = localAgents.map((a, idx) =>
-    makeAgentNode(
-      a,
-      getPosition(a.key, { x: 80 + (idx % 2) * 440, y: 80 + Math.floor(idx / 2) * 240 }),
-      nowMs,
-    ),
-  );
-
-  const ctx: WorkspaceGraphCtx = {
-    busState,
-    targetWs,
-    nowMs,
-    getPosition,
-    externalNodes: new Map<string, Node>(),
-    edges: [],
-  };
-  appendExternalPeersAndEdges(ctx, localSet);
-  appendCrossTeamInboxEdges(ctx, localAgents);
-
-  return {
-    desiredNodes: [...localNodes, ...Array.from(ctx.externalNodes.values())],
-    edges: ctx.edges,
-  };
-}
-
 interface Props {
   busState: BusState;
   view: ViewMode;
   nowMs: number;
+  hideOffline: boolean;
+  selectedEdge: EdgeFilter | null;
+  traceHighlight: TraceHighlight | null;
   onSelectWorkspace: (ws: string) => void;
   onSelectAgent: (agentKey: string) => void;
+  onSelectEdge: (filter: EdgeFilter) => void;
 }
 
 export const TopologyCanvas: React.FC<Props> = ({
   busState,
   view,
   nowMs,
+  hideOffline,
+  selectedEdge,
+  traceHighlight,
   onSelectWorkspace,
   onSelectAgent,
+  onSelectEdge,
 }) => {
   const savedPositionsRef = useRef<Record<string, XYPosition>>(loadSavedPositions());
   const viewKey = view.level === 'global' ? 'global' : `ws:${view.ws}`;
+  const selectedEdgeId = edgeFilterKey(selectedEdge);
 
   const getInitialPosition = useCallback<PositionLookup>(
     (nodeId, fallback) => savedPositionsRef.current[`${viewKey}::${nodeId}`] ?? fallback,
     [viewKey],
   );
 
-  const { desiredNodes, edges } = useMemo(
-    () =>
-      view.level === 'global'
-        ? buildGlobalGraph(busState, nowMs, getInitialPosition, onSelectWorkspace)
-        : buildWorkspaceGraph(busState, view.ws!, nowMs, getInitialPosition),
-    [busState, view, nowMs, getInitialPosition, onSelectWorkspace],
-  );
+  const { desiredNodes, edges } = useMemo(() => {
+    const opts: GraphBuildOpts = {
+      busState,
+      nowMs,
+      hideOffline,
+      getPosition: getInitialPosition,
+      onSelectWorkspace,
+      onSelectEdge,
+      selectedEdgeId,
+      traceHL: traceHighlight,
+    };
+    return view.level === 'global' ? buildGlobalGraph(opts) : buildWorkspaceGraph(view.ws!, opts);
+  }, [busState, view, nowMs, hideOffline, getInitialPosition, onSelectWorkspace, onSelectEdge, selectedEdgeId, traceHighlight]);
 
   return (
     <CanvasView
@@ -492,6 +280,18 @@ interface CanvasViewProps {
   onSelectAgent: (agentKey: string) => void;
 }
 
+const AutoFitOnPopulate: React.FC<{ nodeCount: number }> = ({ nodeCount }) => {
+  const { fitView } = useReactFlow();
+  const prevCountRef = useRef(nodeCount);
+  useEffect(() => {
+    if (prevCountRef.current === 0 && nodeCount > 0) {
+      window.setTimeout(() => fitView({ padding: 0.25, duration: 250 }), 60);
+    }
+    prevCountRef.current = nodeCount;
+  }, [nodeCount, fitView]);
+  return null;
+};
+
 const CanvasView: React.FC<CanvasViewProps> = ({
   viewKey,
   viewLevel,
@@ -508,7 +308,7 @@ const CanvasView: React.FC<CanvasViewProps> = ({
       const prevById = new Map(prev.map((n) => [n.id, n]));
       return desiredNodes.map((desired) => {
         const existing = prevById.get(desired.id);
-        return existing ? { ...existing, type: desired.type, data: desired.data } : desired;
+        return existing ? { ...existing, type: desired.type, data: desired.data, style: desired.style } : desired;
       });
     });
   }, [desiredNodes]);
@@ -551,8 +351,12 @@ const CanvasView: React.FC<CanvasViewProps> = ({
         onNodeDoubleClick={(_, node) => {
           if (viewLevel === 'global') onSelectWorkspace(node.id);
         }}
+        onEdgeClick={(_, edge) => {
+          (edge.data as BidirectionalEdgeData | undefined)?.onLabelClick?.();
+        }}
         proOptions={{ hideAttribution: true }}
       >
+        <AutoFitOnPopulate nodeCount={nodes.length} />
         <Background color="#cbd5e1" gap={22} />
         <Controls />
       </ReactFlow>

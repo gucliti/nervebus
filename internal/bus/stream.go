@@ -2,8 +2,8 @@ package bus
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -17,6 +17,7 @@ const (
 	MaxMsgs          = 10000
 	MaxBytes         = 64 * 1024 * 1024 // 64 MiB
 	MaxMsgSize       = 64 * 1024        // 64 KiB
+	MaxConsumers     = 256              // Includes durable inbox + ephemeral SSE/review consumers
 	DuplicatesWindow = 5 * time.Minute
 
 	ReviewBucketName = "MSGBUS_REVIEWS"
@@ -27,16 +28,39 @@ const (
 // StreamConfig returns the canonical AGENTS_STREAM JetStream configuration (ADR-0001).
 func StreamConfig() jetstream.StreamConfig {
 	return jetstream.StreamConfig{
-		Name:       StreamName,
-		Subjects:   []string{StreamSubject},
-		Retention:  jetstream.LimitsPolicy,
-		Storage:    jetstream.FileStorage,
-		MaxAge:     MaxAge,
-		MaxMsgs:    MaxMsgs,
-		MaxBytes:   MaxBytes,
-		MaxMsgSize: MaxMsgSize,
-		Duplicates: DuplicatesWindow,
+		Name:         StreamName,
+		Subjects:     []string{StreamSubject},
+		Retention:    jetstream.LimitsPolicy,
+		Storage:      jetstream.FileStorage,
+		MaxAge:       MaxAge,
+		MaxMsgs:      MaxMsgs,
+		MaxBytes:     MaxBytes,
+		MaxMsgSize:   MaxMsgSize,
+		MaxConsumers: MaxConsumers,
+		Duplicates:   DuplicatesWindow,
 	}
+}
+
+// RedactURL masks all userinfo (including username-only NATS tokens) and
+// strips query parameters from URLs before logging.
+func RedactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	changed := false
+	if u.User != nil {
+		u.User = url.User("REDACTED")
+		changed = true
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = "REDACTED"
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	return u.String()
 }
 
 // ConnectAndEnsureStream connects to NATS with retry/backoff and idempotently
@@ -108,21 +132,5 @@ func EnsureReviewKV(ctx context.Context, js jetstream.JetStream) (jetstream.KeyV
 // PublishEnvelope validates, fills defaults, routes, and publishes an envelope
 // to JetStream with Nats-Msg-Id for server-side deduplication (ADR-0004).
 func PublishEnvelope(ctx context.Context, js jetstream.JetStream, env *Envelope) (string, *jetstream.PubAck, error) {
-	env.FillDefaults(time.Now())
-	subj, err := env.Subject()
-	if err != nil {
-		return "", nil, err
-	}
-	data, err := json.Marshal(env)
-	if err != nil {
-		return "", nil, fmt.Errorf("marshal envelope: %w", err)
-	}
-	if len(data) > MaxMsgSize {
-		return "", nil, fmt.Errorf("envelope exceeds max size of %d bytes", MaxMsgSize)
-	}
-	ack, err := js.Publish(ctx, subj, data, jetstream.WithMsgID(env.ID))
-	if err != nil {
-		return "", nil, fmt.Errorf("jetstream publish: %w", err)
-	}
-	return subj, ack, nil
+	return publishWithSubject(ctx, js, env, env.Subject)
 }

@@ -15,54 +15,112 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/gucliti/nervebus/internal/api"
 	"github.com/gucliti/nervebus/internal/bus"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-type Server struct {
-	nc           *nats.Conn
-	js           jetstream.JetStream
-	stream       jetstream.Stream
-	reviewKV     jetstream.KeyValue
-	auth         *AuthStore
-	shutdownCtx  context.Context
-	inboxAckWait time.Duration
+var version = "dev"
+
+type presenceState struct {
+	mu       sync.RWMutex
+	stream   jetstream.Stream
+	cacheTTL time.Duration
+	cache    genCache[[]api.PresenceEntry]
 }
 
-func (s *Server) newHandler(allowedOrigins []string) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/events", s.handlePostEvent)
-	mux.HandleFunc("GET /api/stream", s.handleStream)
-	mux.HandleFunc("GET /api/inbox", s.handleInboxGet)
-	mux.HandleFunc("POST /api/inbox/ack", s.handleInboxAck)
-	mux.HandleFunc("GET /api/reviews", s.handleListReviews)
-	mux.HandleFunc("POST /api/reviews/{draftId}/approve", s.handleApproveReview)
-	mux.HandleFunc("POST /api/reviews/{draftId}/reject", s.handleRejectReview)
-	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	return corsMiddleware(allowedOrigins, mux)
+type reviewState struct {
+	cache         genCache[map[string]*api.ReviewItem]
+	reconcileMu   sync.Mutex
+	reconcileAt   map[string]time.Time
+	reconcileOnce sync.Once
+	reconcileSem  chan struct{}
+	reconcileWG   sync.WaitGroup
+	publishFn     func(context.Context, jetstream.JetStream, *bus.Envelope) (string, *jetstream.PubAck, error)
+}
+
+type inboxState struct {
+	ackWait              time.Duration
+	maxConsumersPerOwner int
+	consumerInactiveTTL  time.Duration
+	createMu             sync.Mutex
+}
+
+type Server struct {
+	nc          *nats.Conn
+	js          jetstream.JetStream
+	stream      jetstream.Stream
+	reviewKV    jetstream.KeyValue
+	auth        *AuthStore
+	shutdownCtx context.Context
+	metrics     *bridgeMetrics
+
+	presence presenceState
+	reviews  reviewState
+	inbox    inboxState
+	webUI    http.Handler
+
+	reconnectMu    sync.Mutex
+	reconnectWired bool
+	onReconnect    []func()
+}
+
+// registerReconnect installs a single NATS reconnect callback on first use and appends fn.
+func (s *Server) registerReconnect(fn func()) {
+	if s.nc == nil || fn == nil {
+		return
+	}
+	s.reconnectMu.Lock()
+	first := !s.reconnectWired
+	s.reconnectWired = true
+	s.onReconnect = append(s.onReconnect, fn)
+	s.reconnectMu.Unlock()
+
+	if first {
+		s.nc.SetReconnectHandler(func(_ *nats.Conn) {
+			s.dispatchReconnect()
+		})
+	}
+}
+
+func (s *Server) dispatchReconnect() {
+	s.reconnectMu.Lock()
+	handlers := slices.Clone(s.onReconnect)
+	s.reconnectMu.Unlock()
+	for _, fn := range handlers {
+		go fn()
+	}
 }
 
 func main() {
 	var (
-		addr        = flag.String("addr", envOrDefault("BRIDGE_ADDR", "127.0.0.1:8081"), "HTTP listen address")
-		natsURL     = flag.String("nats", envOrDefault("NATS_URL", "nats://127.0.0.1:4222"), "NATS server URL")
-		authFile    = flag.String("auth-file", os.Getenv("BRIDGE_AUTH_FILE"), "Optional JSON file mapping Bearer tokens to teams/roles")
-		noAuth      = flag.Bool("no-auth", false, "Explicitly disable token authentication (default when -auth-file is empty)")
-		corsOrigins = flag.String("cors-origins", envOrDefault("BRIDGE_CORS_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173"), "Comma-separated CORS allowed origins")
-		ackWait     = flag.Duration("inbox-ack-wait", inboxAckWait, "JetStream AckWait for durable inbox consumers")
-		healthcheck = flag.Bool("healthcheck", false, "Probe local /healthz endpoint and exit 0 when healthy")
+		addr                 = flag.String("addr", envOrDefault("BRIDGE_ADDR", "127.0.0.1:8081"), "HTTP listen address")
+		natsURL              = flag.String("nats", envOrDefault("NATS_URL", "nats://127.0.0.1:4222"), "NATS server URL")
+		authFile             = flag.String("auth-file", os.Getenv("BRIDGE_AUTH_FILE"), "Optional JSON file mapping Bearer tokens to teams/roles")
+		noAuth               = flag.Bool("no-auth", false, "Explicitly disable token authentication (default when -auth-file is empty)")
+		corsOrigins          = flag.String("cors-origins", envOrDefault("BRIDGE_CORS_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173"), "Comma-separated CORS allowed origins")
+		ackWait              = flag.Duration("inbox-ack-wait", inboxAckWait, "JetStream AckWait for durable inbox consumers")
+		maxConsumersPerOwner = flag.Int("max-consumers-per-owner", defaultMaxConsumersPerOwner, "Max durable inbox consumers per team or workspace (0 = unlimited)")
+		consumerInactiveTTL  = flag.Duration("consumer-inactive-ttl", defaultConsumerInactiveTTL, "InactiveThreshold for newly created durable consumers (0 = none)")
+		presenceCacheTTL     = flag.Duration("presence-cache-ttl", defaultPresenceCacheTTL, "TTL for /api/presence snapshot cache")
+		webDir               = flag.String("web-dir", os.Getenv("BRIDGE_WEB_DIR"), "Optional directory containing built web UI static assets")
+		showVersion          = flag.Bool("version", false, "Print bus-bridge version and exit")
+		healthcheck          = flag.Bool("healthcheck", false, "Probe local /healthz endpoint and exit 0 when healthy")
 	)
 	flag.Parse()
 
-	if *healthcheck {
-		mustRunHealthcheck(*addr)
+	if runEarlyBridgeCmd(*showVersion, *healthcheck, *addr) {
 		return
 	}
+
+	webHandler, closeWeb := openBridgeWebHandler(*webDir)
+	defer closeWeb()
 
 	allowedOrigins := parseCORSOrigins(*corsOrigins)
 	auth := loadBridgeAuth(*authFile, *noAuth)
@@ -70,30 +128,53 @@ func main() {
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	nc, js, stream, err := bus.ConnectAndEnsureStream(rootCtx, *natsURL, "bus-bridge")
+	if auth.Enabled() && *authFile != "" {
+		startAuthReloadListener(rootCtx, auth, *authFile)
+	}
+
+	ln, nc, js, stream, err := connectWithPrebind(rootCtx, *addr, *natsURL, bus.ConnectAndEnsureStream)
 	if err != nil {
-		log.Fatalf("connect nats: %v", err)
+		log.Fatal(err)
 	}
 	defer func() {
+		_ = ln.Close()
 		if err := nc.Drain(); err != nil {
 			nc.Close()
 		}
 	}()
+
+	presenceStream, err := bus.EnsurePresenceStream(rootCtx, js)
+	if err != nil {
+		log.Fatalf("ensure presence stream: %v", err)
+	}
 
 	reviewKV, err := bus.EnsureReviewKV(rootCtx, js)
 	if err != nil {
 		log.Fatalf("ensure review kv: %v", err)
 	}
 
+	metrics := initBridgeMetrics(rootCtx, nc)
+
 	srv := &Server{
-		nc:           nc,
-		js:           js,
-		stream:       stream,
-		reviewKV:     reviewKV,
-		auth:         auth,
-		shutdownCtx:  rootCtx,
-		inboxAckWait: *ackWait,
+		nc:          nc,
+		js:          js,
+		stream:      stream,
+		reviewKV:    reviewKV,
+		auth:        auth,
+		shutdownCtx: rootCtx,
+		metrics:     metrics,
+		presence: presenceState{
+			stream:   presenceStream,
+			cacheTTL: *presenceCacheTTL,
+		},
+		inbox: inboxState{
+			ackWait:              *ackWait,
+			maxConsumersPerOwner: *maxConsumersPerOwner,
+			consumerInactiveTTL:  *consumerInactiveTTL,
+		},
+		webUI: webHandler,
 	}
+	srv.registerPresenceReconnect(rootCtx)
 	if _, err := srv.loadAllReviewsFromKV(rootCtx); err != nil {
 		log.Printf("bridge: startup review outbox reconcile failed: %v", err)
 	}
@@ -108,8 +189,8 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("bus-bridge listening on http://%s (nats=%s)", *addr, *natsURL)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("bus-bridge listening on http://%s (nats=%s)", ln.Addr().String(), bus.RedactURL(*natsURL))
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)
@@ -127,15 +208,11 @@ func main() {
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("http shutdown error: %v", err)
 		}
+		srv.reviews.reconcileWG.Wait()
 	}
 }
 
-func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.auth.Authenticate(r)
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
+func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request, principal *Principal) {
 	if !isJSONContentType(r) {
 		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 		return
@@ -151,6 +228,14 @@ func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
 		return
+	}
+
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &rawFields); err == nil {
+		if _, present := rawFields["received_at"]; present {
+			writeJSONError(w, http.StatusBadRequest, "received_at is server-assigned")
+			return
+		}
 	}
 
 	var env bus.Envelope
@@ -169,51 +254,122 @@ func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subj, ack, err := bus.PublishEnvelope(r.Context(), s.js, &env)
+	subj, ack, err := s.routeAndPublishEvent(r.Context(), &env)
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("publish failed: %v", err))
 		return
 	}
-	if env.Kind == bus.KindArtifact && env.State == bus.StatePendingReview {
-		if err := s.storeReviewDraft(r.Context(), &env); err != nil {
-			writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("persist review draft failed: %v", err))
-			return
-		}
-	}
 
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"id":        env.ID,
-		"subject":   subj,
-		"seq":       ack.Sequence,
-		"duplicate": ack.Duplicate,
+	writeJSON(w, http.StatusAccepted, api.PublishResponse{
+		ID:        env.ID,
+		Subject:   subj,
+		Seq:       ack.Sequence,
+		Duplicate: ack.Duplicate,
 	})
 }
 
+func logPresenceEvent(env *bus.Envelope, seq uint64, duplicate bool) {
+	if duplicate || env.Kind != bus.KindEvent {
+		return
+	}
+	action := ""
+	switch env.EventType {
+	case bus.EventTypeJoin, bus.EventTypeRejoin, bus.EventTypeLeave:
+		action = env.EventType
+	case bus.EventTypeHeartbeat:
+		return
+	case "":
+		// Legacy summary fallback for older clients during migration (ADR-0014 S1.3a).
+		switch env.State {
+		case bus.StateIdle:
+			if strings.Contains(env.Summary, "reconnected") {
+				action = bus.EventTypeRejoin
+			} else if strings.Contains(env.Summary, "online") || strings.Contains(env.Summary, "join") {
+				action = bus.EventTypeJoin
+			}
+		case bus.StateWorking:
+			if strings.Contains(env.Summary, "reconnected") {
+				action = bus.EventTypeRejoin
+			}
+		case bus.StateOffline:
+			action = bus.EventTypeLeave
+		}
+	}
+	if action == "" {
+		return
+	}
+	// Structured fields only — never log raw untrusted env.Summary (ADR-0014 S1.4).
+	log.Printf("bridge: agent %s team=%s ws=%s agent=%s state=%s seq=%d",
+		action, env.Team, env.WS, env.From, env.State, seq)
+}
+
+func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request, principal *Principal) {
+	allowedWS := principal.AllowedWorkspaces
+	if allowedWS == nil {
+		allowedWS = []string{}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	resp := api.WhoAmIResponse{
+		AuthEnabled:       s.auth.Enabled(),
+		BridgeVersion:     version,
+		ProtocolVersion:   bus.ProtocolVersion,
+		Role:              principal.Role,
+		Name:              principal.Name,
+		Team:              principal.Team,
+		AllowedWorkspaces: allowedWS,
+		DefaultWS:         principal.DefaultWorkspace(),
+	}
+	if s.currentPresenceStream() != nil {
+		resp.Capabilities = []string{"presence_v1"}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	base := api.HealthResponse{
+		OK:              false,
+		BridgeVersion:   version,
+		ProtocolVersion: bus.ProtocolVersion,
+	}
 	if s.nc.Status() != nats.CONNECTED {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"ok":   false,
-			"nats": s.nc.Status().String(),
-		})
+		base.NATS = s.nc.Status().String()
+		writeJSON(w, http.StatusServiceUnavailable, base)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	info, err := s.stream.Info(ctx)
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"ok":     false,
-			"stream": err.Error(),
-		})
+		base.Stream = err.Error()
+		writeJSON(w, http.StatusServiceUnavailable, base)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"nats":     "connected",
-		"stream":   info.Config.Name,
-		"msgs":     info.State.Msgs,
-		"last_seq": info.State.LastSeq,
-	})
+	msgs, lastSeq := info.State.Msgs, info.State.LastSeq
+	base.OK = true
+	base.NATS = "connected"
+	base.Stream = info.Config.Name
+	base.Msgs = &msgs
+	base.LastSeq = &lastSeq
+	if hasPres, status := s.checkPresenceHealth(ctx); hasPres {
+		if status != "ok" {
+			base.OK = false
+			base.PresenceStream = status
+			writeJSON(w, http.StatusServiceUnavailable, base)
+			return
+		}
+		base.PresenceStream = "ok"
+		base.Capabilities = []string{"presence_v1"}
+	}
+	if s.reviewKV != nil {
+		if _, err := s.reviewKV.Status(ctx); err != nil {
+			base.OK = false
+			base.ReviewKV = err.Error()
+			writeJSON(w, http.StatusServiceUnavailable, base)
+			return
+		}
+		base.ReviewKV = "ok"
+	}
+	writeJSON(w, http.StatusOK, base)
 }
 
 func isJSONContentType(r *http.Request) bool {
@@ -250,7 +406,7 @@ func corsMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 				w.Header().Set("Vary", "Origin")
 			}
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -267,7 +423,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]any{"error": msg})
+	writeJSON(w, status, api.ErrorResponse{Error: msg})
 }
 
 func envOrDefault(key, def string) string {
@@ -275,6 +431,26 @@ func envOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func startAuthReloadListener(ctx context.Context, auth *AuthStore, authFile string) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGHUP)
+	go func() {
+		defer signal.Stop(ch)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ch:
+				if err := auth.Reload(authFile); err != nil {
+					log.Printf("bridge: auth reload failed (keeping last-known-good): %v", err)
+				} else {
+					log.Printf("bridge: auth file reloaded (%s)", authFile)
+				}
+			}
+		}
+	}()
 }
 
 func loadBridgeAuth(authFile string, noAuth bool) *AuthStore {

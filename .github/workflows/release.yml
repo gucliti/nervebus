@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test & build release artifacts (linux/amd64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      NATS_VERSION: v2.15.4
+      NATS_SHA256: f18e89a0646174fef4eae3ba9f6e8bec96f277657f089f1c2e6b51d3f37b9d85
+      STATICCHECK_VERSION: "2026.2.2"
+    steps:
+      - name: Validate strict SemVer release tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if ! [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: release tag '$TAG_NAME' must match strict SemVer vX.Y.Z[-prerelease]" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install and verify nats-server
+        run: |
+          mkdir -p bin
+          TAR="nats-server-${NATS_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "/tmp/${TAR}" "https://github.com/nats-io/nats-server/releases/download/${NATS_VERSION}/${TAR}"
+          echo "${NATS_SHA256}  /tmp/${TAR}" | sha256sum -c -
+          tar -xz --strip-components=1 -C bin -f "/tmp/${TAR}" "nats-server-${NATS_VERSION}-linux-amd64/nats-server"
+          rm -f "/tmp/${TAR}"
+          ./bin/nats-server --version
+
+      - name: Install pinned staticcheck
+        run: go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}"
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Run checks and race tests
+        run: make check
+
+      - name: Build release artifacts
+        env:
+          VERSION: ${{ github.ref_name }}
+          TARGETOS: linux
+          TARGETARCH: amd64
+        run: make dist
+
+      - name: Verify artifact checksums
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nervebus-release-linux-amd64
+          if-no-files-found: error
+          path: |
+            dist/nervebus-*.tar.gz
+            dist/nervebus-cli-*
+            dist/SHA256SUMS
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nervebus-release-linux-amd64
+          path: dist
+
+      - name: Verify artifact checksums
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          assets=(dist/nervebus-*.tar.gz dist/nervebus-cli-* dist/SHA256SUMS)
+          if [ "${#assets[@]}" -lt 3 ]; then
+            echo "ERROR: expected Hub tarball, CLI binary, and SHA256SUMS in dist/" >&2
+            exit 1
+          fi
+          gh release create "$TAG_NAME" "${assets[@]}" --repo "$GH_REPO" --verify-tag --generate-notes

@@ -2,19 +2,14 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/gucliti/nervebus/internal/bus"
 	"github.com/gucliti/nervebus/internal/testutil"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -34,42 +29,12 @@ func (f *failNextPublishJS) Publish(ctx context.Context, subject string, payload
 
 func startLocalNATS(t *testing.T) string {
 	t.Helper()
-	natsBin := testutil.FindNATSServer(t)
-	port := freePort(t)
-	cmd := exec.Command(natsBin, "-a", "127.0.0.1", "-p", fmt.Sprintf("%d", port), "-js", "-sd", t.TempDir())
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start nats-server: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
-	return fmt.Sprintf("nats://127.0.0.1:%d", port)
+	return testutil.StartNATS(t)
 }
 
 func newReplicaBridge(t *testing.T, natsURL, name string) (*httptest.Server, *Server) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
-	nc, js, stream, err := bus.ConnectAndEnsureStream(ctx, natsURL, name)
-	if err != nil {
-		t.Fatalf("connect %s: %v", name, err)
-	}
-	t.Cleanup(func() { nc.Close() })
-
-	reviewKV, err := bus.EnsureReviewKV(ctx, js)
-	if err != nil {
-		t.Fatalf("ensure review kv %s: %v", name, err)
-	}
-	auth, err := LoadAuthFile(filepath.Join("..", "..", "auth.example.json"))
-	if err != nil {
-		t.Fatalf("load auth: %v", err)
-	}
-	srv := &Server{nc: nc, js: js, stream: stream, reviewKV: reviewKV, auth: auth, shutdownCtx: ctx}
-	ts := httptest.NewServer(srv.newHandler([]string{"http://127.0.0.1:5173"}))
-	t.Cleanup(ts.Close)
-	return ts, srv
+	return startBridgeTestServer(t, testBridgeOpts{natsURL: natsURL, connName: name})
 }
 
 func TestMultiReplicaReviewCAS(t *testing.T) {
@@ -140,18 +105,11 @@ func TestPublishFailOutboxRetry(t *testing.T) {
 	// Claim is still intact (not deleted), so a rival reject gets 409 Conflict.
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_fault_1/reject", "tok-board-operator", `{"feedback":"rival"}`, http.StatusConflict)
 
-	// Subsequent GET /api/reviews heals the pending_publish claim and delivers exactly once.
+	// Subsequent GET /api/reviews triggers async outbox healing and delivers once.
 	expectStatus(t, http.MethodGet, ts.URL+"/api/reviews", "tok-board-operator", "", http.StatusOK)
+	waitOutboxHealed(t, srv.reviewKV, "evt_fault_1")
 	_, msgs := pullTeamInbox(t, ts.URL, "platform-team", "tok-platform-agent")
 	if len(msgs) != 1 || !strings.Contains(string(msgs[0].Envelope), `"corr_id":"handoff_fault"`) {
 		t.Fatalf("expected 1 outbox-healed message with handoff_fault, got %+v", msgs)
-	}
-	entry, err := srv.reviewKV.Get(context.Background(), kvDecisionPrefix+"evt_fault_1")
-	if err != nil {
-		t.Fatalf("get kv: %v", err)
-	}
-	var dec reviewDecisionRecord
-	if err := json.Unmarshal(entry.Value(), &dec); err != nil || dec.PendingPublish {
-		t.Fatalf("expected PendingPublish=false after outbox retry, got %+v (err=%v)", dec, err)
 	}
 }

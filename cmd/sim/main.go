@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -12,9 +13,10 @@ import (
 	"time"
 
 	"github.com/gucliti/nervebus/internal/bus"
-
-	"github.com/nats-io/nats.go/jetstream"
+	"github.com/gucliti/nervebus/internal/client"
 )
+
+var version = "dev"
 
 func mustJSON(v any) json.RawMessage {
 	b, err := json.Marshal(v)
@@ -132,67 +134,122 @@ func buildCycleSteps(cycle int, now time.Time) []bus.Envelope {
 	return steps
 }
 
-func runCycle(ctx context.Context, js jetstream.JetStream, cycle int, interval time.Duration) bool {
+func verifyBridge(ctx context.Context, c *client.Client, rawURL string) error {
+	health, err := c.Health(ctx)
+	if err != nil {
+		return fmt.Errorf("connect bridge (%s): %w", bus.RedactURL(rawURL), err)
+	}
+	if !health.OK {
+		return fmt.Errorf("bridge (%s) reported unhealthy status", bus.RedactURL(rawURL))
+	}
+	who, err := c.WhoAmI(ctx)
+	if err != nil {
+		return fmt.Errorf("verify bridge identity (%s): %w", bus.RedactURL(rawURL), err)
+	}
+	if who.AuthEnabled && who.Role != "operator" {
+		return fmt.Errorf("simulator requires operator role in auth mode (got role=%q team=%q); set MSGBUS_TOKEN, -token, or -token-file", who.Role, who.Team)
+	}
+	return nil
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func runCycle(ctx context.Context, c *client.Client, cycle int, interval time.Duration) (int, error) {
 	steps := buildCycleSteps(cycle, time.Now())
+	published := 0
 	for i := range steps {
 		env := steps[i]
-		subj, ack, err := bus.PublishEnvelope(ctx, js, &env)
+		resp, err := c.PublishEvent(ctx, &env)
 		if err != nil {
 			if ctx.Err() != nil {
-				return false
+				return published, ctx.Err()
+			}
+			if errors.Is(err, client.ErrAuthFailed) {
+				return published, err
 			}
 			log.Printf("sim: publish error: %v", err)
 		} else {
-			log.Printf("sim: seq=%d subj=%s id=%s kind=%s summary=%q", ack.Sequence, subj, env.ID, env.Kind, env.Summary)
+			published++
+			log.Printf("sim: seq=%d subj=%s id=%s kind=%s summary=%q", resp.Seq, resp.Subject, resp.ID, env.Kind, env.Summary)
 		}
-
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(interval):
+		if err := sleepWithContext(ctx, interval); err != nil {
+			return published, err
 		}
 	}
-	return true
+	return published, nil
+}
+
+func runSimLoop(ctx context.Context, c *client.Client, interval time.Duration, once bool) error {
+	for cycle := 1; ; cycle++ {
+		published, err := runCycle(ctx, c, cycle, interval)
+		if err != nil {
+			return err
+		}
+		if once {
+			if published == 0 {
+				return fmt.Errorf("single cycle failed to publish any events")
+			}
+			log.Printf("sim: single cycle complete (%d events)", published)
+			return nil
+		}
+		if err := sleepWithContext(ctx, interval*2); err != nil {
+			return err
+		}
+	}
 }
 
 func main() {
 	var (
-		natsURL  = flag.String("nats", envOrDefault("NATS_URL", "nats://127.0.0.1:4222"), "NATS server URL")
-		interval = flag.Duration("interval", 4*time.Second, "Delay between simulated messages")
-		once     = flag.Bool("once", false, "Run a single scenario cycle and exit")
+		bridgeURL   = flag.String("url", envOrDefault("MSGBUS_URL", "http://127.0.0.1:8081"), "bus-bridge base URL")
+		token       = flag.String("token", "", "Bearer token (overrides -token-file and MSGBUS_TOKEN)")
+		tokenFile   = flag.String("token-file", "", "Optional file containing Bearer token (reloaded on 401)")
+		interval    = flag.Duration("interval", 4*time.Second, "Delay between simulated messages")
+		once        = flag.Bool("once", false, "Run a single scenario cycle and exit")
+		httpTimeout = flag.Duration("timeout", 10*time.Second, "Per-request HTTP timeout")
+		showVersion = flag.Bool("version", false, "Print sim version and exit")
 	)
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("sim %s (protocol_version=%d)\n", version, bus.ProtocolVersion)
+		return
+	}
+
+	if *interval < 0 || *httpTimeout <= 0 {
+		log.Fatalf("invalid timing flags: interval=%s timeout=%s", *interval, *httpTimeout)
+	}
+
+	c, err := client.NewFromTokenFlags(*bridgeURL, flag.CommandLine, *token, *tokenFile, *httpTimeout)
+	if err != nil {
+		log.Fatalf("configure client: %v", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	nc, js, _, err := bus.ConnectAndEnsureStream(ctx, *natsURL, "bus-sim")
-	if err != nil {
-		log.Fatalf("connect nats: %v", err)
+	if err := verifyBridge(ctx, c, *bridgeURL); err != nil {
+		log.Fatal(err)
 	}
-	defer func() {
-		if err := nc.Drain(); err != nil {
-			nc.Close()
-		}
-	}()
 
-	log.Printf("sim: connected to %s (3 agents per workspace, interval=%s, once=%v)", *natsURL, *interval, *once)
+	log.Printf("sim: connected to %s (3 agents per workspace, interval=%s, once=%v)", bus.RedactURL(*bridgeURL), *interval, *once)
 
-	for cycle := 1; ; cycle++ {
-		if !runCycle(ctx, js, cycle, *interval) {
-			log.Printf("sim: stopped cleanly")
-			return
-		}
-		if *once {
-			log.Printf("sim: single cycle complete")
-			return
-		}
-		select {
-		case <-ctx.Done():
-			log.Printf("sim: stopped cleanly")
-			return
-		case <-time.After(*interval * 2):
-		}
+	if err := runSimLoop(ctx, c, *interval, *once); err != nil && !errors.Is(err, context.Canceled) {
+		log.Fatalf("sim: %v", err)
+	}
+	if ctx.Err() != nil {
+		log.Printf("sim: stopped cleanly")
 	}
 }
 

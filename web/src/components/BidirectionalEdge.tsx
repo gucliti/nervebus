@@ -13,6 +13,8 @@ export type BidirectionalEdgeData = {
   label?: string;
   labelColor?: string;
   labelBg?: string;
+  selected?: boolean;
+  onLabelClick?: () => void;
 };
 
 interface Box {
@@ -76,6 +78,35 @@ function computeEndpoints(
   };
 }
 
+const EdgeLabelButton: React.FC<{
+  x: number;
+  y: number;
+  data: BidirectionalEdgeData;
+}> = ({ x, y, data }) => (
+  <EdgeLabelRenderer>
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        data.onLabelClick?.();
+      }}
+      style={{
+        position: 'absolute',
+        transform: `translate(-50%, -50%) translate(${x}px,${y}px)`,
+        pointerEvents: 'auto',
+        background: data.labelBg ?? 'rgba(255, 255, 255, 0.94)',
+        color: data.labelColor ?? '#334155',
+      }}
+      title="Click to filter these messages in Event Stream"
+      className={`cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap shadow-xs transition-colors hover:border-sky-500 hover:ring-2 hover:ring-sky-500/25 ${
+        data.selected ? 'border-sky-500 ring-2 ring-sky-500/30' : 'border-slate-300'
+      }`}
+    >
+      {data.label}
+    </button>
+  </EdgeLabelRenderer>
+);
+
 export const BidirectionalEdge: React.FC<
   EdgeProps<Edge<BidirectionalEdgeData>>
 > = ({
@@ -114,22 +145,7 @@ export const BidirectionalEdge: React.FC<
   return (
     <>
       <BaseEdge id={id} path={path} markerEnd={markerEnd} style={style} />
-      {data?.label && (
-        <EdgeLabelRenderer>
-          <div
-            style={{
-              position: 'absolute',
-              transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
-              pointerEvents: 'none',
-              background: data.labelBg ?? 'rgba(255, 255, 255, 0.94)',
-              color: data.labelColor ?? '#334155',
-            }}
-            className="rounded-md border border-slate-300 px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap shadow-xs"
-          >
-            {data.label}
-          </div>
-        </EdgeLabelRenderer>
-      )}
+      {data?.label && <EdgeLabelButton x={labelX} y={labelY} data={data} />}
     </>
   );
 };

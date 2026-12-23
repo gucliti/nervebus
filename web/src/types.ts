@@ -1,11 +1,14 @@
 export type EnvelopeKind = 'request' | 'response' | 'event' | 'artifact';
 
+export type LifecycleEventType = 'join' | 'rejoin' | 'heartbeat' | 'leave';
+
 export type AgentState =
   | 'idle'
   | 'working'
   | 'blocked'
   | 'done'
   | 'error'
+  | 'offline'
   | 'unknown';
 
 export interface ArtifactRef {
@@ -15,9 +18,18 @@ export interface ArtifactRef {
   title?: string;
 }
 
+export interface ReplyTo {
+  team?: string;
+  ws?: string;
+  agent?: string;
+  corr_id?: string;
+}
+
 export interface Envelope {
   id: string;
   ts: string;
+  received_at?: string;
+  schema_version?: number;
   trace_id?: string;
   corr_id?: string;
   draft_id?: string;
@@ -28,6 +40,7 @@ export interface Envelope {
   from: string;
   to?: string;
   kind: EnvelopeKind;
+  event_type?: LifecycleEventType;
   artifact_type?: string;
   state?: string;
   approved_by?: string;
@@ -35,6 +48,9 @@ export interface Envelope {
   summary?: string;
   payload?: unknown;
   refs?: ArtifactRef[];
+  reply_to?: ReplyTo;
+  hop?: number;
+  max_hops?: number;
 }
 
 export interface AgentRecord {
@@ -46,6 +62,7 @@ export interface AgentRecord {
   summary: string;
   stateUpdatedAt: string | null;
   lastSeenAt: string | null;
+  lastSeenServerAt?: string | null;
 }
 
 export interface EdgeRecord {
@@ -88,6 +105,21 @@ export interface ReviewRecord {
   decisionEvent?: Envelope;
 }
 
+export interface PresenceEntry {
+  team: string;
+  ws: string;
+  agent: string;
+  state: string;
+  summary?: string;
+  ts: string;
+}
+
+export interface PresenceSnapshot {
+  server_ts: string;
+  ttl_seconds: number;
+  agents: PresenceEntry[];
+}
+
 export interface BusState {
   events: Map<string, Envelope>;
   eventOrder: string[]; // newest-last IDs matching events Map
@@ -106,3 +138,9 @@ export interface ViewMode {
   level: 'global' | 'workspace';
   ws?: string;
 }
+
+export type EdgeFilter =
+  | { kind: 'crossWs'; fromWs: string; toWs: string; label: string }
+  | { kind: 'crossTeam'; fromTeam: string; toTeam: string; label: string }
+  | { kind: 'p2p'; srcKey: string; dstKey: string; label: string }
+  | { kind: 'toTeam'; fromWs: string; toTeam: string; label: string };

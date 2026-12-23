@@ -21,10 +21,20 @@ const (
 	StateBlocked       = "blocked"
 	StateDone          = "done"
 	StateError         = "error"
+	StateOffline       = "offline"
 	StatePendingReview = "pending_review"
 	StateRejected      = "rejected"
 
+	EventTypeJoin      = "join"
+	EventTypeRejoin    = "rejoin"
+	EventTypeHeartbeat = "heartbeat"
+	EventTypeLeave     = "leave"
+
 	ReservedInboxToken = "inbox"
+
+	CurrentSchemaVersion = 1
+	ProtocolVersion      = 1 // Bridge HTTP API version (distinct from envelope schema_version)
+	DefaultMaxHops       = 8
 )
 
 var tokenRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -53,27 +63,41 @@ func (r *Ref) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Envelope is the canonical message structure on AGENTS_STREAM (ADR-0002, ADR-0007, ADR-0008).
+// ReplyTo names the origin that should receive the final response when a
+// request is relayed across multiple hops (ADR-0013).
+type ReplyTo struct {
+	Team   string `json:"team,omitempty"`
+	WS     string `json:"ws,omitempty"`
+	Agent  string `json:"agent,omitempty"`
+	CorrID string `json:"corr_id,omitempty"`
+}
+
+// Envelope is the canonical message structure on AGENTS_STREAM (ADR-0002, ADR-0007, ADR-0008, ADR-0013).
 type Envelope struct {
-	ID           string          `json:"id,omitempty"`
-	TS           string          `json:"ts,omitempty"`
-	TraceID      string          `json:"trace_id,omitempty"`
-	CorrID       string          `json:"corr_id,omitempty"`
-	DraftID      string          `json:"draft_id,omitempty"`
-	Team         string          `json:"team,omitempty"`
-	ToTeam       string          `json:"to_team,omitempty"`
-	WS           string          `json:"ws"`
-	ToWS         string          `json:"to_ws,omitempty"`
-	From         string          `json:"from"`
-	To           string          `json:"to,omitempty"`
-	Kind         string          `json:"kind"`
-	ArtifactType string          `json:"artifact_type,omitempty"`
-	State        string          `json:"state,omitempty"`
-	ApprovedBy   string          `json:"approved_by,omitempty"`
-	RejectedBy   string          `json:"rejected_by,omitempty"`
-	Summary      string          `json:"summary,omitempty"`
-	Payload      json.RawMessage `json:"payload,omitempty"`
-	Refs         []Ref           `json:"refs,omitempty"`
+	ID            string          `json:"id,omitempty"`
+	TS            string          `json:"ts,omitempty"`
+	SchemaVersion int             `json:"schema_version,omitempty"`
+	TraceID       string          `json:"trace_id,omitempty"`
+	CorrID        string          `json:"corr_id,omitempty"`
+	DraftID       string          `json:"draft_id,omitempty"`
+	Team          string          `json:"team,omitempty"`
+	ToTeam        string          `json:"to_team,omitempty"`
+	WS            string          `json:"ws"`
+	ToWS          string          `json:"to_ws,omitempty"`
+	From          string          `json:"from"`
+	To            string          `json:"to,omitempty"`
+	Kind          string          `json:"kind"`
+	EventType     string          `json:"event_type,omitempty"`
+	ArtifactType  string          `json:"artifact_type,omitempty"`
+	State         string          `json:"state,omitempty"`
+	ApprovedBy    string          `json:"approved_by,omitempty"`
+	RejectedBy    string          `json:"rejected_by,omitempty"`
+	Summary       string          `json:"summary,omitempty"`
+	Payload       json.RawMessage `json:"payload,omitempty"`
+	Refs          []Ref           `json:"refs,omitempty"`
+	ReplyTo       *ReplyTo        `json:"reply_to,omitempty"`
+	Hop           int             `json:"hop,omitempty"`
+	MaxHops       int             `json:"max_hops,omitempty"`
 }
 
 func IsValidToken(s string) bool {
@@ -89,13 +113,16 @@ func GenerateID() string {
 	return "evt_" + hex.EncodeToString(b[:])
 }
 
-// FillDefaults populates missing id and ts fields.
+// FillDefaults populates missing id, ts, and schema_version fields.
 func (e *Envelope) FillDefaults(now time.Time) {
 	if e.ID == "" {
 		e.ID = GenerateID()
 	}
 	if e.TS == "" {
 		e.TS = now.UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	if e.SchemaVersion == 0 {
+		e.SchemaVersion = CurrentSchemaVersion
 	}
 }
 
@@ -112,8 +139,14 @@ func (e *Envelope) DestWS() string {
 	return e.WS
 }
 
-// Validate checks envelope fields against ADR-0002 / ADR-0007 / ADR-0008 rules.
+// Validate checks envelope fields against ADR-0002 / ADR-0007 / ADR-0008 / ADR-0013 rules.
 func (e *Envelope) Validate() error {
+	if err := e.validateVersionAndHops(); err != nil {
+		return err
+	}
+	if err := e.validateReplyTo(); err != nil {
+		return err
+	}
 	if err := e.validateTokens(); err != nil {
 		return err
 	}
@@ -149,7 +182,42 @@ func validateOptionalToken(field, val string) error {
 	return nil
 }
 
+func (e *Envelope) validateVersionAndHops() error {
+	if e.SchemaVersion < 0 {
+		return fmt.Errorf("invalid schema_version %d", e.SchemaVersion)
+	}
+	if e.Hop < 0 {
+		return fmt.Errorf("invalid hop %d", e.Hop)
+	}
+	if e.MaxHops < 0 {
+		return fmt.Errorf("invalid max_hops %d", e.MaxHops)
+	}
+	return nil
+}
+
+func (e *Envelope) validateReplyTo() error {
+	if e.ReplyTo == nil {
+		return nil
+	}
+	if e.ReplyTo.Team == "" && e.ReplyTo.Agent == "" {
+		return errors.New("reply_to requires at least one of team or agent")
+	}
+	if err := validateOptionalToken("reply_to.team", e.ReplyTo.Team); err != nil {
+		return err
+	}
+	if err := validateWorkspaceToken("reply_to.ws", e.ReplyTo.WS, false); err != nil {
+		return err
+	}
+	if err := validateOptionalToken("reply_to.agent", e.ReplyTo.Agent); err != nil {
+		return err
+	}
+	return validateOptionalToken("reply_to.corr_id", e.ReplyTo.CorrID)
+}
+
 func (e *Envelope) validateTokens() error {
+	if err := validateOptionalToken("id", e.ID); err != nil {
+		return err
+	}
 	if err := validateWorkspaceToken("ws", e.WS, true); err != nil {
 		return err
 	}
@@ -182,11 +250,48 @@ func (e *Envelope) validateTokens() error {
 	return validateOptionalToken("approved_by", e.ApprovedBy)
 }
 
+// IsHeartbeat reports whether the envelope is a periodic liveness heartbeat.
+// Checks structured event_type first, with a legacy summary fallback for older clients.
+func (e *Envelope) IsHeartbeat() bool {
+	if e.Kind != KindEvent {
+		return false
+	}
+	if e.EventType != "" {
+		return e.EventType == EventTypeHeartbeat
+	}
+	return (e.State == StateIdle && e.Summary == "runner idle heartbeat") ||
+		(e.State == StateWorking && e.Summary == "runner working heartbeat")
+}
+
+func validateEventTypeState(eventType, state string) error {
+	switch eventType {
+	case EventTypeJoin, EventTypeRejoin, EventTypeHeartbeat:
+		if state != StateIdle && state != StateWorking {
+			return fmt.Errorf("event_type=%s requires state idle or working, got %q", eventType, state)
+		}
+	case EventTypeLeave:
+		if state != StateOffline {
+			return fmt.Errorf("event_type=leave requires state offline, got %q", state)
+		}
+	default:
+		return fmt.Errorf("invalid event_type %q (must be join|rejoin|heartbeat|leave)", eventType)
+	}
+	return nil
+}
+
 func (e *Envelope) validateKindAndState() error {
+	if e.EventType != "" {
+		if e.Kind != KindEvent {
+			return fmt.Errorf("event_type is only allowed for kind=event, got %q", e.Kind)
+		}
+		if err := validateEventTypeState(e.EventType, e.State); err != nil {
+			return err
+		}
+	}
 	switch e.Kind {
 	case KindEvent:
 		if !isAgentState(e.State) {
-			return fmt.Errorf("kind=event requires valid state (idle|working|blocked|done|error), got %q", e.State)
+			return fmt.Errorf("kind=event requires valid state (idle|working|blocked|done|error|offline), got %q", e.State)
 		}
 		return nil
 	case KindArtifact:
@@ -225,7 +330,7 @@ func (e *Envelope) validateReviewRules() error {
 
 func isAgentState(s string) bool {
 	switch s {
-	case StateIdle, StateWorking, StateBlocked, StateDone, StateError:
+	case StateIdle, StateWorking, StateBlocked, StateDone, StateError, StateOffline:
 		return true
 	default:
 		return false

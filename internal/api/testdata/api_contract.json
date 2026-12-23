@@ -1,0 +1,222 @@
+{
+  "error": {
+    "error": "unauthorized"
+  },
+  "publish": {
+    "id": "evt_1",
+    "subject": "agents.inbox.team-b.request",
+    "seq": 10,
+    "duplicate": false
+  },
+  "whoami": {
+    "auth_enabled": true,
+    "bridge_version": "dev",
+    "protocol_version": 1,
+    "capabilities": ["presence_v1"],
+    "role": "agent",
+    "name": "pi_a",
+    "team": "team-a",
+    "allowed_workspaces": ["ws_a"],
+    "default_ws": "ws_a"
+  },
+  "health": {
+    "ok": true,
+    "bridge_version": "dev",
+    "protocol_version": 1,
+    "nats": "connected",
+    "stream": "AGENTS_STREAM",
+    "msgs": 5,
+    "last_seq": 5,
+    "presence_stream": "ok",
+    "review_kv": "ok",
+    "capabilities": ["presence_v1"]
+  },
+  "inbox_manual_ack": {
+    "consumer": "inb_6_team-b_default",
+    "max_deliver": 5,
+    "messages": [
+      {
+        "seq": 10,
+        "subject": "agents.inbox.team-b.request",
+        "num_delivered": 1,
+        "ack_token": "dG9r",
+        "envelope": {
+          "id": "evt_1",
+          "ts": "2026-12-22T15:00:00.000Z",
+          "schema_version": 1,
+          "trace_id": "trc_1",
+          "corr_id": "c_1",
+          "team": "team-a",
+          "to_team": "team-b",
+          "ws": "ws_a",
+          "from": "pi_a",
+          "kind": "request",
+          "summary": "Review API"
+        }
+      }
+    ]
+  },
+  "inbox_auto_ack": {
+    "consumer": "inb_6_team-b_auto",
+    "max_deliver": 5,
+    "messages": [
+      {
+        "seq": 11,
+        "subject": "agents.inbox.team-b.request",
+        "num_delivered": 1,
+        "envelope": {
+          "id": "evt_2",
+          "ts": "2026-12-22T15:00:01.000Z",
+          "schema_version": 1,
+          "team": "team-a",
+          "to_team": "team-b",
+          "ws": "ws_a",
+          "from": "pi_a",
+          "kind": "request",
+          "summary": "Auto-acked notice"
+        }
+      }
+    ]
+  },
+  "inbox_ack_req": {
+    "ack_token": "dG9r",
+    "action": "ack"
+  },
+  "inbox_ack": {
+    "ok": true,
+    "action": "ack",
+    "consumer": "inb_6_team-b_default"
+  },
+  "consumers": {
+    "consumers": [
+      {
+        "name": "inb_6_team-b_default",
+        "kind": "team",
+        "owner": "team-b",
+        "filter_subject": "agents.inbox.team-b.*",
+        "num_pending": 0,
+        "num_ack_pending": 1,
+        "num_redelivered": 0,
+        "deliver_policy": "all",
+        "inactive_threshold": "24h0m0s"
+      }
+    ],
+    "max_per_owner": 16,
+    "stream_max_consumers": 256
+  },
+  "delete_consumer": {
+    "ok": true,
+    "deleted": "inb_6_team-b_default"
+  },
+  "presence": {
+    "server_ts": "2026-12-22T15:00:05.000Z",
+    "ttl_seconds": 180,
+    "agents": [
+      {
+        "team": "team-a",
+        "ws": "ws_a",
+        "agent": "pi_a",
+        "state": "idle",
+        "summary": "ready",
+        "ts": "2026-12-22T15:00:00.000Z"
+      }
+    ]
+  },
+  "reviews": {
+    "reviews": [
+      {
+        "draft_id": "evt_art_1",
+        "draft": {
+          "id": "evt_art_1",
+          "ts": "2026-12-22T15:00:00.000Z",
+          "schema_version": 1,
+          "trace_id": "trc_1",
+          "corr_id": "c_art_1",
+          "team": "team-a",
+          "to_team": "team-b",
+          "ws": "ws_a",
+          "from": "pi_a",
+          "kind": "artifact",
+          "artifact_type": "openapi_spec",
+          "state": "pending_review",
+          "summary": "Spec draft"
+        },
+        "status": "pending"
+      },
+      {
+        "draft_id": "evt_art_0",
+        "draft": {
+          "id": "evt_art_0",
+          "ts": "2026-12-22T14:58:00.000Z",
+          "schema_version": 1,
+          "trace_id": "trc_0",
+          "corr_id": "c_art_0",
+          "team": "team-a",
+          "to_team": "team-b",
+          "ws": "ws_a",
+          "from": "pi_a",
+          "kind": "artifact",
+          "artifact_type": "openapi_spec",
+          "state": "pending_review",
+          "summary": "Approved spec"
+        },
+        "status": "approved",
+        "decision_event": {
+          "id": "evt_apv_evt_art_0",
+          "ts": "2026-12-22T14:59:00.000Z",
+          "schema_version": 1,
+          "trace_id": "trc_0",
+          "corr_id": "c_art_0",
+          "draft_id": "evt_art_0",
+          "team": "team-a",
+          "to_team": "team-b",
+          "ws": "ws_a",
+          "from": "pi_a",
+          "kind": "artifact",
+          "artifact_type": "openapi_spec",
+          "approved_by": "human_ops",
+          "summary": "Approved spec"
+        }
+      }
+    ]
+  },
+  "reject_req": {
+    "feedback": "Add auth section"
+  },
+  "review_approve": {
+    "id": "evt_apv_evt_art_1",
+    "draft_id": "evt_art_1",
+    "subject": "agents.inbox.team-b.artifact",
+    "seq": 12,
+    "duplicate": false,
+    "approved_by": "human_ops"
+  },
+  "review_reject": {
+    "id": "evt_rej_evt_art_1",
+    "draft_id": "evt_art_1",
+    "subject": "agents.inbox.team-a.response",
+    "seq": 13,
+    "duplicate": false,
+    "rejected_by": "human_ops"
+  },
+  "stream_reset": {
+    "reason": "evicted",
+    "requested_since": 1,
+    "first_seq": 50,
+    "last_seq": 100
+  },
+  "sse_envelope": {
+    "id": "evt_1",
+    "ts": "2026-12-22T15:00:00.000Z",
+    "received_at": "2026-12-22T15:00:00.050Z",
+    "schema_version": 1,
+    "trace_id": "trc_1",
+    "corr_id": "c_1",
+    "team": "team-a",
+    "to_team": "team-b",
+    "ws": "ws_a",
+    "from": "pi_a",
+    "kind": "request",
+    "summary": "Review API"
+  }
+}

@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gucliti/nervebus/internal/bus"
@@ -113,16 +117,14 @@ func TestAckTokenAndOwner(t *testing.T) {
 }
 
 func TestAuthBoundaries(t *testing.T) {
-	store := &AuthStore{
-		enabled: true,
-		tokens: map[string]Principal{
-			"tok-fe": {Token: "tok-fe", Name: "fe-agent", Team: "frontend-squad", AllowedWorkspaces: []string{"web_ui"}, Role: RoleAgent},
-			"tok-op": {Token: "tok-op", Name: "human_alice", Team: "frontend-squad", AllowedWorkspaces: []string{"*"}, Role: RoleOperator},
-		},
+	tokens := map[string]Principal{
+		"tok-fe": {Token: "tok-fe", Name: "fe-agent", Team: "frontend-squad", AllowedWorkspaces: []string{"web_ui"}, Role: RoleAgent},
+		"tok-op": {Token: "tok-op", Name: "human_alice", Team: "frontend-squad", AllowedWorkspaces: []string{"*"}, Role: RoleOperator},
 	}
+	store := newAuthStore(tokens)
 
-	fe := store.tokens["tok-fe"]
-	op := store.tokens["tok-op"]
+	fe := tokens["tok-fe"]
+	op := tokens["tok-op"]
 
 	// Agent cannot directly publish cross-team artifact without pending_review (L2 gate enforced).
 	bypassArtifact := &bus.Envelope{
@@ -206,36 +208,6 @@ func TestAuthBoundaries(t *testing.T) {
 	}
 }
 
-func TestApplyDecisionToReviews(t *testing.T) {
-	reviews := map[string]*reviewItem{
-		"evt_d1": {DraftID: "evt_d1", Status: "pending"},
-	}
-
-	// Rejection without server-stamped rejected_by must be ignored.
-	applyDecisionToReviews(reviews, bus.Envelope{
-		CorrID: "evt_d1", Kind: bus.KindResponse, State: bus.StateRejected, From: "pi_fe",
-	})
-	if reviews["evt_d1"].Status != "pending" {
-		t.Fatalf("expected unstamped rejection ignored, got %q", reviews["evt_d1"].Status)
-	}
-
-	// Stamped rejection transitions pending -> rejected.
-	applyDecisionToReviews(reviews, bus.Envelope{
-		CorrID: "evt_d1", Kind: bus.KindResponse, State: bus.StateRejected, RejectedBy: "human_alice",
-	})
-	if reviews["evt_d1"].Status != "rejected" {
-		t.Fatalf("expected rejected, got %q", reviews["evt_d1"].Status)
-	}
-
-	// Once decided, a later approval cannot flip a rejected draft.
-	applyDecisionToReviews(reviews, bus.Envelope{
-		CorrID: "evt_d1", Kind: bus.KindArtifact, ApprovedBy: "human_alice",
-	})
-	if reviews["evt_d1"].Status != "rejected" {
-		t.Fatalf("expected decision to remain rejected, got %q", reviews["evt_d1"].Status)
-	}
-}
-
 func TestCORSAndContentType(t *testing.T) {
 	allowed := parseCORSOrigins("http://127.0.0.1:5173, http://localhost:5173")
 	h := corsMiddleware(allowed, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -305,5 +277,89 @@ func TestHealthcheckURLAndProbe(t *testing.T) {
 	defer badSrv.Close()
 	if err := runHealthcheck(badSrv.URL); err == nil {
 		t.Fatalf("expected unhealthy probe to fail")
+	}
+}
+
+func callWhoAmI(t *testing.T, h http.Handler, token string) map[string]any {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/whoami", nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("/api/whoami(%q) = %d, want 200", token, rr.Code)
+	}
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("expected Cache-Control=no-store, got %q", got)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode whoami: %v", err)
+	}
+	return out
+}
+
+func TestWhoAmIHandler(t *testing.T) {
+	store := newAuthStore(map[string]Principal{
+		"tok-fe":    {Token: "tok-fe", Name: "fe-agent", Team: "frontend-squad", AllowedWorkspaces: []string{"web_ui"}, Role: RoleAgent},
+		"tok-multi": {Token: "tok-multi", Name: "multi-agent", Team: "platform-team", AllowedWorkspaces: []string{"core_api", "billing_api"}, Role: RoleAgent},
+		"tok-op":    {Token: "tok-op", Name: "human_alice", Team: "frontend-squad", AllowedWorkspaces: []string{"*"}, Role: RoleOperator},
+	})
+	h := (&Server{auth: store}).newHandler(nil)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/whoami", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/whoami = %d, want 401", rec.Code)
+	}
+
+	fe := callWhoAmI(t, h, "tok-fe")
+	if fe["auth_enabled"] != true || fe["role"] != RoleAgent || fe["team"] != "frontend-squad" || fe["default_ws"] != "web_ui" {
+		t.Fatalf("unexpected fe whoami: %+v", fe)
+	}
+	if got := callWhoAmI(t, h, "tok-multi")["default_ws"]; got != "" {
+		t.Fatalf("expected empty default_ws for multi-workspace token, got %q", got)
+	}
+	op := callWhoAmI(t, h, "tok-op")
+	if op["role"] != RoleOperator || op["default_ws"] != "" || op["name"] != "human_alice" {
+		t.Fatalf("unexpected operator whoami: %+v", op)
+	}
+
+	open := callWhoAmI(t, (&Server{auth: NewDisabledAuth()}).newHandler(nil), "")
+	if open["auth_enabled"] != false || open["role"] != RoleOperator {
+		t.Fatalf("unexpected no-auth whoami: %+v", open)
+	}
+}
+
+func TestLogPresenceEvent(t *testing.T) {
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origOut)
+
+	// Heartbeat and duplicate must stay silent.
+	logPresenceEvent(&bus.Envelope{Team: "t1", WS: "w1", From: "a1", Kind: bus.KindEvent, EventType: bus.EventTypeHeartbeat, State: bus.StateIdle, Summary: "SECRET_HB"}, 1, false)
+	logPresenceEvent(&bus.Envelope{Team: "t1", WS: "w1", From: "a1", Kind: bus.KindEvent, EventType: bus.EventTypeJoin, State: bus.StateIdle, Summary: "SECRET_DUP"}, 2, true)
+	if buf.Len() != 0 {
+		t.Fatalf("expected no log for heartbeat/duplicate, got: %s", buf.String())
+	}
+
+	// Structured join logs action without raw untrusted summary.
+	logPresenceEvent(&bus.Envelope{Team: "t1", WS: "w1", From: "a1", Kind: bus.KindEvent, EventType: bus.EventTypeJoin, State: bus.StateIdle, Summary: "RAW_INJECTION\nFAKE_LINE"}, 3, false)
+	out := buf.String()
+	if !strings.Contains(out, "bridge: agent join team=t1 ws=w1 agent=a1 state=idle seq=3") {
+		t.Fatalf("unexpected structured join log: %s", out)
+	}
+	if strings.Contains(out, "RAW_INJECTION") || strings.Contains(out, "FAKE_LINE") {
+		t.Fatalf("raw summary must not be logged: %s", out)
+	}
+
+	// Legacy summary fallback still logs rejoin.
+	buf.Reset()
+	logPresenceEvent(&bus.Envelope{Team: "t1", WS: "w1", From: "a1", Kind: bus.KindEvent, State: bus.StateIdle, Summary: "pi interactive session reconnected"}, 4, false)
+	if !strings.Contains(buf.String(), "bridge: agent rejoin") {
+		t.Fatalf("expected legacy rejoin log, got: %s", buf.String())
 	}
 }

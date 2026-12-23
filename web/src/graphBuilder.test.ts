@@ -1,0 +1,73 @@
+import { describe, expect, it } from 'vitest';
+import { applyEnvelope, createInitialBusState } from './reducer';
+import { buildTraceHighlight } from './filters';
+import { buildGlobalGraph, buildWorkspaceGraph, GraphBuildOpts } from './graphBuilder';
+import { Envelope } from './types';
+
+const NOW = Date.parse('2026-12-22T18:00:00.000Z');
+
+function makeEnv(partial: Partial<Envelope>): Envelope {
+  return {
+    id: partial.id || `evt_${Math.random().toString(16).slice(2)}`,
+    ts: new Date(NOW).toISOString(),
+    ws: 'team-a',
+    team: 'team-a',
+    from: 'pi_a',
+    kind: 'request',
+    ...partial,
+  };
+}
+
+function baseOpts(busState: ReturnType<typeof createInitialBusState>, extra: Partial<GraphBuildOpts> = {}): GraphBuildOpts {
+  return {
+    busState,
+    nowMs: NOW,
+    hideOffline: false,
+    getPosition: (_id, fallback) => fallback,
+    onSelectWorkspace: () => {},
+    onSelectEdge: () => {},
+    selectedEdgeId: '',
+    traceHL: null,
+    ...extra,
+  };
+}
+
+describe('graphBuilder', () => {
+  it('renders dashed crossTeam edges on global graph when to_ws is omitted', () => {
+    let s = createInitialBusState();
+    s = applyEnvelope(s, makeEnv({ id: 'e1', team: 'team-a', ws: 'team-a', from: 'pi_a', kind: 'event', state: 'idle' }), 1, NOW);
+    s = applyEnvelope(s, makeEnv({ id: 'e2', team: 'team-b', ws: 'team-b', from: 'pi_b', kind: 'event', state: 'idle' }), 2, NOW);
+    s = applyEnvelope(s, makeEnv({ id: 'e3', team: 'team-a', ws: 'team-a', to_team: 'team-b', to_ws: undefined, trace_id: 't1', summary: 'handoff' }), 3, NOW);
+
+    const hl = buildTraceHighlight(s, 't1');
+    const g = buildGlobalGraph(baseOpts(s, { traceHL: hl }));
+    expect(g.desiredNodes.map((n) => n.id).sort()).toEqual(['team-a', 'team-b']);
+    expect(g.edges).toHaveLength(1);
+    expect(g.edges[0].id).toBe('xtm-team-a->team-b');
+    expect(g.edges[0].source).toBe('team-a');
+    expect(g.edges[0].target).toBe('team-b');
+    expect(g.edges[0].style?.strokeDasharray).toBe('6 3');
+    expect(g.edges[0].style?.opacity).toBe(1);
+  });
+
+  it('does not duplicate edges when crossWs already covers the team pair', () => {
+    let s = createInitialBusState();
+    s = applyEnvelope(s, makeEnv({ id: 'e1', team: 'team-a', ws: 'ws_a', from: 'pi_a', kind: 'event', state: 'idle' }), 1, NOW);
+    s = applyEnvelope(s, makeEnv({ id: 'e2', team: 'team-b', ws: 'ws_b', from: 'pi_b', kind: 'event', state: 'idle' }), 2, NOW);
+    s = applyEnvelope(s, makeEnv({ id: 'e3', team: 'team-a', ws: 'ws_a', to_team: 'team-b', to_ws: 'ws_b', summary: 'direct ws' }), 3, NOW);
+
+    const g = buildGlobalGraph(baseOpts(s));
+    expect(g.edges).toHaveLength(1);
+    expect(g.edges[0].id).toBe('xws-ws_a->ws_b');
+  });
+
+  it('renders virtual inbox node in workspace view for cross-team requests', () => {
+    let s = createInitialBusState();
+    s = applyEnvelope(s, makeEnv({ id: 'e1', team: 'team-a', ws: 'team-a', from: 'pi_a', kind: 'event', state: 'idle' }), 1, NOW);
+    s = applyEnvelope(s, makeEnv({ id: 'e2', team: 'team-a', ws: 'team-a', to_team: 'team-b', summary: 'relay' }), 2, NOW);
+
+    const ws = buildWorkspaceGraph('team-a', baseOpts(s));
+    expect(ws.desiredNodes.some((n) => n.id === 'inbox/team-b')).toBe(true);
+    expect(ws.edges.some((e) => e.id === 'ct-team-a->team-b')).toBe(true);
+  });
+});

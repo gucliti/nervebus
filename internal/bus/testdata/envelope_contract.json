@@ -1,0 +1,146 @@
+[
+  {
+    "id": "evt_a_to_b_req_1",
+    "ts": "2026-12-22T15:00:00.000Z",
+    "schema_version": 1,
+    "trace_id": "trc_chain_1",
+    "corr_id": "c_chain_1",
+    "team": "team-a",
+    "to_team": "team-b",
+    "ws": "ws_a",
+    "from": "agent_a",
+    "to": "agent_b",
+    "kind": "request",
+    "summary": "A -> B request",
+    "reply_to": {
+      "team": "team-a",
+      "ws": "ws_a",
+      "agent": "agent_a",
+      "corr_id": "c_chain_1"
+    },
+    "hop": 0,
+    "max_hops": 4
+  },
+  {
+    "id": "evt_b_to_c_req_1",
+    "ts": "2026-12-22T15:00:01.000Z",
+    "schema_version": 1,
+    "trace_id": "trc_chain_1",
+    "corr_id": "c_bc",
+    "team": "team-b",
+    "to_team": "team-c",
+    "ws": "ws_b",
+    "from": "agent_b",
+    "to": "agent_c",
+    "kind": "request",
+    "summary": "B -> C forwarded request",
+    "reply_to": {
+      "team": "team-a",
+      "ws": "ws_a",
+      "agent": "agent_a",
+      "corr_id": "c_chain_1"
+    },
+    "hop": 1,
+    "max_hops": 4
+  },
+  {
+    "id": "evt_c_to_a_resp_1",
+    "ts": "2026-12-22T15:00:02.000Z",
+    "schema_version": 1,
+    "trace_id": "trc_chain_1",
+    "corr_id": "c_chain_1",
+    "team": "team-c",
+    "to_team": "team-a",
+    "ws": "ws_c",
+    "from": "agent_c",
+    "to": "agent_a",
+    "kind": "response",
+    "summary": "C -> A response",
+    "hop": 2,
+    "max_hops": 4
+  },
+  {
+    "id": "evt_art_pending_1",
+    "ts": "2026-12-22T15:00:03.000Z",
+    "schema_version": 1,
+    "trace_id": "trc_art_1",
+    "corr_id": "c_art_1",
+    "team": "team-a",
+    "to_team": "team-b",
+    "ws": "ws_a",
+    "to_ws": "ws_b",
+    "from": "agent_a",
+    "kind": "artifact",
+    "artifact_type": "openapi_spec",
+    "state": "pending_review",
+    "summary": "Orders v2 draft",
+    "payload": {
+      "version": "2.0.0"
+    },
+    "refs": [
+      {
+        "uri": "https://intranet.local/specs/orders-v2.yaml",
+        "content_type": "application/yaml",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "title": "orders-v2.yaml"
+      }
+    ]
+  },
+  {
+    "id": "evt_apv_evt_art_pending_1",
+    "ts": "2026-12-22T15:00:04.000Z",
+    "schema_version": 1,
+    "trace_id": "trc_art_1",
+    "corr_id": "c_art_1",
+    "draft_id": "evt_art_pending_1",
+    "team": "team-a",
+    "to_team": "team-b",
+    "ws": "ws_a",
+    "to_ws": "ws_b",
+    "from": "agent_a",
+    "kind": "artifact",
+    "artifact_type": "openapi_spec",
+    "approved_by": "human_ops",
+    "summary": "Orders v2 draft",
+    "refs": [
+      {
+        "uri": "https://intranet.local/specs/orders-v2.yaml",
+        "content_type": "application/yaml",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "title": "orders-v2.yaml"
+      }
+    ]
+  },
+  {
+    "id": "evt_rej_evt_art_pending_2",
+    "ts": "2026-12-22T15:00:05.000Z",
+    "schema_version": 1,
+    "trace_id": "trc_art_2",
+    "corr_id": "c_art_2",
+    "draft_id": "evt_art_pending_2",
+    "team": "team-a",
+    "ws": "ws_a",
+    "from": "human_ops",
+    "to": "agent_a",
+    "kind": "response",
+    "state": "rejected",
+    "rejected_by": "human_ops",
+    "summary": "Add auth examples",
+    "payload": {
+      "action": "reject",
+      "draft_id": "evt_art_pending_2"
+    }
+  },
+  {
+    "id": "evt_hb_contract_1",
+    "ts": "2026-12-22T15:00:06.000Z",
+    "schema_version": 1,
+    "team": "team-a",
+    "ws": "ws_a",
+    "from": "agent_a",
+    "kind": "event",
+    "event_type": "heartbeat",
+    "state": "working",
+    "summary": "runner working heartbeat"
+  }
+]

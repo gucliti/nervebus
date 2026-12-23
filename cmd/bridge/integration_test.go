@@ -1,84 +1,29 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gucliti/nervebus/internal/api"
 	"github.com/gucliti/nervebus/internal/bus"
 	"github.com/gucliti/nervebus/internal/testutil"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-func freePort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("free port: %v", err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
-	return port
-}
-
 func startTestBridgeEnv(t *testing.T) (*httptest.Server, jetstream.Stream, jetstream.KeyValue) {
 	t.Helper()
-	natsBin := testutil.FindNATSServer(t)
-
-	port := freePort(t)
-	storeDir := t.TempDir()
-	cmd := exec.Command(natsBin, "-a", "127.0.0.1", "-p", fmt.Sprintf("%d", port), "-js", "-sd", storeDir)
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start nats-server: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+	ts, srv := startBridgeTestServer(t, testBridgeOpts{
+		maxConsumersPerOwner: defaultMaxConsumersPerOwner,
+		consumerInactiveTTL:  defaultConsumerInactiveTTL,
 	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
-	natsURL := fmt.Sprintf("nats://127.0.0.1:%d", port)
-	nc, js, stream, err := bus.ConnectAndEnsureStream(ctx, natsURL, "bridge-test")
-	if err != nil {
-		t.Fatalf("connect nats: %v", err)
-	}
-	t.Cleanup(func() { nc.Close() })
-
-	reviewKV, err := bus.EnsureReviewKV(ctx, js)
-	if err != nil {
-		t.Fatalf("ensure review kv: %v", err)
-	}
-
-	auth, err := LoadAuthFile(filepath.Join("..", "..", "auth.example.json"))
-	if err != nil {
-		t.Fatalf("load auth.example.json: %v", err)
-	}
-
-	srv := &Server{
-		nc:          nc,
-		js:          js,
-		stream:      stream,
-		reviewKV:    reviewKV,
-		auth:        auth,
-		shutdownCtx: ctx,
-	}
-	ts := httptest.NewServer(srv.newHandler([]string{"http://127.0.0.1:5173"}))
-	t.Cleanup(ts.Close)
-	return ts, stream, reviewKV
+	return ts, srv.stream, srv.reviewKV
 }
 
 func startTestBridge(t *testing.T) *httptest.Server {
@@ -115,17 +60,14 @@ func expectStatus(t *testing.T, method, url, token, body string, want int) {
 	}
 }
 
-func pullTeamInbox(t *testing.T, baseURL, team, token string) (int, []inboxMessage) {
+func pullTeamInbox(t *testing.T, baseURL, team, token string) (int, []api.InboxItem) {
 	t.Helper()
 	r := doJSONReq(t, http.MethodGet, baseURL+"/api/inbox?team="+team+"&max=5", token, "")
 	defer r.Body.Close()
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("inbox get = %d, want 200", r.StatusCode)
 	}
-	var out struct {
-		MaxDeliver int            `json:"max_deliver"`
-		Messages   []inboxMessage `json:"messages"`
-	}
+	var out api.InboxResponse
 	if err := json.NewDecoder(r.Body).Decode(&out); err != nil {
 		t.Fatalf("decode inbox: %v", err)
 	}
@@ -134,27 +76,9 @@ func pullTeamInbox(t *testing.T, baseURL, team, token string) (int, []inboxMessa
 
 func assertSSEStream(t *testing.T, baseURL string) {
 	t.Helper()
-	sseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/api/stream?last_n=2", nil)
-	req.Header.Set("Authorization", "Bearer tok-board-operator")
-	sseResp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("sse connect: %v", err)
-	}
-	defer sseResp.Body.Close()
-
-	var buf bytes.Buffer
-	scanner := bufio.NewScanner(sseResp.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		buf.WriteString(line + "\n")
-		if strings.HasPrefix(line, "data:") {
-			break
-		}
-	}
-	if !strings.Contains(buf.String(), ": connected") || !strings.Contains(buf.String(), "event: msg") {
-		t.Fatalf("unexpected SSE output: %q", buf.String())
+	out := testutil.ReadSSE(t, baseURL, "tok-board-operator", 1*time.Second)
+	if !strings.Contains(out, ": connected") || !strings.Contains(out, "event: msg") {
+		t.Fatalf("unexpected SSE output: %q", out)
 	}
 }
 
@@ -282,6 +206,27 @@ func TestReviewAtomicCAS(t *testing.T) {
 	}
 }
 
+func waitOutboxHealed(t *testing.T, reviewKV jetstream.KeyValue, draftID string) {
+	t.Helper()
+	tick := time.NewTicker(15 * time.Millisecond)
+	defer tick.Stop()
+	timeout := time.NewTimer(2 * time.Second)
+	defer timeout.Stop()
+	for {
+		if entry, err := reviewKV.Get(context.Background(), kvDecisionPrefix+draftID); err == nil {
+			var rec reviewDecisionRecord
+			if json.Unmarshal(entry.Value(), &rec) == nil && !rec.PendingPublish {
+				return
+			}
+		}
+		select {
+		case <-timeout.C:
+			t.Fatalf("timed out waiting for outbox heal %s", draftID)
+		case <-tick.C:
+		}
+	}
+}
+
 func TestReviewOutboxHeal(t *testing.T) {
 	ts, _, reviewKV := startTestBridgeEnv(t)
 
@@ -293,7 +238,8 @@ func TestReviewOutboxHeal(t *testing.T) {
 		Status:         "approved",
 		PendingPublish: true,
 		Event: bus.Envelope{
-			ID: "evt_apv_evt_stuck_1", CorrID: "evt_stuck_1", Team: "frontend-squad", ToTeam: "platform-team",
+			ID: "evt_apv_evt_stuck_1", TS: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+			CorrID: "evt_stuck_1", Team: "frontend-squad", ToTeam: "platform-team",
 			WS: "web_ui", From: "pi_fe", Kind: bus.KindArtifact, ArtifactType: "spec", ApprovedBy: "human_ops", Summary: "Crash heal",
 		},
 	})
@@ -311,19 +257,12 @@ func TestReviewOutboxHeal(t *testing.T) {
 	}
 
 	expectStatus(t, http.MethodGet, ts.URL+"/api/reviews", "tok-board-operator", "", http.StatusOK)
+	waitOutboxHealed(t, reviewKV, "evt_stuck_1")
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_stuck_1/approve", "tok-board-operator", `{}`, http.StatusConflict)
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_legacy_1/approve", "tok-board-operator", `{}`, http.StatusConflict)
 	_, healed := pullTeamInbox(t, ts.URL, "platform-team", "tok-platform-agent")
 	if len(healed) != 1 || !strings.Contains(string(healed[0].Envelope), "evt_apv_evt_stuck_1") {
 		t.Fatalf("expected only healed evt_apv_evt_stuck_1 (not legacy replay), got %+v", healed)
-	}
-	entry, err := reviewKV.Get(context.Background(), kvDecisionPrefix+"evt_stuck_1")
-	if err != nil {
-		t.Fatalf("get healed kv: %v", err)
-	}
-	var after reviewDecisionRecord
-	if err := json.Unmarshal(entry.Value(), &after); err != nil || after.PendingPublish {
-		t.Fatalf("expected healed record PendingPublish=false, got %+v (err=%v)", after, err)
 	}
 
 	// 3. Out-of-band approved_by/rejected_by/draft_id/state=rejected on POST /api/events is rejected even for operators.

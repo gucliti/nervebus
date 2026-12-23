@@ -11,13 +11,14 @@ COPY cmd ./cmd
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
+ARG VERSION=dev
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/bus-bridge ./cmd/bridge && \
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/bus-bridge ./cmd/bridge && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/sim ./cmd/sim && \
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/sim ./cmd/sim && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/bus-runner ./cmd/runner
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/nervebus ./cmd/nervebus
 
 FROM scratch AS bridge
 COPY --from=builder /out/bus-bridge /bus-bridge
@@ -30,7 +31,7 @@ COPY --from=builder /out/sim /sim
 USER 65532:65532
 ENTRYPOINT ["/sim"]
 
-FROM scratch AS runner
-COPY --from=builder /out/bus-runner /bus-runner
+FROM scratch AS nervebus
+COPY --from=builder /out/nervebus /nervebus
 USER 65532:65532
-ENTRYPOINT ["/bus-runner"]
+ENTRYPOINT ["/nervebus"]
