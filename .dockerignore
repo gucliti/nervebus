@@ -1,6 +1,8 @@
 .git
 .agents
+.adr
 bin
+dist
 jetstream
 web/node_modules
 web/dist
@@ -8,7 +10,7 @@ web/dist
 *.jsonl
 *.tsbuildinfo
 auth.json
-.env
-.env.*
+.env*
+!*.env.example
 *.pem
 *.key

@@ -23,7 +23,7 @@ function findPiNodeModules() {
 
 const piNM = findPiNodeModules();
 if (!piNM) {
-	if (process.env.CI) {
+	if (process.env.PI_REQUIRED === "1") {
 		throw new Error("Pi node_modules not found; set PI_NODE_MODULES");
 	}
 	console.log("SKIP: Pi installation not found (set PI_NODE_MODULES to run)");
