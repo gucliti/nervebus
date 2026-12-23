@@ -215,6 +215,7 @@ interface Props {
   view: ViewMode;
   nowMs: number;
   hideOffline: boolean;
+  teamFocus?: string;
   selectedEdge: EdgeFilter | null;
   traceHighlight: TraceHighlight | null;
   onSelectWorkspace: (ws: string) => void;
@@ -227,6 +228,7 @@ export const TopologyCanvas: React.FC<Props> = ({
   view,
   nowMs,
   hideOffline,
+  teamFocus,
   selectedEdge,
   traceHighlight,
   onSelectWorkspace,
@@ -247,6 +249,7 @@ export const TopologyCanvas: React.FC<Props> = ({
       busState,
       nowMs,
       hideOffline,
+      teamFocus,
       getPosition: getInitialPosition,
       onSelectWorkspace,
       onSelectEdge,
@@ -254,7 +257,7 @@ export const TopologyCanvas: React.FC<Props> = ({
       traceHL: traceHighlight,
     };
     return view.level === 'global' ? buildGlobalGraph(opts) : buildWorkspaceGraph(view.ws!, opts);
-  }, [busState, view, nowMs, hideOffline, getInitialPosition, onSelectWorkspace, onSelectEdge, selectedEdgeId, traceHighlight]);
+  }, [busState, view, nowMs, hideOffline, teamFocus, getInitialPosition, onSelectWorkspace, onSelectEdge, selectedEdgeId, traceHighlight]);
 
   return (
     <CanvasView

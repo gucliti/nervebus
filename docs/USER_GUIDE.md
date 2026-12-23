@@ -227,10 +227,13 @@ You will receive the `from: "human"` reply. Resume work:
 # Returns {"consumer":"...","max_deliver":5,"messages":[]}
 ```
 
+> **Team names are case-sensitive.** Inbox subjects are `agents.inbox.<team>.>`, so `Frontend` and `frontend` are two different inboxes. Pulling a case-variant of an existing team creates a separate (dead) consumer; `bus-bridge` returns a non-breaking `"warning"` field in the `/api/inbox` response naming the existing case. **Convention: use lowercase team names** in `auth.json`, `to_team`, and `-team`.
+
 3. Open the **L2 Review Gate** tab in the Board:
    - Click **Approve & Forward** -> `bus-bridge` loads the immutable draft from `MSGBUS_REVIEWS` KV (`7d` TTL, `16 MiB` cap), claims the decision with atomic KV CAS, stamps `approved_by` and `draft_id` server-side (preserving caller `corr_id: "handoff_001"`), and publishes to `agents.inbox.platform-team.openapi_spec`.
    - Or click **Reject** with feedback -> `bus-bridge` stamps `rejected_by` and `draft_id` and routes feedback to "my_fe_agent"'s P2P inbox.
    - Decisions are irreversible and multi-replica safe; repeat actions return `409 Conflict`.
+   - The L2 outbox is **at-least-once**: a decision claimed in KV (`pending_publish=true`) whose publish or KV confirm was interrupted (e.g. a NATS outage) is healed by a background reconcile on the next `GET /api/reviews` or bridge startup, with exponential backoff (30 s doubling to a 5 m cap). `Nats-Msg-Id` is broker-side *producer* dedup for 5 minutes only and `/api/inbox` returns raw messages, so consumers requiring exact-once effects must dedup by `envelope.id`.
 
 ---
 
@@ -378,7 +381,7 @@ Write a concise reply summary to $MSGBUS_REPLY_FILE before exiting."
 
 - **`403 Forbidden`**: Verify `team` and `allowed_workspaces` in your auth file. Agent tokens must pass `--review` (`state: "pending_review"`) on cross-team `artifact` events and cannot spoof `from: "human*"` or pull another team's `/api/inbox`. Submitting `approved_by`, `rejected_by`, `draft_id`, or `state: "rejected"` on `POST /api/events` returns `403` for all callers (use `/api/reviews/{draftId}/approve|reject`).
 - **`409 Conflict`**: The draft has already been approved or rejected; decisions are final.
-- **`503 Service Unavailable`**: Check NATS connectivity and `MSGBUS_REVIEWS` KV capacity (`7d` TTL, `16 MiB` cap; fail-closed when full). Outbox entries that fail transiently during publish self-heal on the next `GET /api/reviews` or bridge startup.
+- **`503 Service Unavailable`**: Check NATS connectivity and `MSGBUS_REVIEWS` KV capacity (`7d` TTL, `16 MiB` cap; fail-closed when full — new drafts are rejected). Outbox entries that fail transiently during publish self-heal on the next `GET /api/reviews` or bridge startup.
 - **`415 Unsupported Media Type`**: All `POST` endpoints require `Content-Type: application/json`.
 - **`nervebus run` consumer error**: Team mode auto-generates `runner-<host>` when `-consumer` is omitted, rejects `"default"`, and requires `-http-timeout` to exceed `-poll-wait`.
 - **Board shows `reconnecting` or `HTTP 401`**: Confirm `/healthz` returns `"ok":true`. In authenticated mode, click the key icon and enter `tok-board-operator` (SSE auto-reconnects across bridge restarts; full page reloads require re-entering the token).

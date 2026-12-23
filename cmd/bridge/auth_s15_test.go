@@ -13,6 +13,7 @@ import (
 )
 
 func TestAuthDuplicateAndReload(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "auth.json")
 
@@ -73,6 +74,7 @@ func TestAuthDuplicateAndReload(t *testing.T) {
 }
 
 func TestVersionFields(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := startTestBridgeEnv(t)
 	h := callWhoAmI(t, ts.Config.Handler, "tok-frontend-agent")
 	if h["protocol_version"] != float64(bus.ProtocolVersion) || h["bridge_version"] == "" {

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Nervebus",
+    "description": "将 DeepSeek Harness 会话接入 Nervebus 团队收件箱：发送与回复跨团队消息、上报会话状态，并在收到消息时唤醒空闲会话。"
+  }
+}

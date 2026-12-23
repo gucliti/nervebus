@@ -69,6 +69,7 @@ func assertPresenceRecovery(t *testing.T, ctx context.Context, js jetstream.JetS
 }
 
 func TestPresenceRoutingAndAuth(t *testing.T) {
+	t.Parallel()
 	natsURL := testutil.StartNATS(t)
 	ctx := context.Background()
 	nc, js, stream, err := bus.ConnectAndEnsureStream(ctx, natsURL, "bridge-presence-test")

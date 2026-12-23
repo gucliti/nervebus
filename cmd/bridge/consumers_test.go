@@ -27,6 +27,7 @@ func expectJSON(t *testing.T, method, url, token string, want int) []byte {
 }
 
 func TestConsumerDeliverNew(t *testing.T) {
+	t.Parallel()
 	ts, stream, _ := startTestBridgeEnv(t)
 
 	// Publish a message BEFORE creating any consumers.
@@ -100,6 +101,7 @@ func TestConsumerDeliverNew(t *testing.T) {
 }
 
 func TestConsumerQuota429(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := startTestBridgeEnv(t)
 	for i := 0; i < defaultMaxConsumersPerOwner; i++ {
 		name := "q" + string(rune('a'+i))
@@ -109,6 +111,7 @@ func TestConsumerQuota429(t *testing.T) {
 }
 
 func TestConsumerDeleteAndCORS(t *testing.T) {
+	t.Parallel()
 	ts, stream, _ := startTestBridgeEnv(t)
 
 	// Long valid managed consumer name (> 64 chars) must be deletable.
@@ -137,7 +140,7 @@ func TestConsumerDeleteAndCORS(t *testing.T) {
 
 	// Explicit 0 disables quota and InactiveThreshold.
 	sZero := &Server{stream: stream, inbox: inboxState{maxConsumersPerOwner: 0, consumerInactiveTTL: 0}}
-	cons, status, err := sZero.ensureInboxConsumer(context.Background(), teamInboxConsumerName("platform-team", "unlimited_zero"), "agents.inbox.platform-team.>", true)
+	cons, status, _, err := sZero.ensureInboxConsumer(context.Background(), teamInboxConsumerName("platform-team", "unlimited_zero"), "agents.inbox.platform-team.>", true)
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("expected explicit-0 ensureInboxConsumer ok, got status=%d err=%v", status, err)
 	}

@@ -98,6 +98,7 @@ type Envelope struct {
 	ReplyTo       *ReplyTo        `json:"reply_to,omitempty"`
 	Hop           int             `json:"hop,omitempty"`
 	MaxHops       int             `json:"max_hops,omitempty"`
+	ExpiresAt     string          `json:"expires_at,omitempty"`
 }
 
 func IsValidToken(s string) bool {
@@ -129,6 +130,19 @@ func (e *Envelope) FillDefaults(now time.Time) {
 // IsCrossTeam reports whether the envelope targets a different team's inbox.
 func (e *Envelope) IsCrossTeam() bool {
 	return e.ToTeam != "" && e.ToTeam != e.Team
+}
+
+// IsExpired reports whether the optional expires_at deadline (RFC3339) has passed.
+// An empty expires_at never expires (client-evaluated, opt-in).
+func (e Envelope) IsExpired(now time.Time) bool {
+	if e.ExpiresAt == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, e.ExpiresAt)
+	if err != nil {
+		return false
+	}
+	return now.After(t)
 }
 
 // DestWS returns the target workspace (to_ws if set, else ws).
@@ -232,6 +246,11 @@ func (e *Envelope) validateTokens() error {
 	}
 	if e.ToTeam != "" && e.ToTeam != e.Team && e.Team == "" {
 		return errors.New("team is required when to_team is set")
+	}
+	if e.ExpiresAt != "" {
+		if _, err := time.Parse(time.RFC3339, e.ExpiresAt); err != nil {
+			return fmt.Errorf("invalid expires_at %q (must be RFC3339)", e.ExpiresAt)
+		}
 	}
 	if e.From == "" {
 		return errors.New("from is required")

@@ -21,6 +21,7 @@ type Principal struct {
 	Token             string   `json:"token"`
 	Name              string   `json:"name,omitempty"`
 	Team              string   `json:"team"`
+	AllowedTeams      []string `json:"allowed_teams,omitempty"`
 	AllowedWorkspaces []string `json:"allowed_workspaces"`
 	Role              string   `json:"role"` // "agent" | "operator"
 }
@@ -59,7 +60,14 @@ func (p *Principal) validate() error {
 		return fmt.Errorf("operator requires name for audit identity")
 	case p.Name != "" && !bus.IsValidToken(p.Name):
 		return fmt.Errorf("invalid name token %q", p.Name)
+	case p.Role == RoleAgent && len(p.AllowedTeams) > 0:
+		return fmt.Errorf("allowed_teams is only valid for role=operator (agents are always scoped to their own team)")
 	default:
+		for _, t := range p.AllowedTeams {
+			if !bus.IsValidToken(t) {
+				return fmt.Errorf("invalid allowed_teams entry %q", t)
+			}
+		}
 		return nil
 	}
 }
@@ -159,6 +167,15 @@ func (p *Principal) allowsWorkspace(ws string) bool {
 	return slices.Contains(p.AllowedWorkspaces, "*") || slices.Contains(p.AllowedWorkspaces, ws)
 }
 
+// operatorAllowsWorkspace reports whether an operator's allowed_workspaces permits
+// accessing ws. An empty list or "*" means unrestricted.
+func (p *Principal) operatorAllowsWorkspace(ws string) bool {
+	if len(p.AllowedWorkspaces) == 0 {
+		return true
+	}
+	return slices.Contains(p.AllowedWorkspaces, "*") || slices.Contains(p.AllowedWorkspaces, ws)
+}
+
 func isReservedHumanSender(from string) bool {
 	lower := strings.ToLower(from)
 	return lower == "human" || strings.HasPrefix(lower, "human_") || strings.HasPrefix(lower, "human-")
@@ -173,6 +190,10 @@ func (a *AuthStore) AuthorizePublish(p *Principal, env *bus.Envelope) error {
 	if !a.Enabled() || p.Role == RoleOperator {
 		if env.Team == "" && !env.IsCrossTeam() {
 			env.Team = env.WS
+		}
+		// Operators with allowed_teams may only publish as their allowed teams.
+		if a.Enabled() && len(p.AllowedTeams) > 0 && env.Team != "" && !teamAllowed(a.StreamTeamFilterSet(p), env.Team) {
+			return fmt.Errorf("forbidden: operator allowed_teams does not include team %q", env.Team)
 		}
 		return nil
 	}
@@ -213,7 +234,16 @@ func (a *AuthStore) AuthorizeOperator(p *Principal) error {
 }
 
 func (a *AuthStore) AuthorizeInbox(p *Principal, team, ws string) error {
-	if !a.Enabled() || p.Role == RoleOperator {
+	if !a.Enabled() {
+		return nil
+	}
+	if p.Role == RoleOperator {
+		if team != "" && !teamAllowed(a.StreamTeamFilterSet(p), team) {
+			return fmt.Errorf("forbidden: operator allowed_teams does not include team %q", team)
+		}
+		if ws != "" && !p.operatorAllowsWorkspace(ws) {
+			return fmt.Errorf("forbidden: operator allowed_workspaces does not include workspace %q", ws)
+		}
 		return nil
 	}
 	if team != "" {
@@ -231,9 +261,30 @@ func (a *AuthStore) AuthorizeInbox(p *Principal, team, ws string) error {
 	return fmt.Errorf("forbidden: missing team or ws")
 }
 
-func (a *AuthStore) StreamTeamFilter(p *Principal) string {
+// StreamTeamFilterSet returns the set of teams a viewer may observe across the
+// SSE stream, presence snapshot, and review queue (multi-team operator scope).
+// An empty set means unscoped (no auth, or operator without allowed_teams).
+// An agent is always scoped to its own team; an operator with allowed_teams is
+// scoped to the union of its own team and the listed teams.
+func (a *AuthStore) StreamTeamFilterSet(p *Principal) map[string]bool {
 	if !a.Enabled() || p.Role == RoleOperator {
-		return ""
+		if len(p.AllowedTeams) == 0 {
+			return nil
+		}
+		set := make(map[string]bool, len(p.AllowedTeams)+1)
+		if p.Team != "" {
+			set[p.Team] = true
+		}
+		for _, t := range p.AllowedTeams {
+			set[t] = true
+		}
+		return set
 	}
-	return p.Team
+	return map[string]bool{p.Team: true}
+}
+
+// teamAllowed reports whether team passes the viewer's observation scope.
+// A nil set is unscoped (allow all).
+func teamAllowed(set map[string]bool, team string) bool {
+	return set == nil || set[team]
 }

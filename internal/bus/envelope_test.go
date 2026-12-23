@@ -471,6 +471,16 @@ func assertExpandedContractFixtures(t *testing.T, extra []Envelope) {
 	if hbEvent.Kind != KindEvent || hbEvent.EventType != EventTypeHeartbeat || !hbEvent.IsHeartbeat() {
 		t.Fatalf("unexpected heartbeat event fixture: %+v", hbEvent)
 	}
+	if len(extra) < 5 {
+		t.Fatalf("fixture has %d expanded envelopes, want >= 5", len(extra))
+	}
+	expReq := extra[4]
+	if expReq.Kind != KindRequest || expReq.ExpiresAt != "2026-12-23T15:00:00Z" || expReq.IsExpired(time.Date(2026, 12, 23, 16, 0, 0, 0, time.UTC)) != true {
+		t.Fatalf("unexpected expires_at request fixture: %+v", expReq)
+	}
+	if expReq.IsExpired(time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC)) {
+		t.Fatalf("expires_at fixture should not be expired before its deadline")
+	}
 }
 
 func TestEnvelopeIDValidation(t *testing.T) {
@@ -486,6 +496,55 @@ func TestEnvelopeIDValidation(t *testing.T) {
 	okEnv.ID = GenerateID()
 	if err := okEnv.Validate(); err != nil {
 		t.Fatalf("expected generated id %q to be valid: %v", okEnv.ID, err)
+	}
+}
+
+func TestEnvelopeExpiresAtValidation(t *testing.T) {
+	base := Envelope{WS: "web_ui", From: "pi_a", Kind: KindRequest, To: "pi_b"}
+
+	// Empty expires_at is valid (opt-in field).
+	if err := base.Validate(); err != nil {
+		t.Fatalf("expected empty expires_at to be valid: %v", err)
+	}
+
+	// Valid RFC3339 is accepted.
+	ok := base
+	ok.ExpiresAt = "2026-12-24T00:00:00Z"
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("expected valid RFC3339 expires_at to pass: %v", err)
+	}
+
+	// Non-RFC3339 is rejected.
+	for _, bad := range []string{"not-a-date", "2026-13-99T99:99:99Z", "2026/12/24"} {
+		e := base
+		e.ExpiresAt = bad
+		if err := e.Validate(); err == nil {
+			t.Fatalf("expected error for invalid expires_at %q", bad)
+		}
+	}
+}
+
+func TestEnvelopeIsExpired(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+
+	// No deadline never expires.
+	if (&Envelope{}).IsExpired(now) {
+		t.Fatal("expected empty expires_at to never be expired")
+	}
+
+	// Unparseable deadline is treated as not expired (defensive).
+	if (&Envelope{ExpiresAt: "garbage"}).IsExpired(now) {
+		t.Fatal("expected unparseable expires_at to be treated as not expired")
+	}
+
+	// Past deadline is expired.
+	if !(&Envelope{ExpiresAt: "2026-12-23T11:59:00Z"}).IsExpired(now) {
+		t.Fatal("expected past expires_at to be expired")
+	}
+
+	// Future deadline is not expired.
+	if (&Envelope{ExpiresAt: "2026-12-23T12:01:00Z"}).IsExpired(now) {
+		t.Fatal("expected future expires_at to not be expired")
 	}
 }
 

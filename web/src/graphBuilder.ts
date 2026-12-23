@@ -31,6 +31,7 @@ export interface GraphBuildOpts {
   busState: BusState;
   nowMs: number;
   hideOffline: boolean;
+  teamFocus?: string;
   getPosition: PositionLookup;
   onSelectWorkspace: (ws: string) => void;
   onSelectEdge: (filter: EdgeFilter) => void;
@@ -171,11 +172,12 @@ function buildGlobalCrossTeamEdges(
 }
 
 export function buildGlobalGraph(opts: GraphBuildOpts): { desiredNodes: Node[]; edges: Edge[] } {
-  const { busState, nowMs, hideOffline, getPosition, onSelectWorkspace, onSelectEdge, selectedEdgeId, traceHL } = opts;
-  const allAgents = Array.from(busState.agents.values());
+  const { busState, nowMs, hideOffline, teamFocus, getPosition, onSelectWorkspace, onSelectEdge, selectedEdgeId, traceHL } = opts;
+  const allAgents = Array.from(busState.agents.values()).filter((a) => !teamFocus || a.team === teamFocus);
   const allReviews = Array.from(busState.reviews.values());
 
   const desiredNodes = Array.from(busState.workspaces.values())
+    .filter((entry) => !teamFocus || entry.team === teamFocus)
     .map((entry, idx) =>
       buildWorkspaceSummaryNode(entry, idx, allAgents, allReviews, nowMs, getPosition, onSelectWorkspace),
     )

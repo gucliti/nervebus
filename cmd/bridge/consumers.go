@@ -58,13 +58,13 @@ func (s *Server) ensureInboxConsumer(
 	ctx context.Context,
 	consumerName, filterSubject string,
 	deliverNew bool,
-) (jetstream.Consumer, int, error) {
+) (jetstream.Consumer, int, string, error) {
 	cons, err := s.stream.Consumer(ctx, consumerName)
 	if err == nil {
-		return cons, http.StatusOK, nil
+		return cons, http.StatusOK, "", nil
 	}
 	if !errors.Is(err, jetstream.ErrConsumerNotFound) {
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("inbox consumer lookup error: %v", err)
+		return nil, http.StatusServiceUnavailable, "", fmt.Errorf("inbox consumer lookup error: %v", err)
 	}
 
 	// Serialize new-consumer quota checks + creation in-process (multi-replica remains
@@ -73,17 +73,28 @@ func (s *Server) ensureInboxConsumer(
 	defer s.inbox.createMu.Unlock()
 
 	if existing, gerr := s.stream.Consumer(ctx, consumerName); gerr == nil {
-		return existing, http.StatusOK, nil
+		return existing, http.StatusOK, "", nil
 	}
 	if s.inbox.maxConsumersPerOwner > 0 {
 		if kind, owner, ok := parseConsumerOwner(consumerName); ok {
 			count, cerr := s.countOwnerConsumers(ctx, kind, owner)
 			if cerr != nil {
-				return nil, http.StatusServiceUnavailable, fmt.Errorf("consumer quota check error: %v", cerr)
+				return nil, http.StatusServiceUnavailable, "", fmt.Errorf("consumer quota check error: %v", cerr)
 			}
 			if count >= s.inbox.maxConsumersPerOwner {
-				return nil, http.StatusTooManyRequests, fmt.Errorf("consumer quota exceeded for %s %q (limit %d)", kind, owner, s.inbox.maxConsumersPerOwner)
+				return nil, http.StatusTooManyRequests, "", fmt.Errorf("consumer quota exceeded for %s %q (limit %d)", kind, owner, s.inbox.maxConsumersPerOwner)
 			}
+		}
+	}
+
+	// Non-breaking case-variant guard: team inbox subjects are case-sensitive
+	// (agents.inbox.<team>.>). If a consumer already exists for a team that differs
+	// only by case, the requested one would be a silent dead consumer — warn, do not
+	// create a lowercased/normalized variant.
+	warning := ""
+	if kind, owner, ok := parseConsumerOwner(consumerName); ok && kind == "team" {
+		if variant, found := s.findTeamCaseVariant(ctx, owner); found {
+			warning = fmt.Sprintf("team case mismatch: requested team %q but an existing team inbox uses %q; inbox subjects are case-sensitive (agents.inbox.<team>.>) — use the exact team name", owner, variant)
 		}
 	}
 
@@ -109,16 +120,53 @@ func (s *Server) ensureInboxConsumer(
 	if err != nil {
 		if errors.Is(err, jetstream.ErrConsumerNameAlreadyInUse) || strings.Contains(err.Error(), "already in use") {
 			if existing, gerr := s.stream.Consumer(ctx, consumerName); gerr == nil {
-				return existing, http.StatusOK, nil
+				return existing, http.StatusOK, "", nil
 			}
 		}
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("inbox consumer create error: %v", err)
+		return nil, http.StatusServiceUnavailable, "", fmt.Errorf("inbox consumer create error: %v", err)
 	}
-	return cons, http.StatusOK, nil
+	return cons, http.StatusOK, warning, nil
+}
+
+// findTeamCaseVariant reports the TEAM NAME (never the durable consumer name, which
+// could belong to another team) of an existing team inbox consumer whose team differs
+// from requestedTeam only by case. Team inbox filter subjects are of the form
+// agents.inbox.<team>.>, so the team is read directly from the subject. Returns
+// ok=false when no such variant exists.
+func (s *Server) findTeamCaseVariant(ctx context.Context, requestedTeam string) (string, bool) {
+	const prefix = "agents.inbox."
+	lister := s.stream.ListConsumers(ctx)
+	for info := range lister.Info() {
+		cfg := info.Config
+		if cfg.Durable == "" || !strings.HasPrefix(cfg.FilterSubject, prefix) {
+			continue
+		}
+		team := strings.TrimSuffix(strings.TrimPrefix(cfg.FilterSubject, prefix), ".>")
+		if team == requestedTeam {
+			continue
+		}
+		if strings.EqualFold(team, requestedTeam) {
+			return team, true
+		}
+	}
+	_ = lister.Err()
+	return "", false
 }
 
 func (s *Server) canViewConsumer(principal *Principal, kind, owner string) bool {
-	if !s.auth.Enabled() || principal.Role == RoleOperator {
+	if !s.auth.Enabled() {
+		return true
+	}
+	if principal.Role == RoleOperator {
+		// Operators may list everything unless allowed_teams / allowed_workspaces
+		// narrow their scope; team consumers honour allowed_teams, agent
+		// consumers honour allowed_workspaces.
+		if kind == "team" {
+			return teamAllowed(s.auth.StreamTeamFilterSet(principal), owner)
+		}
+		if kind == "ws" {
+			return principal.operatorAllowsWorkspace(owner)
+		}
 		return true
 	}
 	if kind == "team" {
@@ -176,6 +224,20 @@ func (s *Server) handleDeleteConsumer(w http.ResponseWriter, r *http.Request, pr
 	if !isValidManagedConsumerName(name) {
 		writeJSONError(w, http.StatusBadRequest, "invalid managed durable inbox consumer name (expected inb_*/agt_*)")
 		return
+	}
+	// Operators restricted via allowed_teams / allowed_workspaces may only delete
+	// consumers inside their scope (the owner is parsed from the managed name).
+	if s.auth.Enabled() && principal.Role == RoleOperator {
+		if kind, owner, ok := parseConsumerOwner(name); ok {
+			if kind == "team" && !teamAllowed(s.auth.StreamTeamFilterSet(principal), owner) {
+				writeJSONError(w, http.StatusForbidden, fmt.Sprintf("forbidden: operator allowed_teams does not include team %q", owner))
+				return
+			}
+			if kind == "ws" && !principal.operatorAllowsWorkspace(owner) {
+				writeJSONError(w, http.StatusForbidden, fmt.Sprintf("forbidden: operator allowed_workspaces does not include workspace %q", owner))
+				return
+			}
+		}
 	}
 	if err := s.stream.DeleteConsumer(r.Context(), name); err != nil {
 		if errors.Is(err, jetstream.ErrConsumerNotFound) {

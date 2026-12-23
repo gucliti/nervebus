@@ -38,6 +38,7 @@ func newReplicaBridge(t *testing.T, natsURL, name string) (*httptest.Server, *Se
 }
 
 func TestMultiReplicaReviewCAS(t *testing.T) {
+	t.Parallel()
 	natsURL := startLocalNATS(t)
 	ts1, _ := newReplicaBridge(t, natsURL, "bridge-replica-1")
 	ts2, _ := newReplicaBridge(t, natsURL, "bridge-replica-2")
@@ -89,6 +90,7 @@ func TestMultiReplicaReviewCAS(t *testing.T) {
 }
 
 func TestPublishFailOutboxRetry(t *testing.T) {
+	t.Parallel()
 	natsURL := startLocalNATS(t)
 	ts, srv := newReplicaBridge(t, natsURL, "bridge-fault")
 	faultJS := &failNextPublishJS{JetStream: srv.js}

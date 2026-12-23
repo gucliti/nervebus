@@ -12,6 +12,7 @@ import (
 )
 
 func TestDetectStreamGap(t *testing.T) {
+	t.Parallel()
 	empty := jetstream.StreamState{Msgs: 0, FirstSeq: 0, LastSeq: 0}
 	if g := detectStreamGap(empty, true, 5); g != nil {
 		t.Fatalf("empty stream must not report gap, got %+v", g)
@@ -36,6 +37,7 @@ func TestDetectStreamGap(t *testing.T) {
 }
 
 func TestStreamResetFrame(t *testing.T) {
+	t.Parallel()
 	ts, stream, _ := startTestBridgeEnv(t)
 	ctx := context.Background()
 	const opTok = "tok-board-operator"

@@ -51,6 +51,7 @@ export interface Envelope {
   reply_to?: ReplyTo;
   hop?: number;
   max_hops?: number;
+  expires_at?: string;
 }
 
 export interface AgentRecord {

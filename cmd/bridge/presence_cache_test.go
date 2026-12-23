@@ -43,6 +43,7 @@ func assertPresenceCacheCleared(t *testing.T, s *Server, phase string) {
 
 // TestPresenceCacheScope verifies heartbeats keep the snapshot cache while recovery paths clear it.
 func TestPresenceCacheScope(t *testing.T) {
+	t.Parallel()
 	natsURL := testutil.StartNATS(t)
 	ctx := context.Background()
 	nc, js, stream, err := bus.ConnectAndEnsureStream(ctx, natsURL, "bridge-presence-cache-test")
@@ -111,6 +112,7 @@ func TestPresenceCacheScope(t *testing.T) {
 }
 
 func TestMetricsConsumerGauges(t *testing.T) {
+	t.Parallel()
 	m := newBridgeMetrics()
 	doneSSE := m.trackSSE()
 	doneScan := m.trackOrdered()

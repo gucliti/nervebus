@@ -1,4 +1,4 @@
-.PHONY: help build build-go build-web dist test test-race test-web test-pi vet staticcheck check gate dev dev-web run-nats run-bridge run-bridge-auth run-sim run-web demo-pingpong clean clean-data
+.PHONY: help build build-go build-web dist test test-race test-web test-pi test-dsh vet staticcheck check gate dev dev-web run-nats run-bridge run-bridge-auth run-sim run-web demo-pingpong clean clean-data
 
 NATS_ADDR   ?= 127.0.0.1:4222
 NATS_URL    ?= nats://$(NATS_ADDR)
@@ -39,7 +39,10 @@ test-web: ## Run web/ TypeScript unit tests (Vitest)
 	cd web && npm test
 
 test-pi: ## Run Pi extension regression tests (skips if Pi is not installed)
-	node integrations/pi/nervebus.test.mjs
+	timeout 60 node integrations/pi/nervebus.test.mjs
+
+test-dsh: ## Run DeepSeek Harness plugin regression tests
+	timeout 60 node integrations/dsh/nervebus.test.mjs
 
 vet: ## Run go vet across all Go packages
 	go vet ./...
@@ -52,7 +55,7 @@ staticcheck: ## Run staticcheck across all Go packages (if installed)
 		exit 1; \
 	fi
 
-check: vet staticcheck test-race test-web test-pi ## Run Go vet, staticcheck, race tests, Vitest, and Pi extension tests
+check: vet staticcheck test-race test-web test-pi test-dsh ## Run Go vet, staticcheck, race tests, Vitest, and Pi/DSH integration tests
 
 gate: check ## Full shift-left quality gate (check + ripwire lint, quality-delta & doc-drift)
 	@if command -v ripwire >/dev/null 2>&1; then \

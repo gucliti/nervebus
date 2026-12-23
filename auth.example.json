@@ -19,5 +19,13 @@
     "team": "frontend-squad",
     "allowed_workspaces": ["*"],
     "role": "operator"
+  },
+  {
+    "token": "tok-multi-ops",
+    "name": "multi_ops",
+    "team": "frontend-squad",
+    "allowed_teams": ["platform-team"],
+    "allowed_workspaces": ["*"],
+    "role": "operator"
   }
 ]

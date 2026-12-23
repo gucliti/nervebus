@@ -142,5 +142,20 @@
     "event_type": "heartbeat",
     "state": "working",
     "summary": "runner working heartbeat"
+  },
+  {
+    "id": "evt_req_expires_1",
+    "ts": "2026-12-22T15:00:07.000Z",
+    "schema_version": 1,
+    "trace_id": "trc_expires_1",
+    "corr_id": "c_expires_1",
+    "team": "team-a",
+    "to_team": "team-b",
+    "ws": "ws_a",
+    "from": "agent_a",
+    "to": "agent_b",
+    "kind": "request",
+    "summary": "A -> B request with optional expiry",
+    "expires_at": "2026-12-23T15:00:00Z"
   }
 ]

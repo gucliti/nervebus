@@ -63,6 +63,7 @@ func assertKeyShape(t *testing.T, path string, got, want any) {
 
 // TestBridgeHandlerAPIContracts verifies every bridge HTTP JSON response matches internal/api/testdata/api_contract.json.
 func TestBridgeHandlerAPIContracts(t *testing.T) {
+	t.Parallel()
 	contracts := loadAPIContractMap(t)
 	natsURL := testutil.StartNATS(t)
 	ctx := context.Background()

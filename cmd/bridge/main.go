@@ -38,11 +38,19 @@ type presenceState struct {
 type reviewState struct {
 	cache         genCache[map[string]*api.ReviewItem]
 	reconcileMu   sync.Mutex
-	reconcileAt   map[string]time.Time
+	reconcileAt   map[string]*outboxBackoff
 	reconcileOnce sync.Once
 	reconcileSem  chan struct{}
 	reconcileWG   sync.WaitGroup
 	publishFn     func(context.Context, jetstream.JetStream, *bus.Envelope) (string, *jetstream.PubAck, error)
+	markFn        func(context.Context, string, string, bus.Envelope) error
+	// publishConfirmed tracks draftIDs whose AGENTS_STREAM publish already succeeded in
+	// this process, so outbox retries re-run only the KV mark (never re-publish).
+	publishConfirmed map[string]struct{}
+	// reviewFlight serializes concurrent KV scans when the snapshot cache is cold or
+	// expired (singleflight): one scan serves all waiters.
+	reviewMu     sync.Mutex
+	reviewFlight *reviewsFlight
 }
 
 type inboxState struct {
@@ -316,6 +324,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request, principal 
 		Role:              principal.Role,
 		Name:              principal.Name,
 		Team:              principal.Team,
+		AllowedTeams:      principal.AllowedTeams,
 		AllowedWorkspaces: allowedWS,
 		DefaultWS:         principal.DefaultWorkspace(),
 	}

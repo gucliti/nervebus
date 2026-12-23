@@ -230,6 +230,7 @@ export MSGBUS_TOKEN="tok-platform-agent"    # --no-auth 模式可省略
    - 点 **Approve & Forward** -> Bridge 从 JetStream `MSGBUS_REVIEWS` KV（7 天 TTL、16 MiB 上限）读取不可变草案、执行原子 CAS 认领、由服务端写入 `approved_by` 与 `draft_id`（同时**保留发送方的业务 `corr_id` 如 `"handoff_001"`**）并投递到 `agents.inbox.platform-team.openapi_spec`；
    - 或点 **Reject** 填修改意见 -> 由服务端写入 `rejected_by` 与 `draft_id` 发回给 "my_fe_agent"，终端 A 用 `inbox-agent` 即可收到打回反馈。
    - 审批决定不可逆且支持多副本并发保护：已批准或已拒绝的草案再次操作会返回 `409 Conflict`。
+   - L2 outbox 为 **at-least-once**：在 KV 中认领（`pending_publish=true`）但发布或 KV 确认被中断（如 NATS 宕机）的决定，会在下一次 `GET /api/reviews` 或 bridge 启动时由后台 reconcile 以指数退避（30 s 翻倍至 5 m 封顶）修复。`Nats-Msg-Id` 仅是 broker 侧**生产者**去重（仅 5 分钟），`/api/inbox` 返回原始消息，因此需要 exact-once 语义的消费方必须按 `envelope.id` 去重。
 
 ---
 

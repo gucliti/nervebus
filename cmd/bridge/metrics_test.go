@@ -32,6 +32,7 @@ func serveMetricsReq(handler http.Handler, method, path, remoteAddr, token strin
 }
 
 func TestMetricsAuthAndCORS(t *testing.T) {
+	t.Parallel()
 	natsURL := testutil.StartNATS(t)
 	ctx := context.Background()
 	nc, js, stream, err := bus.ConnectAndEnsureStream(ctx, natsURL, "metrics-auth-test")
@@ -143,6 +144,7 @@ func TestMetricsAuthAndCORS(t *testing.T) {
 }
 
 func TestAdvisoryParsingAndRace(t *testing.T) {
+	t.Parallel()
 	m := newBridgeMetrics()
 	oversized := strings.Repeat("x", maxAdvisoryBytes+1)
 	inputs := []string{
@@ -180,6 +182,7 @@ func TestAdvisoryParsingAndRace(t *testing.T) {
 }
 
 func TestAdvisoryQueueAndNginx(t *testing.T) {
+	t.Parallel()
 	natsURL := testutil.StartNATS(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

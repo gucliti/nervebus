@@ -189,7 +189,7 @@ func writeSSEResetFrame(w http.ResponseWriter, flusher http.Flusher, gap *api.St
 	return nil
 }
 
-func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, msg jetstream.Msg, teamFilter string) (written bool, err error) {
+func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, msg jetstream.Msg, teamFilter map[string]bool) (written bool, err error) {
 	seq, payload, ok := sanitizeSSEEnvelope(msg, teamFilter)
 	if !ok {
 		return false, nil
@@ -201,7 +201,7 @@ func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, msg jetstream.Ms
 	return true, nil
 }
 
-func pumpSSEStream(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, msgCh <-chan pulledMsg, teamFilter string) {
+func pumpSSEStream(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, msgCh <-chan pulledMsg, teamFilter map[string]bool) {
 	timer := time.NewTimer(heartbeatPeriod)
 	defer timer.Stop()
 
@@ -231,7 +231,7 @@ func pumpSSEStream(ctx context.Context, w http.ResponseWriter, flusher http.Flus
 }
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal *Principal) {
-	teamFilter := s.auth.StreamTeamFilter(principal)
+	teamFilter := s.auth.StreamTeamFilterSet(principal)
 
 	hasSinceSeq, sinceSeq, lastN, err := parseStreamCursor(r)
 	if err != nil {
@@ -283,7 +283,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal 
 	pumpSSEStream(ctx, w, flusher, startStreamReader(ctx, iter), teamFilter)
 }
 
-func sanitizeEnvelope(msg jetstream.Msg, teamFilter string) (seq uint64, env bus.Envelope, receivedAt time.Time, ok bool) {
+func sanitizeEnvelope(msg jetstream.Msg, teamFilter map[string]bool) (seq uint64, env bus.Envelope, receivedAt time.Time, ok bool) {
 	meta, err := msg.Metadata()
 	if err != nil {
 		log.Printf("sse: skip msg without metadata: %v", err)
@@ -313,19 +313,18 @@ func sanitizeEnvelope(msg jetstream.Msg, teamFilter string) (seq uint64, env bus
 		return 0, env, time.Time{}, false
 	}
 
-	if teamFilter != "" {
-		// Team-scoped viewers only see their own team's events or delivered cross-team messages addressed to them.
-		if env.Team != teamFilter {
-			if env.ToTeam != teamFilter || env.State == bus.StatePendingReview {
-				return 0, env, time.Time{}, false
-			}
+	if !teamAllowed(teamFilter, env.Team) {
+		// Scoped viewers only see their own team's events or delivered cross-team
+		// messages addressed to one of their teams (never pending_review drafts).
+		if !teamAllowed(teamFilter, env.ToTeam) || env.State == bus.StatePendingReview {
+			return 0, env, time.Time{}, false
 		}
 	}
 	return seq, env, receivedAt, true
 }
 
 // sanitizeStoredEnvelope re-serializes validated stored envelope fields without injecting received_at.
-func sanitizeStoredEnvelope(msg jetstream.Msg, teamFilter string) (uint64, []byte, bool) {
+func sanitizeStoredEnvelope(msg jetstream.Msg, teamFilter map[string]bool) (uint64, []byte, bool) {
 	seq, env, _, ok := sanitizeEnvelope(msg, teamFilter)
 	if !ok {
 		return 0, nil, false
@@ -338,7 +337,7 @@ func sanitizeStoredEnvelope(msg jetstream.Msg, teamFilter string) (uint64, []byt
 }
 
 // sanitizeSSEEnvelope attaches the server-assigned received_at timestamp to SSE event frames.
-func sanitizeSSEEnvelope(msg jetstream.Msg, teamFilter string) (uint64, []byte, bool) {
+func sanitizeSSEEnvelope(msg jetstream.Msg, teamFilter map[string]bool) (uint64, []byte, bool) {
 	seq, env, receivedAt, ok := sanitizeEnvelope(msg, teamFilter)
 	if !ok {
 		return 0, nil, false

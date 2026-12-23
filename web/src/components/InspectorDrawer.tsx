@@ -108,6 +108,14 @@ const EventBadges: React.FC<{ env: Envelope; isPendingCorr: boolean }> = ({ env,
         hop limit
       </span>
     )}
+    {env.expires_at && new Date(env.expires_at).getTime() < Date.now() && (
+      <span
+        title={`expires_at ${env.expires_at}`}
+        className="rounded border border-slate-300 bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600 line-through"
+      >
+        expired
+      </span>
+    )}
     {(env.hop !== undefined || env.max_hops !== undefined) && (
       <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
         hop {env.hop ?? 0}
@@ -473,6 +481,7 @@ interface Props {
   onClearAllFilters: () => void;
   activeTab: 'events' | 'reviews';
   onTabChange: (tab: 'events' | 'reviews') => void;
+  teamFocus?: string;
   operatorToken?: string;
   onNotice: (msg: string) => void;
   onReviewsChanged: () => void;
@@ -493,6 +502,7 @@ export const InspectorDrawer: React.FC<Props> = ({
   onClearAllFilters,
   activeTab,
   onTabChange,
+  teamFocus,
   operatorToken,
   onNotice,
   onReviewsChanged,
@@ -548,10 +558,27 @@ export const InspectorDrawer: React.FC<Props> = ({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  const pendingReviewsCount = useMemo(
-    () => Array.from(busState.reviews.values()).filter((r) => r.status === 'pending').length,
-    [busState.reviews],
+  const visibleReviews = useMemo(
+    () =>
+      Array.from(busState.reviews.values()).filter(
+        (r) => !teamFocus || r.draft.team === teamFocus || r.draft.to_team === teamFocus,
+      ),
+    [busState.reviews, teamFocus],
   );
+
+  const visiblePendingReviewsCount = useMemo(
+    () => visibleReviews.filter((r) => r.status === 'pending').length,
+    [visibleReviews],
+  );
+
+  const visiblePendingCorrCount = useMemo(() => {
+    if (!teamFocus) return busState.pendingCorrs.size;
+    let n = 0;
+    for (const env of busState.pendingCorrs.values()) {
+      if (env.team === teamFocus || env.to_team === teamFocus) n++;
+    }
+    return n;
+  }, [busState.pendingCorrs, teamFocus]);
 
   const visibleEvents = useMemo(() => {
     const filter = {
@@ -567,12 +594,14 @@ export const InspectorDrawer: React.FC<Props> = ({
     const out: Envelope[] = [];
     for (let i = busState.eventOrder.length - 1; i >= 0 && out.length < 200; i--) {
       const env = busState.events.get(busState.eventOrder[i]);
-      if (env && matchesEventFilter(env, filter, busState.pendingCorrs)) {
+      if (!env) continue;
+      if (teamFocus && env.team !== teamFocus && env.to_team !== teamFocus) continue;
+      if (matchesEventFilter(env, filter, busState.pendingCorrs)) {
         out.push(env);
       }
     }
     return out;
-  }, [busState, traceFilter, searchQuery, kindFilter, onlyPending, onlyAlerts, hideHeartbeats, agentFilter, edgeFilter]);
+  }, [busState, traceFilter, searchQuery, kindFilter, onlyPending, onlyAlerts, hideHeartbeats, agentFilter, edgeFilter, teamFocus]);
 
   const hasActiveFilters = Boolean(
     traceFilter || agentFilter || edgeFilter || searchQuery || kindFilter !== 'all' || onlyPending || onlyAlerts,
@@ -632,9 +661,9 @@ export const InspectorDrawer: React.FC<Props> = ({
         >
           <ShieldAlert className="h-4 w-4" />
           L2 Review Gate
-          {pendingReviewsCount > 0 && (
+          {visiblePendingReviewsCount > 0 && (
             <span className="rounded-full bg-purple-600 px-2 py-0.5 text-xs font-bold text-white">
-              {pendingReviewsCount}
+              {visiblePendingReviewsCount}
             </span>
           )}
         </button>
@@ -643,7 +672,7 @@ export const InspectorDrawer: React.FC<Props> = ({
       {activeTab === 'reviews' ? (
         <div className="flex-1 overflow-y-auto bg-white">
           <ReviewQueue
-            reviews={Array.from(busState.reviews.values())}
+            reviews={visibleReviews}
             operatorToken={operatorToken}
             onNotice={onNotice}
             onChanged={onReviewsChanged}
@@ -658,7 +687,7 @@ export const InspectorDrawer: React.FC<Props> = ({
             onKindChange={setKindFilter}
             onlyPending={onlyPending}
             onTogglePending={onTogglePending}
-            pendingCount={busState.pendingCorrs.size}
+            pendingCount={visiblePendingCorrCount}
             onlyAlerts={onlyAlerts}
             onToggleAlerts={onToggleAlerts}
             hideHeartbeats={hideHeartbeats}

@@ -86,6 +86,7 @@ func assertMetricsRawEdgeCases(t *testing.T, h http.Handler) {
 
 // TestRoutePolicySweep checks every declared route in Server.routes() against public/authed/operator/metrics policies.
 func TestRoutePolicySweep(t *testing.T) {
+	t.Parallel()
 	natsURL := testutil.StartNATS(t)
 	ctx := context.Background()
 	nc, js, stream, err := bus.ConnectAndEnsureStream(ctx, natsURL, "bridge-route-sweep")
@@ -182,6 +183,7 @@ func collectServerHandleFuncs(t *testing.T) ([]string, int) {
 
 // TestRouteTableCompleteness ensures every Server.handle* method is wired through routes() and auth lives in one wrapper.
 func TestRouteTableCompleteness(t *testing.T) {
+	t.Parallel()
 	handles, authCalls := collectServerHandleFuncs(t)
 	if authCalls != 1 {
 		t.Fatalf("expected exactly 1 auth.Authenticate call (in authed wrapper), found %d", authCalls)

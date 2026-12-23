@@ -248,7 +248,7 @@ func fetchInboxMessages(ctx context.Context, cons jetstream.Consumer, opts inbox
 func encodeInboxMessages(rawMsgs []jetstream.Msg, autoAck bool) []api.InboxItem {
 	out := make([]api.InboxItem, 0, len(rawMsgs))
 	for _, m := range rawMsgs {
-		seq, envBytes, valid := sanitizeStoredEnvelope(m, "")
+		seq, envBytes, valid := sanitizeStoredEnvelope(m, nil)
 		if !valid {
 			_ = m.Term()
 			continue
@@ -286,7 +286,7 @@ func (s *Server) handleInboxGet(w http.ResponseWriter, r *http.Request, principa
 		return
 	}
 
-	cons, status, err := s.ensureInboxConsumer(r.Context(), consumerName, filterSubject, opts.deliverNew)
+	cons, status, warning, err := s.ensureInboxConsumer(r.Context(), consumerName, filterSubject, opts.deliverNew)
 	if err != nil {
 		writeJSONError(w, status, err.Error())
 		return
@@ -312,6 +312,7 @@ func (s *Server) handleInboxGet(w http.ResponseWriter, r *http.Request, principa
 	writeJSON(w, http.StatusOK, api.InboxResponse{
 		Consumer:   consumerName,
 		MaxDeliver: inboxMaxDeliver,
+		Warning:    warning,
 		Messages:   encodeInboxMessages(rawMsgs, opts.autoAck),
 	})
 }

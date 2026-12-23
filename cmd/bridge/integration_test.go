@@ -83,6 +83,7 @@ func assertSSEStream(t *testing.T, baseURL string) {
 }
 
 func TestBridgeIntegration(t *testing.T) {
+	t.Parallel()
 	ts := startTestBridge(t)
 
 	expectStatus(t, http.MethodGet, ts.URL+"/healthz", "", "", http.StatusOK)
@@ -145,6 +146,7 @@ func TestBridgeIntegration(t *testing.T) {
 }
 
 func TestReviewAtomicCAS(t *testing.T) {
+	t.Parallel()
 	ts, stream, _ := startTestBridgeEnv(t)
 
 	// 1. Concurrent approve vs reject: JetStream KV Create CAS ensures exactly one wins (202) and all others get 409.
@@ -228,6 +230,7 @@ func waitOutboxHealed(t *testing.T, reviewKV jetstream.KeyValue, draftID string)
 }
 
 func TestReviewOutboxHeal(t *testing.T) {
+	t.Parallel()
 	ts, _, reviewKV := startTestBridgeEnv(t)
 
 	// 1. Outbox self-healing: simulate crash after KV claim (PendingPublish=true) before publish.

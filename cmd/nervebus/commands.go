@@ -152,6 +152,7 @@ type sendFlags struct {
 	replyToWS    string
 	replyToAgent string
 	replyToCorr  string
+	expiresAt    string
 }
 
 func buildSendEnvelope(team, ws, agent, summary string, f sendFlags) (*bus.Envelope, error) {
@@ -177,6 +178,7 @@ func buildSendEnvelope(team, ws, agent, summary string, f sendFlags) (*bus.Envel
 		Summary:      summary,
 		Hop:          f.hop,
 		MaxHops:      f.maxHops,
+		ExpiresAt:    f.expiresAt,
 	}
 	if f.replyToTeam != "" || f.replyToWS != "" || f.replyToAgent != "" || f.replyToCorr != "" {
 		env.ReplyTo = &bus.ReplyTo{
@@ -225,6 +227,7 @@ func cmdSend(ctx context.Context, args []string) error {
 	fs.StringVar(&f.replyToWS, "reply-to-ws", "", "Reply target workspace (reply_to.ws)")
 	fs.StringVar(&f.replyToAgent, "reply-to-agent", "", "Reply target agent (reply_to.agent)")
 	fs.StringVar(&f.replyToCorr, "reply-to-corr", "", "Reply correlation ID (reply_to.corr_id)")
+	fs.StringVar(&f.expiresAt, "expires-at", "", "Optional RFC3339 expiry; client-evaluated (runner -skip-expired acks+skips expired)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -576,6 +579,7 @@ func parseRunFlags(args []string) (*commonOpts, runner.Config, error) {
 	fs.IntVar(&cfg.DedupLimit, "dedup-limit", cfg.DedupLimit, "Max entries in dedup file")
 	fs.BoolVar(&cfg.NoPassToken, "no-pass-token", false, "Do not pass MSGBUS_TOKEN to child commands")
 	fs.BoolVar(&cfg.ReportState, "report-state", false, "Auto-report working/done/error state events around child runs")
+	fs.BoolVar(&cfg.SkipExpired, "skip-expired", false, "Ack and skip envelopes whose expires_at (RFC3339) has passed")
 	fs.DurationVar(&cfg.PresenceInterval, "presence-interval", runner.DefaultPresenceInterval, "Idle presence heartbeat interval (below 180s Board TTL)")
 	fs.BoolVar(&cfg.DisablePresence, "no-presence", false, "Disable runner online idle heartbeat and graceful offline events")
 	if err := fs.Parse(args); err != nil {

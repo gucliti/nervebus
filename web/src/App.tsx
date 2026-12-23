@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -20,6 +20,7 @@ import {
 import {
   fetchPresence,
   fetchReviews,
+  fetchWhoAmI,
   StreamStatus,
   subscribeStream,
 } from './api';
@@ -138,6 +139,9 @@ export const App: React.FC = () => {
   const [token, setToken] = useState<string>('');
   const [showTokenInput, setShowTokenInput] = useState(false);
   const [hideOffline, setHideOffline] = useState(false);
+  const [teamFocus, setTeamFocus] = useState<string>('');
+  // Tracks whether the operator picked a team manually; if so, /api/whoami must not override it.
+  const teamFocusManualRef = useRef(false);
 
   // Reload the authoritative review queue from JetStream; surface failures instead of an empty panel.
   const refreshReviews = useCallback(
@@ -178,6 +182,21 @@ export const App: React.FC = () => {
   );
   usePresencePolling(token, handlePresenceSnapshot);
 
+  // Default the Board to the token's own team.
+  // Only applies while the operator has not chosen a team manually.
+  useEffect(() => {
+    let alive = true;
+    teamFocusManualRef.current = false;
+    fetchWhoAmI(token.trim() || undefined)
+      .then((who) => {
+        if (alive && !teamFocusManualRef.current && who.team) setTeamFocus(who.team);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [token]);
+
   // 1s tick keeps 3s edge animations and 180s presence TTL fresh
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -208,6 +227,18 @@ export const App: React.FC = () => {
       pendingCorrs: busState.pendingCorrs.size,
     };
   }, [busState, nowMs]);
+
+  // Distinct teams observed on the bus, for the default-team view selector.
+  const teams = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of busState.workspaces.values()) {
+      if (entry.team) set.add(entry.team);
+    }
+    for (const a of busState.agents.values()) {
+      if (a.team) set.add(a.team);
+    }
+    return Array.from(set).sort();
+  }, [busState]);
 
   const traceHighlight = useMemo(
     () => buildTraceHighlight(busState, traceFilter),
@@ -320,6 +351,26 @@ export const App: React.FC = () => {
 
           <HideOfflineToggle active={hideOffline} onToggle={() => setHideOffline((v) => !v)} />
 
+          {(teams.length > 1 || Boolean(teamFocus)) && (
+            <select
+              value={teamFocus}
+              onChange={(e) => {
+                teamFocusManualRef.current = true;
+                setTeamFocus(e.target.value);
+                setView({ level: 'global' });
+              }}
+              title="Team filter: scopes the canvas, Event Stream and Reviews"
+              className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none"
+            >
+              <option value="">All teams</option>
+              {(teamFocus && !teams.includes(teamFocus) ? [teamFocus, ...teams] : teams).map((team) => (
+                <option key={team} value={team}>
+                  {team}
+                </option>
+              ))}
+            </select>
+          )}
+
           <button
             onClick={() => setShowTokenInput((v) => !v)}
             className="rounded-lg border border-slate-200 bg-white p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
@@ -359,6 +410,7 @@ export const App: React.FC = () => {
             view={view}
             nowMs={nowMs}
             hideOffline={hideOffline}
+            teamFocus={teamFocus || undefined}
             selectedEdge={edgeFilter}
             traceHighlight={traceHighlight}
             onSelectWorkspace={(ws) => {
@@ -390,6 +442,7 @@ export const App: React.FC = () => {
           onClearAllFilters={handleClearSharedFilters}
           activeTab={drawerTab}
           onTabChange={setDrawerTab}
+          teamFocus={teamFocus || undefined}
           operatorToken={token.trim() || undefined}
           onNotice={setNotice}
           onReviewsChanged={() => refreshReviews(token.trim() || undefined)}

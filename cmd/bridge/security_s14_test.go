@@ -44,6 +44,7 @@ func (failingStatusKV) Status(context.Context) (jetstream.KeyValueStatus, error)
 }
 
 func TestRedactURL(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		raw    string
 		secret string
@@ -69,20 +70,21 @@ func TestRedactURL(t *testing.T) {
 }
 
 func TestSanitizeSSEValidates(t *testing.T) {
+	t.Parallel()
 	bad := stubMsg{subject: "agents.w.msg.a.b", seq: 7, data: []byte(`{"ws":"w","from":"a","kind":"bogus"}`)}
-	if _, _, ok := sanitizeSSEEnvelope(bad, ""); ok {
+	if _, _, ok := sanitizeSSEEnvelope(bad, nil); ok {
 		t.Fatal("expected invalid direct-NATS envelope to be dropped by sanitizeSSEEnvelope")
 	}
 	good := stubMsg{subject: "agents.w.evt.a.idle", seq: 8, data: []byte(`{"ws":"w","from":"a","kind":"event","state":"idle"}`)}
-	seq, out, ok := sanitizeSSEEnvelope(good, "")
+	seq, out, ok := sanitizeSSEEnvelope(good, nil)
 	if !ok || seq != 8 || !strings.Contains(string(out), `"seq_8"`) || !strings.Contains(string(out), `"received_at":`) {
 		t.Fatalf("expected valid SSE event with backfilled id and received_at, got ok=%v seq=%d out=%s", ok, seq, out)
 	}
-	if _, stored, ok := sanitizeStoredEnvelope(good, ""); !ok || strings.Contains(string(stored), `"received_at"`) {
+	if _, stored, ok := sanitizeStoredEnvelope(good, nil); !ok || strings.Contains(string(stored), `"received_at"`) {
 		t.Fatalf("stored/inbox sanitize must omit received_at, got %s", stored)
 	}
 	zeroMeta := stubMsg{subject: "agents.w.evt.a.idle", seq: 9, zeroTS: true, data: []byte(`{"ws":"w","from":"a","kind":"event","state":"idle"}`)}
-	_, zOut, zOK := sanitizeSSEEnvelope(zeroMeta, "")
+	_, zOut, zOK := sanitizeSSEEnvelope(zeroMeta, nil)
 	var zEnv struct {
 		TS         string `json:"ts"`
 		ReceivedAt string `json:"received_at"`
@@ -97,6 +99,7 @@ func TestSanitizeSSEValidates(t *testing.T) {
 }
 
 func TestHealthzReviewKV(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := startTestBridgeEnv(t)
 	body := expectJSON(t, http.MethodGet, ts.URL+"/healthz", "", http.StatusOK)
 	var resp map[string]any

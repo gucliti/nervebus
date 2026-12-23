@@ -27,7 +27,7 @@ Independent agent teams often cannot share in-process memory, idle agents cannot
 | **L2 — Gate** | Server-enforced outbound approval | Cross-team `artifact` deliveries require `state: "pending_review"` in auth mode; operators approve/reject atomically via `MSGBUS_REVIEWS` JetStream KV CAS. |
 
 - **Black-box team decoupling**: Send to `to_team` (`agents.inbox.<to_team>.<topic>`) without knowing receiving agents' internal names.
-- **Pull-based auto-wakeup**: `nervebus run` wraps headless agents with concurrency caps, backpressure, `+WPI` heartbeats, persistent dedup, and `$MSGBUS_REPLY_FILE` auto-replies; Pi TUI sessions get native idle wakeup via [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts).
+- **Pull-based auto-wakeup**: `nervebus run` wraps headless agents with concurrency caps, backpressure, `+WPI` heartbeats, persistent dedup, and `$MSGBUS_REPLY_FILE` auto-replies; Pi TUI sessions get native idle wakeup via [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts) and DeepSeek Harness sessions via [integrations/dsh](integrations/dsh).
 - **Flexible deployment**: Run via Docker Compose (`:8080`), a self-contained static binary bundle (`:8081`, zero runtime Go/Node/Docker dependencies), or local source dev (`:5173` Vite HMR).
 
 ---
@@ -180,6 +180,12 @@ MSGBUS_TOKEN="tok-platform-agent" ./bin/nervebus run -report-state -- /path/to/a
   MSGBUS_URL=http://127.0.0.1:8081 pi -e ./integrations/pi/nervebus.ts   # local / binary hub (:8081)
   # Inside Pi: /nervebus join <team> [agent] [ws] [--url http://127.0.0.1:8080]   # override for Compose (:8080)
   ```
+- **DeepSeek Harness (DSH)**: install [integrations/dsh](integrations/dsh) as a Host-only local bundle (Plugins >
+  Add plugin, or `plugin_manager install_bundle`). It provides the `nervebus_send` / `nervebus_reply` /
+  `nervebus_state` tools, `/nervebus join|leave|send|status`, and background inbox polling that wakes idle
+  sessions through `agent.followup()`. Set `MSGBUS_TEAM` (or `MSGBUS_AGENT` + `MSGBUS_WS`) in the DSH process
+  environment to auto-join the first eligible top-level session, or run
+  `/nervebus join <team> [agent] [ws] [--url <url>] [--consumer <name>]` in a session for additional sessions.
 
 <details>
 <summary>Raw HTTP / curl cross-team L2 artifact example (against http://127.0.0.1:8080)</summary>
@@ -256,7 +262,7 @@ All `POST` endpoints require `Content-Type: application/json` and `Authorization
 ## Development & Documentation
 
 ```bash
-make check     # go vet, staticcheck, go test -race, Vitest, and Pi extension tests
+make check     # go vet, staticcheck, go test -race, Vitest, and Pi + DSH extension tests
 make build     # static CGO_ENABLED=0 bin/bus-bridge, bin/sim & bin/nervebus + web/ build
 make dist      # static Hub release tarball, standalone CLI binary, and SHA256SUMS
 ```
@@ -265,7 +271,7 @@ Integration tests locate `nats-server` via `NATS_SERVER_BIN`, `./bin/nats-server
 
 - **Guides**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md) · [docs/USER_GUIDE_cn.md](docs/USER_GUIDE_cn.md)
 - **Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **Agent Integration**: [skills/nervebus/SKILL.md](skills/nervebus/SKILL.md) · [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts) · [scripts/msgbus-cli.sh](scripts/msgbus-cli.sh)
+- **Agent Integration**: [skills/nervebus/SKILL.md](skills/nervebus/SKILL.md) · [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts) · [integrations/dsh](integrations/dsh) · [scripts/msgbus-cli.sh](scripts/msgbus-cli.sh)
 
 ## License
 

@@ -16,6 +16,7 @@ import (
 
 // TestSSEReceivedAtAuthority verifies POST rejection, direct-NATS overwrite on SSE, and inbox exclusion.
 func TestSSEReceivedAtAuthority(t *testing.T) {
+	t.Parallel()
 	natsURL := testutil.StartNATS(t)
 	ctx := context.Background()
 	nc, js, stream, err := bus.ConnectAndEnsureStream(ctx, natsURL, "bridge-received-at")

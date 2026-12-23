@@ -14,6 +14,18 @@ import (
 
 const defaultReviewsCacheTTL = 2 * time.Second
 
+// reviewsScanTimeout bounds a shared KV scan; the scan is detached from any single
+// caller's context (see deriveReviews) so one disconnect cannot fail every waiter.
+const reviewsScanTimeout = 10 * time.Second
+
+// reviewsFlight represents an in-flight KV scan; concurrent deriveReviews callers
+// share one scan (singleflight).
+type reviewsFlight struct {
+	done    chan struct{}
+	reviews map[string]*api.ReviewItem
+	err     error
+}
+
 func cloneReviewMap(src map[string]*api.ReviewItem) map[string]*api.ReviewItem {
 	dst := make(map[string]*api.ReviewItem, len(src))
 	for k, v := range src {
@@ -35,16 +47,49 @@ func (s *Server) deriveReviews(ctx context.Context) (map[string]*api.ReviewItem,
 		return cached, nil
 	}
 
-	reviews, err := s.loadAllReviewsFromKV(ctx)
+	// Singleflight: when the snapshot is cold/expired, one KV scan
+	// serves all concurrent readers instead of an N-way scan stampede.
+	s.reviews.reviewMu.Lock()
+	if f := s.reviews.reviewFlight; f != nil {
+		s.reviews.reviewMu.Unlock()
+		select {
+		case <-f.done:
+			return f.reviews, f.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f := &reviewsFlight{done: make(chan struct{})}
+	s.reviews.reviewFlight = f
+	s.reviews.reviewMu.Unlock()
+
+	defer func() {
+		// Clear the flight slot BEFORE closing done, so a caller that observes
+		// completion and immediately re-reads never joins a finished flight.
+		s.reviews.reviewMu.Lock()
+		if s.reviews.reviewFlight == f {
+			s.reviews.reviewFlight = nil
+		}
+		s.reviews.reviewMu.Unlock()
+		close(f.done)
+	}()
+
+	// The scan is shared by every waiter, so it must not inherit the first
+	// caller's request context (a disconnect would cancel all of them).
+	scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reviewsScanTimeout)
+	defer cancel()
+	reviews, err := s.loadAllReviewsFromKV(scanCtx)
 	if err != nil {
+		f.err = err
 		return nil, err
 	}
+	f.reviews = reviews
 	cache.StoreIfCurrent(gen, reviews)
 	return reviews, nil
 }
 
 func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request, principal *Principal) {
-	teamFilter := s.auth.StreamTeamFilter(principal)
+	teamFilter := s.auth.StreamTeamFilterSet(principal)
 
 	reviews, err := s.deriveReviews(r.Context())
 	if err != nil {
@@ -54,7 +99,7 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request, princ
 
 	list := make([]*api.ReviewItem, 0, len(reviews))
 	for _, rec := range reviews {
-		if teamFilter != "" && rec.Draft.Team != teamFilter {
+		if !teamAllowed(teamFilter, rec.Draft.Team) {
 			continue
 		}
 		list = append(list, rec)
@@ -66,7 +111,7 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request, princ
 
 // loadReviewForOperator validates JSON Content-Type, draftId, and fetches the immutable draft
 // from JetStream. Only drafts still pending may be decided (409 otherwise).
-func (s *Server) loadReviewForOperator(w http.ResponseWriter, r *http.Request) (*api.ReviewItem, bool) {
+func (s *Server) loadReviewForOperator(w http.ResponseWriter, r *http.Request, principal *Principal) (*api.ReviewItem, bool) {
 	if !isJSONContentType(r) {
 		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 		return nil, false
@@ -85,6 +130,10 @@ func (s *Server) loadReviewForOperator(w http.ResponseWriter, r *http.Request) (
 	}
 	if !found {
 		writeJSONError(w, http.StatusNotFound, "review draft not found")
+		return nil, false
+	}
+	if !teamAllowed(s.auth.StreamTeamFilterSet(principal), rec.Draft.Team) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: operator allowed_teams does not include this draft's team")
 		return nil, false
 	}
 	if rec.Status != "pending" {
@@ -122,11 +171,25 @@ func (s *Server) publishReviewDecision(w http.ResponseWriter, r *http.Request, d
 	subj, ack, err := bus.PublishEnvelope(pubCtx, s.js, dec.env)
 	if err != nil {
 		// Keep the pending_publish=true outbox claim rather than unconditionally deleting it;
-		// startup or subsequent review reads will reconcile delivery via deterministic Nats-Msg-Id.
+		// startup or subsequent review reads will reconcile delivery (at-least-once; consumers
+		// requiring exact-once effects dedup by envelope.id).
 		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("review publish failed (queued for outbox retry): %v", err))
 		return
 	}
-	s.markReviewPublished(pubCtx, dec.draft.ID, dec.status, *dec.env)
+	// Publish confirmed; if the KV mark below fails, outbox retries re-mark only and never
+	// re-publish (publish-confirmed is tracked in memory per process). The decision is
+	// already on AGENTS_STREAM, so still report 202 Accepted — a 503 would make the client
+	// retry approve/reject and hit 409 on the already-decided draft.
+	s.setOutboxPublishConfirmed(dec.draft.ID)
+	markFn := s.reviews.markFn
+	if markFn == nil {
+		markFn = s.markReviewPublished
+	}
+	if err := markFn(pubCtx, dec.draft.ID, dec.status, *dec.env); err != nil {
+		s.recordOutboxFailure(dec.draft.ID, "mark", err)
+	} else {
+		s.recordOutboxSuccess(dec.draft.ID)
+	}
 	writeJSON(w, http.StatusAccepted, api.ReviewDecisionResponse{
 		ID:         dec.env.ID,
 		DraftID:    dec.draft.ID,
@@ -139,7 +202,7 @@ func (s *Server) publishReviewDecision(w http.ResponseWriter, r *http.Request, d
 }
 
 func (s *Server) handleApproveReview(w http.ResponseWriter, r *http.Request, principal *Principal) {
-	rec, ok := s.loadReviewForOperator(w, r)
+	rec, ok := s.loadReviewForOperator(w, r, principal)
 	if !ok {
 		return
 	}
@@ -159,7 +222,7 @@ func (s *Server) handleApproveReview(w http.ResponseWriter, r *http.Request, pri
 }
 
 func (s *Server) handleRejectReview(w http.ResponseWriter, r *http.Request, principal *Principal) {
-	rec, ok := s.loadReviewForOperator(w, r)
+	rec, ok := s.loadReviewForOperator(w, r, principal)
 	if !ok {
 		return
 	}

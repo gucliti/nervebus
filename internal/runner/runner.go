@@ -360,6 +360,15 @@ func (r *Runner) dispatchItem(ctx context.Context, item client.InboxItem, maxDel
 		return
 	}
 
+	if r.cfg.SkipExpired && env.IsExpired(time.Now()) {
+		r.LogJSON("skipped_expired", map[string]any{
+			"envelope_id": env.ID, "kind": env.Kind, "expires_at": env.ExpiresAt,
+			"trace_id": env.TraceID, "num_delivered": item.NumDelivered,
+		})
+		r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
+		return
+	}
+
 	if !r.cfg.MatchesFilter(&env) {
 		r.LogJSON("skipped_filter", map[string]any{
 			"envelope_id": env.ID, "kind": env.Kind, "artifact_type": env.ArtifactType,

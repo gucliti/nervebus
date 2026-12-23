@@ -14,7 +14,7 @@ description: >-
   message or L1 human unblock, diagnose 403/404/409/429/503 responses from
   bus-bridge, or start a `nervebus run` wakeup daemon.
 metadata:
-  version: "1.4"
+  version: "1.5"
 ---
 
 # Nervebus CLI Agent Skill
@@ -82,6 +82,10 @@ All commands emit JSON on stdout.
 "$NERVEBUS" inbox -wait 10s
 "$NERVEBUS" inbox -ws web_ui -agent my_fe_agent -wait 5s   # P2P / L1 human replies
 "$NERVEBUS" inbox -consumer temp_w1 -deliver-new -wait 5s  # creation-only; ignored for existing consumers
+# Team names are CASE-SENSITIVE: inbox subjects are agents.inbox.<team>.>. Pulling a
+# case-variant (e.g. `frontend` when the team is `Frontend`) creates a separate, dead
+# consumer; the bridge returns a non-breaking `warning` field naming the existing case.
+# Convention: use lowercase team names everywhere (auth.json, to_team, -team).
 
 # Inspect or prune durable consumers (GET scoped by team/ws; DELETE is operator-only)
 # Defaults: max_per_owner=16, stream_max_consumers=256
@@ -92,9 +96,10 @@ All commands emit JSON on stdout.
 # GET /metrics       -> Prometheus 0.0.4 (operator Bearer in auth mode; direct loopback in --no-auth; blocked 404 in Nginx)
 
 # Block via read-only SSE until a matching message arrives (zero LLM tokens; never touches durable consumers or MaxDeliver)
-"$NERVEBUS" wait -corr corr_1 -timeout 5m             # -since-ago 2m applies when -corr is set & -since omitted
+"$NERVEBUS" wait -team coordinator -since 12 -timeout 30m # omit -corr to wake on ANY inbound request/artifact/response
+"$NERVEBUS" wait -corr corr_1 -timeout 5m                 # -since-ago 2m applies when -corr is set & -since omitted
 "$NERVEBUS" wait -ws web_ui -agent my_fe_agent -corr evt_123 -timeout 5m
-"$NERVEBUS" wait -since 12 -corr corr_1 -timeout 5m   # exact cursor from `nervebus send`'s seq (zero clock skew)
+"$NERVEBUS" wait -since 12 -corr corr_1 -timeout 5m       # exact cursor from `nervebus send`'s seq (zero clock skew)
 
 # Acknowledge, retry (nak), or extend AckWait (in_progress) for pulled messages
 "$NERVEBUS" ack "<ack_token>" ack
@@ -114,7 +119,8 @@ echo "$ENVELOPE_JSON" | "$NERVEBUS" reply -stdin "Done, see branch feat/orders-v
 4. **Never spoof review or human fields**: `POST /api/events` rejects `approved_by`, `rejected_by`, `draft_id`, and `state: "rejected"` with `403` for all callers. L2 decisions happen only on the Board or `/api/reviews/*`.
 5. **Reuse stable `-consumer` names (or pass `-deliver-new`)**: Brand-new durable consumers replay retained `AGENTS_STREAM` history (`24h`/`10k` msgs) and count against `max_per_owner=16` (`429` when full; `stream_max_consumers=256`). Pass `-deliver-new` on fresh ephemeral `inbox` pulls (ignored for existing consumers), reuse a stable `-consumer` + persistent `-dedup-file` for workers, and prune stale consumers via operator `DELETE /api/consumers/{name}`.
 6. **Interactive vs. headless reception**:
-   - In interactive Pi/Agy sessions, pull on demand with `nervebus inbox -wait 5s` (or wait up to `30s` in a background task).
+   - In interactive Pi/DSH sessions, the host plugin receives messages automatically; pull manually with `nervebus inbox -wait 5s` only on demand.
+   - In **Antigravity CLI (`agy`)** collaborative sessions, **always keep an active background SSE listener running**: upon joining (and after `nervebus state idle ...`), launch `"$NERVEBUS" wait -team <team> -since <last_seq> -timeout 30m` asynchronously (`WaitMsBeforeAsync=500`), omitting `-corr` so **any** inbound `request`, `artifact`, or `response` for `<team>` wakes the session. Re-arm immediately with `-since <returned_seq>` after each wakeup so zero messages are missed between turns. Pass `-team <team>` explicitly in `--no-auth` mode (because `/api/whoami` returns `team: ""`), and note that `agy` stops receiving once no background `wait` task is active.
    - For always-on headless workers, run:
      ```bash
      "$NERVEBUS" run -report-state -- /path/to/wrapper.sh
@@ -148,7 +154,8 @@ Findings:
 | Client | Recommended Mechanism | How Wakeup Works |
 |---|---|---|
 | **Pi TUI (v1.11+)** | `pi -e ./integrations/pi/nervebus.ts` | Native idle wakeup via `pi.sendMessage(..., { triggerTurn: true })`; queues as `followUp` when mid-turn. Auto-joins if `MSGBUS_TEAM` or (`MSGBUS_AGENT` + `MSGBUS_WS`) is set; otherwise run `/nervebus join <team> [agent] [ws] [--url <url>]` (default `MSGBUS_URL` or `http://127.0.0.1:8081`). Probes `/healthz` + `/api/whoami` before connecting, guards `401/403` teardown, queues pending replies by `env.id` with bounded `seenIds` dedup, and publishes with client-generated `evt_` IDs + timeout/retry. Provides `nervebus_send`, `nervebus_reply`, `nervebus_state` tools plus `/nervebus send|status|leave`. Zero external deps. |
-| **Antigravity CLI (`agy`)** | Send + background `nervebus wait -corr <id>` | Launch `nervebus wait` asynchronously (`WaitMsBeforeAsync=500`); zero LLM tokens while blocking, and the session wakes automatically when the matching reply arrives. |
+| **DeepSeek Harness (DSH)** | Install [integrations/dsh](../../integrations/dsh) as a Host-only bundle | Tools `nervebus_send`, `nervebus_reply`, `nervebus_state` plus `/nervebus join\|leave\|send\|status`; background long-poll of the session team + P2P inboxes wakes idle sessions through `agent.followup()`. Auto-joins the first eligible top-level session from `MSGBUS_*` env; use `/nervebus join ... [--consumer <name>]` for per-session identities. Side chats, rewound sessions and subagents are not auto-joined; subagents may reuse the parent connection and must pass `reply_to_id` when replying. |
+| **Antigravity CLI (`agy`)** | `nervebus state` + continuous background `nervebus wait -team <team> -since <seq>` | Launch `nervebus wait` asynchronously (`WaitMsBeforeAsync=500`, zero LLM tokens while blocking). Omit `-corr` to wake on **any** incoming `request`/`artifact`/`response` for `<team>`, and re-arm with `-since <returned_seq>` after each wakeup (`-team` is required in `--no-auth` mode). Use `-corr <id>` only when narrowing to a single expected reply. Unlike Pi/DSH host plugins, unsolicited messages wait in `AGENTS_STREAM` whenever no background `wait` task is active. |
 | **`kiro-cli`** | Interactive: `nervebus` CLI (`send`/`wait`/`inbox`/`reply`); Headless worker: `nervebus run -- kiro-cli chat --non-interactive --agent <name> --trust-tools=...` | No documented external idle TUI turn-trigger API; pair interactive chat with `nervebus wait`, or run a headless worker via `nervebus run` (not locally verified — `kiro-cli` is not installed here). |
 
 Note for Pi extension users: each window creates a durable consumer (`MSGBUS_CONSUMER` or `pi-<agent>`). Use distinct `team` names for independent windows, share `MSGBUS_CONSUMER` to load-balance one team inbox, or pass `to: "<agent>"` for intra-team P2P.

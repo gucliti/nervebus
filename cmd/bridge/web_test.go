@@ -61,6 +61,7 @@ func newWebTestHandler(t *testing.T, webDir string) (http.Handler, func()) {
 }
 
 func TestWebStaticServing(t *testing.T) {
+	t.Parallel()
 	webDir, _ := buildTestWebFixture(t)
 	h, closeRoot := newWebTestHandler(t, webDir)
 	defer closeRoot()
@@ -113,6 +114,7 @@ func TestWebStaticServing(t *testing.T) {
 }
 
 func TestWebControlPathBoundaries(t *testing.T) {
+	t.Parallel()
 	webDir, _ := buildTestWebFixture(t)
 	h, closeRoot := newWebTestHandler(t, webDir)
 	defer closeRoot()
@@ -154,6 +156,7 @@ func TestWebControlPathBoundaries(t *testing.T) {
 }
 
 func TestWebDirValidation(t *testing.T) {
+	t.Parallel()
 	if _, _, err := resolveWebRoot(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("expected error for invalid explicit -web-dir")
 	}
@@ -173,6 +176,7 @@ func TestWebDirValidation(t *testing.T) {
 }
 
 func TestAutoDetectWebDir(t *testing.T) {
+	t.Parallel()
 	// 1. Source checkout with Vite template (web/package.json present, no web/dist) must NOT auto-detect web/.
 	srcRoot := t.TempDir()
 	exeSrc := filepath.Join(srcRoot, "bin", "bus-bridge")
@@ -217,6 +221,7 @@ func TestAutoDetectWebDir(t *testing.T) {
 }
 
 func TestPrebindSkipsNATS(t *testing.T) {
+	t.Parallel()
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen test socket: %v", err)

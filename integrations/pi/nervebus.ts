@@ -109,6 +109,9 @@ interface ConnState {
 	pendingReplies: Envelope[];
 	seenIds: Set<string>;
 	seenOrder: string[];
+	repliedIds: Set<string>;
+	repliedOrder: string[];
+	inFlightReplyIds: Set<string>;
 	lastCtx: ExtensionContext | null;
 }
 
@@ -282,16 +285,24 @@ function emitState(c: ConnState, state: string, summary: string, extra?: Partial
 	);
 }
 
-function recordSeenId(c: ConnState, id: string | undefined): boolean {
+function rememberBoundedId(ids: Set<string>, order: string[], id: string | undefined): boolean {
 	if (!id) return false;
-	if (c.seenIds.has(id)) return true;
-	c.seenIds.add(id);
-	c.seenOrder.push(id);
-	while (c.seenOrder.length > SEEN_ID_LIMIT) {
-		const oldest = c.seenOrder.shift();
-		if (oldest) c.seenIds.delete(oldest);
+	if (ids.has(id)) return true;
+	ids.add(id);
+	order.push(id);
+	while (order.length > SEEN_ID_LIMIT) {
+		const oldest = order.shift();
+		if (oldest) ids.delete(oldest);
 	}
 	return false;
+}
+
+function recordSeenId(c: ConnState, id: string | undefined): boolean {
+	return rememberBoundedId(c.seenIds, c.seenOrder, id);
+}
+
+function recordRepliedId(c: ConnState, id: string | undefined) {
+	rememberBoundedId(c.repliedIds, c.repliedOrder, id);
 }
 
 function enqueueIncoming(c: ConnState, env: Envelope) {
@@ -302,18 +313,34 @@ function enqueueIncoming(c: ConnState, env: Envelope) {
 	}
 }
 
-function takePendingReply(c: ConnState, replyToId?: string): Envelope | null {
+function selectReplyTarget(c: ConnState, replyToId?: string): Envelope | null {
 	if (replyToId) {
-		const idx = c.pendingReplies.findIndex((e) => e.id === replyToId);
-		if (idx >= 0) {
-			return c.pendingReplies.splice(idx, 1)[0];
+		if (c.inFlightReplyIds.has(replyToId)) {
+			throw new Error(`Reply already in progress for Nervebus message ${replyToId}`);
 		}
+		if (c.repliedIds.has(replyToId)) {
+			throw new Error(`Already replied to Nervebus message ${replyToId}`);
+		}
+		const pending = c.pendingReplies.find((e) => e.id === replyToId);
+		if (pending) return pending;
 		if (c.lastIncoming?.id === replyToId) return c.lastIncoming;
+		throw new Error(`No pending Nervebus message with id ${replyToId}`);
 	}
-	if (c.pendingReplies.length > 0) {
-		return c.pendingReplies.shift() ?? null;
+	const pending = c.pendingReplies.find((e) => !e.id || (!c.repliedIds.has(e.id) && !c.inFlightReplyIds.has(e.id)));
+	if (pending) return pending;
+	if (c.lastIncoming && (!c.lastIncoming.id || (!c.repliedIds.has(c.lastIncoming.id) && !c.inFlightReplyIds.has(c.lastIncoming.id)))) {
+		return c.lastIncoming;
 	}
-	return c.lastIncoming;
+	return null;
+}
+
+function commitReplyTarget(c: ConnState, original: Envelope) {
+	recordRepliedId(c, original.id);
+	const idx = c.pendingReplies.findIndex((e) => e === original || (!!original.id && e.id === original.id));
+	if (idx >= 0) c.pendingReplies.splice(idx, 1);
+	if (c.lastIncoming === original || (!!original.id && c.lastIncoming?.id === original.id)) {
+		c.lastIncoming = c.pendingReplies.length > 0 ? c.pendingReplies[c.pendingReplies.length - 1] : null;
+	}
 }
 
 async function ackMessage(c: ConnState, token: string | undefined, action: "ack" | "nak") {
@@ -503,6 +530,9 @@ async function joinSession(pi: ExtensionAPI, rt: Runtime, ctx: ExtensionContext,
 		pendingReplies: [],
 		seenIds: new Set(),
 		seenOrder: [],
+		repliedIds: new Set(),
+		repliedOrder: [],
+		inFlightReplyIds: new Set(),
 		lastCtx: ctx,
 		heartbeat: setInterval(() => {
 			if (rt.conn !== state) return;
@@ -625,6 +655,7 @@ function registerSendTool(pi: ExtensionAPI, rt: Runtime) {
 			artifact_type: Type.Optional(Type.String({ description: "Sub-topic for kind=artifact" })),
 			review: Type.Optional(Type.Boolean({ description: "Set true to send cross-team artifact to L2 Review Gate" })),
 			ref: Type.Optional(Type.String({ description: "External artifact URI (for payloads >64 KiB)" })),
+			payload: Type.Optional(Type.Unknown({ description: "Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit." })),
 			trace_id: Type.Optional(Type.String()),
 			corr_id: Type.Optional(Type.String()),
 			reply_to_team: Type.Optional(Type.String({ description: "Origin team for multi-hop direct reply" })),
@@ -645,6 +676,7 @@ function registerSendTool(pi: ExtensionAPI, rt: Runtime) {
 				artifact_type: params.artifact_type,
 				state: params.review ? "pending_review" : undefined,
 				refs: params.ref ? [{ uri: params.ref }] : undefined,
+				payload: params.payload,
 				trace_id: params.trace_id,
 				corr_id: params.corr_id,
 				reply_to: replyTo,
@@ -654,6 +686,50 @@ function registerSendTool(pi: ExtensionAPI, rt: Runtime) {
 			return { content: [{ type: "text", text: JSON.stringify(res) }], details: res };
 		},
 	});
+}
+
+interface ReplyParams {
+	summary: string;
+	reply_to_id?: string;
+	to_team?: string;
+	to?: string;
+	payload?: unknown;
+	trace_id?: string;
+	corr_id?: string;
+}
+
+function buildReplyEnvelope(c: ConnState, orig: Envelope | null, params: ReplyParams) {
+	const replyTo = orig?.reply_to;
+	const replyTeam = replyTo?.team || orig?.team;
+	const toTeam = params.to_team ?? (replyTeam && replyTeam !== c.team ? replyTeam : undefined);
+	const to = params.to ?? (toTeam ? undefined : replyTo?.agent || orig?.from);
+	return {
+		kind: "response" as const,
+		to_team: toTeam,
+		to,
+		to_ws: replyTo?.ws || orig?.ws,
+		trace_id: params.trace_id ?? orig?.trace_id,
+		corr_id: params.corr_id ?? replyTo?.corr_id ?? orig?.corr_id ?? orig?.id,
+		hop: orig ? (orig.hop ?? 0) + 1 : 0,
+		max_hops: orig?.max_hops,
+		summary: params.summary,
+		payload: params.payload,
+	};
+}
+
+async function executeReply(c: ConnState, params: ReplyParams) {
+	const orig = selectReplyTarget(c, params.reply_to_id);
+	if (!orig && !params.to_team && !params.to) {
+		throw new Error("No pending Nervebus message to reply to; pass reply_to_id or explicit to_team/to");
+	}
+	if (orig?.id) c.inFlightReplyIds.add(orig.id);
+	try {
+		const res = await publishEvent(c, buildReplyEnvelope(c, orig, params));
+		if (orig) commitReplyTarget(c, orig);
+		return res;
+	} finally {
+		if (orig?.id) c.inFlightReplyIds.delete(orig.id);
+	}
 }
 
 function registerReplyTool(pi: ExtensionAPI, rt: Runtime) {
@@ -666,27 +742,12 @@ function registerReplyTool(pi: ExtensionAPI, rt: Runtime) {
 			reply_to_id: Type.Optional(Type.String({ description: "Specific incoming message id=... to reply to" })),
 			to_team: Type.Optional(Type.String({ description: "Override target team" })),
 			to: Type.Optional(Type.String({ description: "Override target agent" })),
+			payload: Type.Optional(Type.Unknown({ description: "Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit." })),
 			trace_id: Type.Optional(Type.String()),
 			corr_id: Type.Optional(Type.String()),
 		}),
 		async execute(_id, params) {
-			const c = requireConn(rt);
-			const orig = takePendingReply(c, params.reply_to_id);
-			const replyTo = orig?.reply_to;
-			const replyTeam = replyTo?.team || orig?.team;
-			const toTeam = params.to_team ?? (replyTeam && replyTeam !== c.team ? replyTeam : undefined);
-			const to = params.to ?? (toTeam ? undefined : replyTo?.agent || orig?.from);
-			const res = await publishEvent(c, {
-				kind: "response",
-				to_team: toTeam,
-				to,
-				to_ws: replyTo?.ws || orig?.ws,
-				trace_id: params.trace_id ?? orig?.trace_id,
-				corr_id: params.corr_id ?? replyTo?.corr_id ?? orig?.corr_id ?? orig?.id,
-				hop: orig ? (orig.hop ?? 0) + 1 : 0,
-				max_hops: orig?.max_hops,
-				summary: params.summary,
-			});
+			const res = await executeReply(requireConn(rt), params);
 			return { content: [{ type: "text", text: JSON.stringify(res) }], details: res };
 		},
 	});

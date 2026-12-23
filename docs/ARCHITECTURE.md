@@ -40,6 +40,7 @@ A self-contained technical reference for Nervebus: NATS JetStream persistence, t
 | `cmd/nervebus` → `bin/nervebus` | Unified static CLI and pull daemon (`whoami`, `health`, `version`, `send`, `reply`, `state`, `leave`, `inbox`, SSE `wait`, `ack`, `run`) with concurrency caps, backpressure, persistent dedup, and `+WPI` heartbeats | Local dedup file (`runner-dedup.jsonl`) |
 | `cmd/sim` → `bin/sim` | Multi-team traffic simulator publishing via `internal/client` (`/healthz` + `WhoAmI` operator check, `POST /api/events`) | None |
 | `integrations/pi/nervebus.ts` | Single-file zero-dependency Pi TUI extension with `/nervebus join\|send\|status\|leave`, native `triggerTurn` idle wakeup, fast SSE rejoin, and `protocol_version` checks | Bounded in-memory `seenIds` dedup |
+| `integrations/dsh/index.js` | Host-only DeepSeek Harness bundle: `nervebus_send`/`reply`/`state` tools, `/nervebus join\|leave\|send\|status`, per-session inbox long-polling and `agent.followup()` wakeup | Per-session in-memory connection and dedup |
 | `web/` | Visual Board: two-level topology, Trace/Inspector drawer (L0), peer reply/unblock (L1), outbound review gate (L2), served via Vite dev (`--web`), Nginx (`compose.yaml`), or `bus-bridge -web-dir` | In-memory reducer (node layout in `localStorage`) |
 | `scripts/dev.sh` & `scripts/dist.sh` | Hub launcher (strict `hub.env` config, `--port-offset`, conflict detection, graceful shutdown) and reproducible release tarball + standalone CLI packager (`make dist`) | Config at `~/.config/nervebus/hub.env` |
 
@@ -126,6 +127,8 @@ Let `dest_ws = to_ws || ws` and `topic = artifact_type || kind` (priority order)
 
 *(Local single-dev mode may run with `--no-auth`; multi-team and remote deployments should load an auth file via `-auth-file`.)*
 
+**Outbox replay is at-least-once.** A decision claimed in KV with `pending_publish=true` (the publish to `AGENTS_STREAM` or the KV confirm was never completed, e.g. a NATS outage or a crash between publish and mark) is healed by a background reconcile on the next review read, with exponential backoff (30 s doubling to a 5 m cap, reset on success). The heal is not bounded by the 5-minute `DuplicatesWindow`: entries older than the window are still processed, so a long outage (>5m) heals on recovery instead of permanently losing the approved decision. Note the dedup guarantees: `Nats-Msg-Id` is broker-side *producer* dedup for 5 minutes only; `GET /api/inbox` returns raw messages with no server-side dedup; Pi/DSH `seenIds` and the web reducer are in-memory and bounded; the runner `DedupStore` is local best-effort. Therefore replay after >5m or a crash-before-mark is at-least-once, and consumers requiring exact-once effects must dedup by `envelope.id`. Missing or unparseable `ts` on an outbox entry fails closed (no auto-republish).
+
 ## Front-End State Model (Reducer)
 
 - `events: Map<id, Envelope>` — single insertion-ordered bounded map (max 10,000, FIFO eviction), deduped by `envelope.id`
@@ -150,3 +153,17 @@ Let `dest_ws = to_ws || ws` and `topic = artifact_type || kind` (priority order)
 - **Network isolation & TLS**: Keep `nats-server` bound to loopback (`127.0.0.1`) or an isolated private VPC/Docker network. Place TLS termination (Load Balancer, Caddy, or Nginx) with `proxy_buffering off` and extended read timeouts in front of `bus-bridge` before exposing over untrusted networks.
 - **Auth & config hygiene**: Replace `auth.example.json` before shared/remote exposure; keep `auth.json` at mode `0600` (never store tokens inside `hub.env`).
 - **JetStream sizing & single-node limits**: `AGENTS_STREAM` retains `24h` / `10k` msgs / `64 MiB`; `MSGBUS_REVIEWS` holds `7d` / `16 MiB` (fail-closed when full); single-node JetStream without multi-node replication targets small-to-medium multi-team hubs.
+
+## Design Comparison: Durable Bus vs. Agent-to-Agent Protocols (A2A)
+
+Direct peer protocols such as **A2A (Agent2Agent)** standardize 1-to-1 HTTP task RPC between hosted agent servers (using Agent Cards for discovery and webhooks/SSE for async updates). **Nervebus** solves a complementary operational problem — coordinating local, intranet, and developer-hosted agent teams without requiring every agent to run an externally reachable server:
+
+| Dimension | Direct Agent RPC (A2A) | Nervebus |
+|---|---|---|
+| **Architecture** | Wire specification implemented per agent service | Complete runnable hub (`nats-server` + `bus-bridge` + `nervebus` CLI/runner + Pi extension + Board) |
+| **Network & NAT** | Peer-to-peer HTTP; webhook callbacks require reachable endpoints | Outbound-only pull and SSE from workstations/TUI windows behind NAT |
+| **Agent Runtimes** | Hosted web/cloud agent services | Interactive TUI coding agents, headless `nervebus run` wrappers, and plain shell/`curl` scripts |
+| **Team Decoupling** | Client discovers and calls a specific agent server | Durable team queues (`to_team` -> `agents.inbox.<to_team>.<topic>`); JetStream buffers work across restarts (`MaxDeliver: 5`) |
+| **Human Governance** | Per-agent `input-required` task states; no shared cross-team UI | Unified L0 topology/traces, L1 peer unblock, and server-enforced L2 approval gate (`MSGBUS_REVIEWS` KV CAS) |
+
+Both models can coexist: an external A2A service can be bridged onto Nervebus as a `to_team` participant when cross-organization agent services need to join local engineering teams.

@@ -253,13 +253,13 @@ func (s *Server) listPresenceFor(ctx context.Context, principal *Principal) ([]a
 	if err != nil {
 		return nil, err
 	}
-	teamFilter := s.auth.StreamTeamFilter(principal)
-	if teamFilter == "" {
+	teamFilter := s.auth.StreamTeamFilterSet(principal)
+	if teamFilter == nil {
 		return entries, nil
 	}
 	filtered := make([]api.PresenceEntry, 0, len(entries))
 	for _, e := range entries {
-		if e.Team == teamFilter && principal.allowsWorkspace(e.WS) {
+		if teamAllowed(teamFilter, e.Team) && principal.allowsWorkspace(e.WS) {
 			filtered = append(filtered, e)
 		}
 	}

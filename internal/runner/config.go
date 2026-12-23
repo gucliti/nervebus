@@ -52,6 +52,7 @@ type Config struct {
 	DedupLimit            int
 	NoPassToken           bool          // Opt-out: do not inject MSGBUS_TOKEN into child processes.
 	ReportState           bool          // Auto-publish working/done/error state events around child execution.
+	SkipExpired           bool          // Ack+skip envelopes whose expires_at (RFC3339) has passed.
 	PresenceInterval      time.Duration // Interval for idle presence heartbeats (default 60s, below 180s Board TTL).
 	DisablePresence       bool          // Opt-out: skip start idle, heartbeat, and graceful offline events.
 	DefaultWS             string        // Hint populated by ResolveIdentity when -ws is omitted.

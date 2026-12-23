@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Nervebus",
+    "description": "Connect Harness sessions to a Nervebus team inbox: send and reply to cross-team messages, report session state, and wake idle sessions on incoming work."
+  }
+}

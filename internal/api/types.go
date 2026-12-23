@@ -29,6 +29,7 @@ type WhoAmIResponse struct {
 	Role              string   `json:"role"`
 	Name              string   `json:"name"`
 	Team              string   `json:"team"`
+	AllowedTeams      []string `json:"allowed_teams,omitempty"`
 	AllowedWorkspaces []string `json:"allowed_workspaces"`
 	DefaultWS         string   `json:"default_ws"`
 }
@@ -60,6 +61,7 @@ type InboxItem struct {
 type InboxResponse struct {
 	Consumer   string      `json:"consumer"`
 	MaxDeliver int         `json:"max_deliver"`
+	Warning    string      `json:"warning,omitempty"`
 	Messages   []InboxItem `json:"messages"`
 }
 

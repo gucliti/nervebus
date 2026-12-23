@@ -61,6 +61,23 @@ describe('graphBuilder', () => {
     expect(g.edges[0].id).toBe('xws-ws_a->ws_b');
   });
 
+  it('teamFocus restricts the global view to one team', () => {
+    let s = createInitialBusState();
+    s = applyEnvelope(s, makeEnv({ id: 'e1', team: 'team-a', ws: 'ws_a', from: 'pi_a', kind: 'event', state: 'idle' }), 1, NOW);
+    s = applyEnvelope(s, makeEnv({ id: 'e2', team: 'team-b', ws: 'ws_b', from: 'pi_b', kind: 'event', state: 'idle' }), 2, NOW);
+    s = applyEnvelope(s, makeEnv({ id: 'e3', team: 'team-a', ws: 'ws_a', to_team: 'team-b', to_ws: 'ws_b', summary: 'handoff' }), 3, NOW);
+
+    // Unfocused: both workspaces + the cross-team edge.
+    const all = buildGlobalGraph(baseOpts(s));
+    expect(all.desiredNodes.map((n) => n.id).sort()).toEqual(['ws_a', 'ws_b']);
+    expect(all.edges).toHaveLength(1);
+
+    // Focused on team-a: only ws_a, no cross-team edge to the hidden team.
+    const focused = buildGlobalGraph(baseOpts(s, { teamFocus: 'team-a' }));
+    expect(focused.desiredNodes.map((n) => n.id)).toEqual(['ws_a']);
+    expect(focused.edges).toHaveLength(0);
+  });
+
   it('renders virtual inbox node in workspace view for cross-team requests', () => {
     let s = createInitialBusState();
     s = applyEnvelope(s, makeEnv({ id: 'e1', team: 'team-a', ws: 'team-a', from: 'pi_a', kind: 'event', state: 'idle' }), 1, NOW);

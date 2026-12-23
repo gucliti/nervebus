@@ -72,6 +72,26 @@ export function rejectReview(
   return postJSON(`/api/reviews/${encodeURIComponent(draftId)}/reject`, { feedback }, token);
 }
 
+export interface WhoAmI {
+  auth_enabled: boolean;
+  role: 'agent' | 'operator';
+  name: string;
+  team: string;
+  allowed_teams?: string[];
+  allowed_workspaces: string[];
+  default_ws?: string;
+}
+
+/** Resolves the identity of the current Bearer token (or the no-auth default). */
+export async function fetchWhoAmI(token?: string): Promise<WhoAmI> {
+  const res = await fetch('/api/whoami', { headers: authHeaders(token, false) });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as WhoAmI;
+}
+
 export async function fetchReviews(token?: string): Promise<ReviewRecord[]> {
   const res = await fetch('/api/reviews', { headers: authHeaders(token, false) });
   if (!res.ok) {

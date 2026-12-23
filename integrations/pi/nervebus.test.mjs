@@ -434,9 +434,298 @@ async function testSharedContractFixtures() {
 	}
 }
 
+async function testReplyGuardrails() {
+	const published = [];
+	let guardMessagesDelivered = false;
+	let rollbackFailures = 3;
+	const srv = await serve((req, res) => {
+		if (req.url === "/healthz") {
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+		}
+		if (req.url === "/api/whoami") {
+			return res
+				.writeHead(200, { "Content-Type": "application/json" })
+				.end(JSON.stringify({ team: "team-a", default_ws: "ws-a", name: "pi_a", protocol_version: 1 }));
+		}
+		if (req.url === "/api/inbox/ack") {
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+		}
+		if (req.url?.startsWith("/api/inbox?team=") && !guardMessagesDelivered) {
+			guardMessagesDelivered = true;
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(
+				JSON.stringify({
+					messages: [
+						{ seq: 1, ack_token: "g1", envelope: { id: "evt_guard_1", team: "team-x", ws: "wx", from: "px", kind: "request", corr_id: "cg1", summary: "guard one" } },
+						{ seq: 2, ack_token: "g2", envelope: { id: "evt_guard_2", team: "team-y", ws: "wy", from: "py", kind: "request", corr_id: "cg2", summary: "guard two" } },
+						{ seq: 3, ack_token: "g3", envelope: { id: "evt_guard_3", team: "team-z", ws: "wz", from: "pz", kind: "request", corr_id: "cg3", summary: "guard three" } },
+					],
+				}),
+			);
+		}
+		if (req.url?.startsWith("/api/inbox?")) {
+			const t = setTimeout(() => {
+				if (res.destroyed) return;
+				res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ messages: [] }));
+			}, 100);
+			res.on("close", () => clearTimeout(t));
+			return;
+		}
+		if (req.url === "/api/events" && req.method === "POST") {
+			let body = "";
+			req.on("data", (c) => (body += c));
+			req.on("end", () => {
+				const parsed = JSON.parse(body);
+				if (parsed.summary === "rollback reply" && rollbackFailures > 0) {
+					rollbackFailures -= 1;
+					res.writeHead(503);
+					res.end("temporary");
+					return;
+				}
+				published.push(parsed);
+				res.writeHead(202, { "Content-Type": "application/json" }).end(
+					JSON.stringify({ id: parsed.id, subject: "agents.inbox.team-a.request", seq: published.length }),
+				);
+			});
+			return;
+		}
+		res.writeHead(404).end();
+	});
+
+	try {
+		const sent = [];
+		const notes = [];
+		const pi = makeMockPi(sent);
+		ext(pi);
+		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
+		await new Promise((r) => setTimeout(r, 250));
+		assert.equal(sent.length, 3, `expected 3 guard messages, got ${sent.length}`);
+
+		const reply = pi.tools.get("nervebus_reply");
+		await assert.rejects(
+			() => reply.execute("call-unknown", { summary: "unknown", reply_to_id: "evt_missing" }),
+			/No pending Nervebus message with id evt_missing/,
+		);
+
+		const override = { summary: "rollback reply", reply_to_id: "evt_guard_1", to_team: "team-z", corr_id: "corr-override" };
+		await assert.rejects(() => reply.execute("call-rollback", override), /HTTP 503/);
+		assert.equal(published.filter((p) => p.summary === "rollback reply").length, 0, "failed publish must not emit an event");
+
+		await reply.execute("call-rollback-retry", override);
+		const rollbackEvent = published.find((p) => p.summary === "rollback reply");
+		assert.ok(rollbackEvent, "retry after publish failure must succeed");
+		assert.equal(rollbackEvent.to_team, "team-z");
+		assert.equal(rollbackEvent.to, undefined);
+		assert.equal(rollbackEvent.corr_id, "corr-override");
+
+		await assert.rejects(
+			() => reply.execute("call-duplicate", { summary: "duplicate override", reply_to_id: "evt_guard_1", to_team: "team-z", corr_id: "corr-override" }),
+			/Already replied to Nervebus message evt_guard_1/,
+			"manual overrides must not bypass repliedIds",
+		);
+
+		await reply.execute("call-next-1", { summary: "next one" });
+		assert.equal(published.find((p) => p.summary === "next one")?.corr_id, "cg2");
+		await reply.execute("call-next-2", { summary: "next two" });
+		assert.equal(published.find((p) => p.summary === "next two")?.corr_id, "cg3");
+		await assert.rejects(
+			() => reply.execute("call-none", { summary: "no target" }),
+			/No pending Nervebus message to reply to/,
+		);
+		await pi.commands.get("nervebus").handler("leave", makeCtx(notes));
+		console.log("  ok  reply target guards, rollback & override consume-once");
+	} finally {
+		srv.server.closeAllConnections?.();
+		srv.server.close();
+	}
+}
+
+async function testConcurrentReplyGuard() {
+	const published = [];
+	let concurrentMessagesDelivered = false;
+	const srv = await serve((req, res) => {
+		if (req.url === "/healthz") {
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+		}
+		if (req.url === "/api/whoami") {
+			return res
+				.writeHead(200, { "Content-Type": "application/json" })
+				.end(JSON.stringify({ team: "team-a", default_ws: "ws-a", name: "pi_a", protocol_version: 1 }));
+		}
+		if (req.url === "/api/inbox/ack") {
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+		}
+		if (req.url?.startsWith("/api/inbox?team=") && !concurrentMessagesDelivered) {
+			concurrentMessagesDelivered = true;
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(
+				JSON.stringify({
+					messages: [{ seq: 1, ack_token: "cr1", envelope: { id: "evt_concurrent_1", team: "team-x", ws: "wx", from: "px", kind: "request", corr_id: "cr1", summary: "concurrent one" } }],
+				}),
+			);
+		}
+		if (req.url?.startsWith("/api/inbox?")) {
+			const t = setTimeout(() => {
+				if (res.destroyed) return;
+				res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ messages: [] }));
+			}, 100);
+			res.on("close", () => clearTimeout(t));
+			return;
+		}
+		if (req.url === "/api/events" && req.method === "POST") {
+			let body = "";
+			req.on("data", (c) => (body += c));
+			req.on("end", () => {
+				const parsed = JSON.parse(body);
+				// Delay to keep the first call in-flight while the second races.
+				setTimeout(() => {
+					published.push(parsed);
+					res.writeHead(202, { "Content-Type": "application/json" }).end(
+						JSON.stringify({ id: parsed.id, subject: "agents.inbox.team-a.request", seq: published.length }),
+					);
+				}, 200);
+			});
+			return;
+		}
+		res.writeHead(404).end();
+	});
+
+	try {
+		const sent = [];
+		const notes = [];
+		const pi = makeMockPi(sent);
+		ext(pi);
+		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
+		await new Promise((r) => setTimeout(r, 250));
+		assert.equal(sent.length, 1, `expected 1 concurrent guard message, got ${sent.length}`);
+
+		const reply = pi.tools.get("nervebus_reply");
+		const results = await Promise.allSettled([
+			reply.execute("call-concurrent-a", { summary: "concurrent reply", reply_to_id: "evt_concurrent_1" }),
+			reply.execute("call-concurrent-b", { summary: "concurrent reply", reply_to_id: "evt_concurrent_1" }),
+		]);
+		assert.equal(results.filter((r) => r.status === "fulfilled").length, 1, "expected exactly 1 fulfilled concurrent reply");
+		assert.equal(results.filter((r) => r.status === "rejected").length, 1, "expected exactly 1 rejected concurrent reply");
+		assert.match(String(results.find((r) => r.status === "rejected")?.reason), /Reply already in progress/);
+		assert.equal(
+			published.filter((p) => p.summary === "concurrent reply").length,
+			1,
+			"only 1 concurrent reply event must be posted",
+		);
+		// 3rd sequential call must see Already replied (commit happened before inFlight cleared).
+		await assert.rejects(
+			() => reply.execute("call-concurrent-c", { summary: "concurrent reply", reply_to_id: "evt_concurrent_1" }),
+			/Already replied to Nervebus message evt_concurrent_1/,
+		);
+		// After the concurrent test consumed evt_concurrent_1, there is no pending left,
+		// so a no-id reply must fail.
+		await assert.rejects(
+			() => reply.execute("call-no-id", { summary: "no-id reply" }),
+			/No pending Nervebus message to reply to/,
+		);
+		await pi.commands.get("nervebus").handler("leave", makeCtx(notes));
+		console.log("  ok  concurrent reply TOCTOU guard (fulfilled=1, rejected=1, Already replied on 3rd)");
+	} finally {
+		srv.server.closeAllConnections?.();
+		srv.server.close();
+	}
+}
+
+// optional payload passthrough on nervebus_send + nervebus_reply.
+async function testPayloadPassthrough() {
+	const published = [];
+	const srv = await serve((req, res) => {
+		if (req.url === "/healthz") {
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+		}
+		if (req.url === "/api/whoami") {
+			return res
+				.writeHead(200, { "Content-Type": "application/json" })
+				.end(JSON.stringify({ team: "team-a", default_ws: "ws-a", name: "pi_a", protocol_version: 1 }));
+		}
+		if (req.url === "/api/inbox/ack") {
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+		}
+		if (req.url?.startsWith("/api/inbox?team=")) {
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(
+				JSON.stringify({
+					messages: [
+						{ seq: 1, ack_token: "p1", envelope: { id: "evt_payload_src", team: "team-b", ws: "wb", from: "pb", kind: "request", corr_id: "cp1", summary: "needs data" } },
+					],
+				}),
+			);
+		}
+		if (req.url?.startsWith("/api/inbox?")) {
+			const t = setTimeout(() => {
+				if (res.destroyed) return;
+				res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ messages: [] }));
+			}, 100);
+			res.on("close", () => clearTimeout(t));
+			return;
+		}
+		if (req.url === "/api/events" && req.method === "POST") {
+			let body = "";
+			req.on("data", (c) => (body += c));
+			req.on("end", () => {
+				published.push(JSON.parse(body));
+				res.writeHead(202, { "Content-Type": "application/json" }).end(
+					JSON.stringify({ id: "evt_x", subject: "agents.inbox.team-a.request", seq: published.length }),
+				);
+			});
+			return;
+		}
+		res.writeHead(404).end();
+	});
+
+	try {
+		const pi = makeMockPi();
+		ext(pi);
+		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx([]));
+		await new Promise((r) => setTimeout(r, 250));
+
+		// send with payload -> published envelope carries it.
+		await pi.tools.get("nervebus_send").execute("call-payload-send", {
+			to_team: "team-b",
+			summary: "with payload",
+			payload: { rows: [1, 2, 3], note: "structured" },
+		});
+		const sent = published.find((p) => p.summary === "with payload");
+		assert.ok(sent, "send with payload must publish");
+		assert.deepEqual(sent.payload, { rows: [1, 2, 3], note: "structured" });
+
+		// send without payload -> key omitted (not null/undefined in JSON).
+		await pi.tools.get("nervebus_send").execute("call-payload-none", {
+			to_team: "team-b",
+			summary: "no payload",
+		});
+		const noPayload = published.find((p) => p.summary === "no payload");
+		assert.ok(noPayload, "send without payload must publish");
+		assert.ok(!("payload" in noPayload), "payload key must be omitted when unset");
+
+		// reply with payload -> published response carries it.
+		await pi.tools.get("nervebus_reply").execute("call-payload-reply", {
+			summary: "reply with payload",
+			payload: { verdict: "ok" },
+		});
+		const replied = published.find((p) => p.summary === "reply with payload");
+		assert.ok(replied, "reply with payload must publish");
+		assert.equal(replied.kind, "response");
+		assert.deepEqual(replied.payload, { verdict: "ok" });
+
+		// Stop the background long-poll so the process can exit (other tests do the same).
+		await pi.commands.get("nervebus").handler("leave", makeCtx([]));
+
+		console.log("  ok  payload passthrough (send + reply, omitted when unset)");
+	} finally {
+		srv.server.closeAllConnections?.();
+		srv.server.close();
+	}
+}
+
 console.log("Running Pi Nervebus extension tests...");
 await testValidationAndProbe();
 await testQueueDedupRetry();
 await testReconnectAndAuthTeardown();
 await testSharedContractFixtures();
+await testReplyGuardrails();
+await testConcurrentReplyGuard();
+await testPayloadPassthrough();
 console.log("PASS: integrations/pi/nervebus.test.mjs");

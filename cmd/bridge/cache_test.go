@@ -7,6 +7,7 @@ import (
 )
 
 func TestGenCacheLifecycle(t *testing.T) {
+	t.Parallel()
 	cur := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	c := &genCache[[]string]{
 		ttl:   5 * time.Second,
@@ -55,6 +56,7 @@ func TestGenCacheLifecycle(t *testing.T) {
 }
 
 func TestReconnectDispatcherFanout(t *testing.T) {
+	t.Parallel()
 	srv := &Server{}
 	calledA := make(chan struct{}, 1)
 	calledB := make(chan struct{}, 1)

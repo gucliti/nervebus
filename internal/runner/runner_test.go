@@ -134,6 +134,45 @@ func allocLocalPorts(t *testing.T, count int) []int {
 	return ports
 }
 
+// pastAckWait returns a wait comfortably longer than the stack's inbox ackWait
+// (1.5x), used by tests that must prove a message was acked and not redelivered.
+func pastAckWait(ackWait time.Duration) time.Duration {
+	return ackWait + ackWait/2
+}
+
+
+
+// waitInboxEmpty polls the consumer until it has no remaining messages (the runner
+// acked everything), failing if that does not happen within timeout.
+func waitInboxEmpty(t *testing.T, bridgeURL, team, consumer, token string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if left := pullOnce(t, bridgeURL, team, consumer, token); len(left.Messages) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("inbox %s/%s not empty after %s", team, consumer, timeout)
+		}
+	}
+}
+
+// assertNoRedelivery polls the inbox until ackWait*1.5 has elapsed, failing if the
+// message is still (or again) present. Replaces a fixed time.Sleep so a redelivery is
+// detected immediately instead of only after the full sleep.
+func assertNoRedelivery(t *testing.T, bridgeURL, team, consumer, token string, ackWait time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(pastAckWait(ackWait))
+	for {
+		if left := pullOnce(t, bridgeURL, team, consumer, token); len(left.Messages) != 0 {
+			t.Fatalf("expected message acked with no redelivery, got %d remaining", len(left.Messages))
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+	}
+}
+
 func startStack(t *testing.T, ackWait time.Duration, extraBridgeArgs ...string) *testStack {
 	t.Helper()
 	natsBin := testutil.FindNATSServer(t)
@@ -285,7 +324,8 @@ func startRunnerBG(t *testing.T, cfg Config) func() {
 }
 
 func TestRunnerWakeFilter(t *testing.T) {
-	st := startStack(t, 1500*time.Millisecond)
+	t.Parallel()
+	st := startStack(t, 800*time.Millisecond)
 	outFile := filepath.Join(t.TempDir(), "seen.txt")
 	script := writeScript(t, fmt.Sprintf(`
 payload=$(cat)
@@ -306,17 +346,60 @@ echo "$MSGBUS_EVENT_ID" >> %q
 	if len(lines) != 1 || lines[0] != "evt_wake_req" {
 		t.Fatalf("unexpected executed events: %v", lines)
 	}
-	// Wait past ackWait (1.5s) to prove skipped response was acked and never redelivered.
-	time.Sleep(1800 * time.Millisecond)
+	// Wait for the runner to ack everything it pulled before stopping it (stop cancels
+	// the run context, which intentionally leaves an in-flight message unacked).
+	waitInboxEmpty(t, st.bridgeURL, "platform-team", "runner-wake", "tok-platform-agent", 5*time.Second)
 	stop()
+	// Poll past ackWait to prove the skipped response was acked and never redelivered.
+	assertNoRedelivery(t, st.bridgeURL, "platform-team", "runner-wake", "tok-platform-agent", 800*time.Millisecond)
+}
 
-	if left := pullOnce(t, st.bridgeURL, "platform-team", "runner-wake", "tok-platform-agent"); len(left.Messages) != 0 {
-		t.Fatalf("expected 0 messages left, got %d", len(left.Messages))
+func TestRunnerSkipExpired(t *testing.T) {
+	t.Parallel()
+	st := startStack(t, 800*time.Millisecond)
+	outFile := filepath.Join(t.TempDir(), "ran.txt")
+	cfg := testRunnerConfig(t, st.bridgeURL, "runner-exp", writeScript(t, fmt.Sprintf(`echo "$MSGBUS_EVENT_ID" >> %q`, outFile)))
+	cfg.SkipExpired = true
+	stop := startRunnerBG(t, cfg)
+
+	// Expired request: must be acked and skipped (child never runs).
+	postEvent(t, st.bridgeURL, "tok-frontend-agent",
+		`{"id":"evt_exp_old","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"request","expires_at":"2020-01-01T00:00:00Z","summary":"expired"}`)
+	// Fresh request: must execute.
+	postEvent(t, st.bridgeURL, "tok-frontend-agent",
+		`{"id":"evt_exp_fresh","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"request","expires_at":"2030-01-01T00:00:00Z","summary":"fresh"}`)
+
+	lines := waitFileLines(t, outFile, 1, 5*time.Second)
+	if len(lines) != 1 || lines[0] != "evt_exp_fresh" {
+		t.Fatalf("expected only evt_exp_fresh to run, got %v", lines)
 	}
+	waitInboxEmpty(t, st.bridgeURL, "platform-team", "runner-exp", "tok-platform-agent", 5*time.Second)
+	stop()
+	// Poll past ackWait to prove the expired message was acked and not redelivered.
+	assertNoRedelivery(t, st.bridgeURL, "platform-team", "runner-exp", "tok-platform-agent", 800*time.Millisecond)
+}
+
+func TestRunnerSkipExpiredDefault(t *testing.T) {
+	t.Parallel()
+	st := startStack(t, 800*time.Millisecond)
+	outFile := filepath.Join(t.TempDir(), "ran.txt")
+	cfg := testRunnerConfig(t, st.bridgeURL, "runner-exp2", writeScript(t, fmt.Sprintf(`echo "$MSGBUS_EVENT_ID" >> %q`, outFile)))
+	// SkipExpired left false (default): an expired envelope still executes.
+	stop := startRunnerBG(t, cfg)
+
+	postEvent(t, st.bridgeURL, "tok-frontend-agent",
+		`{"id":"evt_exp_default","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"request","expires_at":"2020-01-01T00:00:00Z","summary":"expired but not skipped"}`)
+
+	lines := waitFileLines(t, outFile, 1, 5*time.Second)
+	if len(lines) != 1 || lines[0] != "evt_exp_default" {
+		t.Fatalf("expected expired envelope to run when -skip-expired is off, got %v", lines)
+	}
+	stop()
 }
 
 func TestRunnerBackpressure(t *testing.T) {
-	st := startStack(t, 2*time.Second)
+	t.Parallel()
+	st := startStack(t, 1000*time.Millisecond)
 	gateFile := filepath.Join(t.TempDir(), "gate")
 	outFile := filepath.Join(t.TempDir(), "bp.txt")
 	script := writeScript(t, fmt.Sprintf(`
@@ -345,7 +428,8 @@ echo "done:$MSGBUS_EVENT_ID" >> %q
 }
 
 func TestRunnerWPIHeartbeat(t *testing.T) {
-	st := startStack(t, 1200*time.Millisecond)
+	t.Parallel()
+	st := startStack(t, 600*time.Millisecond)
 	outFile := filepath.Join(t.TempDir(), "wpi.txt")
 	script := writeScript(t, fmt.Sprintf("echo \"$MSGBUS_EVENT_ID\" >> %q\nsleep 2.0", outFile))
 
@@ -356,7 +440,8 @@ func TestRunnerWPIHeartbeat(t *testing.T) {
 	postEvent(t, st.bridgeURL, "tok-frontend-agent",
 		`{"id":"evt_long_turn","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"request","summary":"long task"}`)
 	waitFileLines(t, outFile, 1, 3*time.Second)
-	time.Sleep(2400 * time.Millisecond)
+	// Wait well past ackWait (600ms) while heartbeats hold the message.
+	time.Sleep(pastAckWait(600 * time.Millisecond) + 500*time.Millisecond)
 	stop()
 
 	raw, _ := os.ReadFile(outFile)
@@ -366,7 +451,8 @@ func TestRunnerWPIHeartbeat(t *testing.T) {
 }
 
 func TestRunnerCrashDedup(t *testing.T) {
-	st := startStack(t, 1200*time.Millisecond)
+	t.Parallel()
+	st := startStack(t, 600*time.Millisecond)
 	crashOut := filepath.Join(t.TempDir(), "crash.txt")
 	crashScript := writeScript(t, fmt.Sprintf("echo started >> %q\nsleep 5", crashOut))
 	stopCrash := startRunnerBG(t, testRunnerConfig(t, st.bridgeURL, "runner-crash", crashScript))
@@ -376,7 +462,7 @@ func TestRunnerCrashDedup(t *testing.T) {
 	waitFileLines(t, crashOut, 1, 3*time.Second)
 	stopCrash()
 
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(pastAckWait(600 * time.Millisecond))
 	res := pullOnce(t, st.bridgeURL, "platform-team", "runner-crash", "tok-platform-agent")
 	if len(res.Messages) != 1 || res.Messages[0].NumDelivered != 2 {
 		t.Fatalf("expected num_delivered=2 after crash, got %+v", res.Messages)
@@ -395,7 +481,7 @@ func TestRunnerCrashDedup(t *testing.T) {
 	cfg := testRunnerConfig(t, st.bridgeURL, "runner-crash", writeScript(t, fmt.Sprintf("echo ran >> %q", neverFile)))
 	cfg.DedupFile = dedupPath
 	stopDedup := startRunnerBG(t, cfg)
-	time.Sleep(1800 * time.Millisecond)
+	time.Sleep(pastAckWait(600 * time.Millisecond))
 	stopDedup()
 
 	if _, err := os.Stat(neverFile); !os.IsNotExist(err) {
@@ -407,6 +493,7 @@ func TestRunnerCrashDedup(t *testing.T) {
 }
 
 func TestRunnerFailureModes(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		consumer string
@@ -419,7 +506,7 @@ func TestRunnerFailureModes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			st := startStack(t, 2*time.Second)
+			st := startStack(t, 1000*time.Millisecond)
 			outFile := filepath.Join(t.TempDir(), tc.consumer+".txt")
 			script := writeScript(t, fmt.Sprintf("echo \"$MSGBUS_EVENT_ID\" >> %q\nexit %d", outFile, tc.exitCode))
 			stop := startRunnerBG(t, testRunnerConfig(t, st.bridgeURL, tc.consumer, script))
@@ -427,7 +514,7 @@ func TestRunnerFailureModes(t *testing.T) {
 			postEvent(t, st.bridgeURL, "tok-frontend-agent",
 				fmt.Sprintf(`{"id":%q,"team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"request","summary":"fail"}`, tc.eventID))
 			waitFileLines(t, outFile, tc.wantRuns, 6*time.Second)
-			time.Sleep(600 * time.Millisecond)
+			time.Sleep(400 * time.Millisecond)
 			stop()
 
 			data, _ := os.ReadFile(outFile)
@@ -442,7 +529,8 @@ func TestRunnerFailureModes(t *testing.T) {
 }
 
 func TestRunnerCrossTeamReceipt(t *testing.T) {
-	st := startStack(t, 2*time.Second)
+	t.Parallel()
+	st := startStack(t, 1000*time.Millisecond)
 
 	// Team B runner wakes on cross-team request and sends a cross-team response back to frontend-squad
 	// without knowing Team A's internal workspace or agent names (Option A black-box decoupling).
@@ -492,7 +580,8 @@ func TestSanitizeConsumerToken(t *testing.T) {
 }
 
 func TestRunnerResolveIdentity(t *testing.T) {
-	st := startStack(t, 2*time.Second)
+	t.Parallel()
+	st := startStack(t, 1000*time.Millisecond)
 	cli := client.New(st.bridgeURL, "tok-platform-agent", 3*time.Second)
 
 	// Zero-config team runner: only bridge + token + command.
@@ -614,7 +703,8 @@ func assertSkippedAndAcked(t *testing.T, st *testStack, consumer, outFile string
 }
 
 func TestRunnerHopLimitGuard(t *testing.T) {
-	st := startStack(t, 1500*time.Millisecond)
+	t.Parallel()
+	st := startStack(t, 800*time.Millisecond)
 	runOut := filepath.Join(t.TempDir(), "ran.txt")
 	cfg := testRunnerConfig(t, st.bridgeURL, "runner-hop", writeScript(t, fmt.Sprintf(`echo "$MSGBUS_EVENT_ID" >> %q`, runOut)))
 	cfg.WS = "core_api"
@@ -636,7 +726,8 @@ func TestRunnerHopLimitGuard(t *testing.T) {
 }
 
 func TestDualModeNoStarvation(t *testing.T) {
-	st := startStack(t, 2*time.Second)
+	t.Parallel()
+	st := startStack(t, 1000*time.Millisecond)
 	outFile := filepath.Join(t.TempDir(), "seq.txt")
 	script := writeScript(t, fmt.Sprintf(`echo "$MSGBUS_EVENT_ID" >> %q`, outFile))
 
@@ -691,7 +782,8 @@ func waitForReply(t *testing.T, bridgeURL, team, consumer, token, corrID, traceI
 }
 
 func TestRunnerAutoReply(t *testing.T) {
-	st := startStack(t, 2*time.Second)
+	t.Parallel()
+	st := startStack(t, 1000*time.Millisecond)
 	envOut := filepath.Join(t.TempDir(), "env.txt")
 	script := writeScript(t, fmt.Sprintf(`
 cat > /dev/null
@@ -734,7 +826,8 @@ func TestRunnerNoPassToken(t *testing.T) {
 }
 
 func TestRunnerDualMode(t *testing.T) {
-	st := startStack(t, 2*time.Second)
+	t.Parallel()
+	st := startStack(t, 1000*time.Millisecond)
 	outFile := filepath.Join(t.TempDir(), "dual.txt")
 	script := writeScript(t, fmt.Sprintf(`echo "$MSGBUS_KIND:$MSGBUS_CORR_ID" >> %q`, outFile))
 
@@ -792,6 +885,7 @@ func waitPresenceMatch(t *testing.T, bridgeURL, token, wantState, wantSummary st
 }
 
 func TestRunnerPresenceLifecycle(t *testing.T) {
+	t.Parallel()
 	st := startStack(t, 2*time.Second, "-presence-cache-ttl", "50ms")
 
 	cfg := testRunnerConfig(t, st.bridgeURL, "runner-pres", writeScript(t, "cat >/dev/null\nsleep 0.4"))

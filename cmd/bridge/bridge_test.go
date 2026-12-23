@@ -15,6 +15,7 @@ import (
 )
 
 func TestComputeStartPolicy(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		state       jetstream.StreamState
@@ -90,6 +91,7 @@ func TestComputeStartPolicy(t *testing.T) {
 }
 
 func TestAckTokenAndOwner(t *testing.T) {
+	t.Parallel()
 	cTeam := teamInboxConsumerName("platform_team", "worker_1")
 	kind, owner, ok := parseConsumerOwner(cTeam)
 	if !ok || kind != "team" || owner != "platform_team" {
@@ -117,6 +119,7 @@ func TestAckTokenAndOwner(t *testing.T) {
 }
 
 func TestAuthBoundaries(t *testing.T) {
+	t.Parallel()
 	tokens := map[string]Principal{
 		"tok-fe": {Token: "tok-fe", Name: "fe-agent", Team: "frontend-squad", AllowedWorkspaces: []string{"web_ui"}, Role: RoleAgent},
 		"tok-op": {Token: "tok-op", Name: "human_alice", Team: "frontend-squad", AllowedWorkspaces: []string{"*"}, Role: RoleOperator},
@@ -209,6 +212,7 @@ func TestAuthBoundaries(t *testing.T) {
 }
 
 func TestCORSAndContentType(t *testing.T) {
+	t.Parallel()
 	allowed := parseCORSOrigins("http://127.0.0.1:5173, http://localhost:5173")
 	h := corsMiddleware(allowed, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isJSONContentType(r) {
@@ -246,6 +250,7 @@ func TestCORSAndContentType(t *testing.T) {
 }
 
 func TestHealthcheckURLAndProbe(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		":8081":               "http://127.0.0.1:8081/healthz",
 		"0.0.0.0:8081":        "http://127.0.0.1:8081/healthz",
@@ -302,6 +307,7 @@ func callWhoAmI(t *testing.T, h http.Handler, token string) map[string]any {
 }
 
 func TestWhoAmIHandler(t *testing.T) {
+	t.Parallel()
 	store := newAuthStore(map[string]Principal{
 		"tok-fe":    {Token: "tok-fe", Name: "fe-agent", Team: "frontend-squad", AllowedWorkspaces: []string{"web_ui"}, Role: RoleAgent},
 		"tok-multi": {Token: "tok-multi", Name: "multi-agent", Team: "platform-team", AllowedWorkspaces: []string{"core_api", "billing_api"}, Role: RoleAgent},
@@ -334,6 +340,7 @@ func TestWhoAmIHandler(t *testing.T) {
 }
 
 func TestLogPresenceEvent(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	origOut := log.Writer()
 	log.SetOutput(&buf)
