@@ -23,15 +23,20 @@ export interface ReplyTo {
   ws?: string;
   agent?: string;
   corr_id?: string;
+  mode?: 'queue' | 'direct';
 }
+
+export type Delivery = 'queue' | 'broadcast' | 'direct';
 
 export interface Envelope {
   id: string;
   ts: string;
   received_at?: string;
+  seq?: number;
   schema_version?: number;
   trace_id?: string;
   corr_id?: string;
+  parent_id?: string;
   draft_id?: string;
   team?: string;
   to_team?: string;
@@ -49,6 +54,7 @@ export interface Envelope {
   payload?: unknown;
   refs?: ArtifactRef[];
   reply_to?: ReplyTo;
+  delivery?: Delivery;
   hop?: number;
   max_hops?: number;
   expires_at?: string;
@@ -102,8 +108,12 @@ export interface CrossTeamRecord {
 export interface ReviewRecord {
   draftId: string;
   draft: Envelope;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'withdrawn';
   decisionEvent?: Envelope;
+  withdrawnBy?: string;
+  withdrawnAt?: string;
+  /** Set by GET /api/reviews on a pending draft past its expires_at: approve is refused. */
+  expired?: boolean;
 }
 
 export interface PresenceEntry {

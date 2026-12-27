@@ -20,9 +20,11 @@ services:
       - -addr=0.0.0.0:8081
       - -nats=nats://nats:4222
       - -auth-file=/etc/msgbus/auth.json
+      - -hub-ledger=/data/hub/hub-ledger.log
       - -cors-origins=${MSGBUS_CORS_ORIGINS:-http://127.0.0.1:8080,http://localhost:8080}
     volumes:
       - ${MSGBUS_AUTH_FILE:-./auth.example.json}:/etc/msgbus/auth.json:ro
+      - hub_data:/data/hub
     depends_on:
       - nats
     networks:
@@ -76,3 +78,4 @@ networks:
 
 volumes:
   jetstream_data:
+  hub_data:

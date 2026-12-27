@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -21,7 +20,7 @@ type natsConnectFn func(context.Context, string, string) (*nats.Conn, jetstream.
 // connectWithPrebind binds the HTTP port before connecting to NATS so a port
 // conflict cannot mutate another instance's streams or KV state.
 func connectWithPrebind(ctx context.Context, addr, natsURL string, connectFn natsConnectFn) (net.Listener, *nats.Conn, jetstream.JetStream, jetstream.Stream, error) {
-	ln, err := net.Listen("tcp", addr)
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("listen http %s: %w", addr, err)
 	}
@@ -48,12 +47,12 @@ func runEarlyBridgeCmd(showVersion, healthcheck bool, addr string) bool {
 func openBridgeWebHandler(webDir string) (http.Handler, func()) {
 	root, resolved, err := resolveWebRoot(webDir)
 	if err != nil {
-		log.Fatalf("web dir: %v", err)
+		fatal("web dir", err)
 	}
 	if root == nil {
 		return nil, func() {}
 	}
-	log.Printf("bridge: serving static web UI from %s", resolved)
+	bridgeLog().Info("web.serving", "dir", resolved)
 	return newWebStaticHandler(root), func() { _ = root.Close() }
 }
 
@@ -163,7 +162,7 @@ func serveRootFile(root *os.Root, w http.ResponseWriter, r *http.Request, relPat
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {

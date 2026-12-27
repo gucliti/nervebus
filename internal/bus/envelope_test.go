@@ -2,7 +2,9 @@ package bus
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,96 +50,97 @@ func TestEnvelopeSubjectRouting(t *testing.T) {
 				Kind:         KindArtifact,
 				ArtifactType: "openapi_spec",
 				State:        StatePendingReview,
+				Delivery:     DeliveryQueue,
 			},
 			want: "agents.web_ui.review.pi_frontend.openapi_spec",
 		},
 		{
-			name: "cross-team approved artifact routes to target team inbox",
+			name: "queue routes to target team inbox",
 			env: Envelope{
-				Team:         "frontend-squad",
-				ToTeam:       "platform-team",
-				WS:           "web_ui",
-				From:         "pi_frontend",
-				ApprovedBy:   "human",
-				Kind:         KindArtifact,
-				ArtifactType: "openapi_spec",
+				Team: "frontend-squad", ToTeam: "platform-team", WS: "web_ui", From: "pi_frontend",
+				ApprovedBy: "human", Kind: KindArtifact, ArtifactType: "openapi_spec", Delivery: DeliveryQueue,
 			},
 			want: "agents.inbox.platform-team.openapi_spec",
 		},
 		{
-			name: "cross-team response without artifact_type uses kind as topic",
+			name: "queue response without artifact_type uses kind as topic",
 			env: Envelope{
-				Team:   "platform-team",
-				ToTeam: "frontend-squad",
-				WS:     "core_api",
-				From:   "pi_api",
-				Kind:   KindResponse,
-				CorrID: "evt_123",
+				Team: "platform-team", ToTeam: "frontend-squad", WS: "core_api", From: "pi_api",
+				Kind: KindResponse, CorrID: "evt_123", Delivery: DeliveryQueue,
 			},
 			want: "agents.inbox.frontend-squad.response",
 		},
 		{
-			name: "intra-team cross-ws P2P routes to to_ws",
+			name: "intra-team direct routes to to_ws",
 			env: Envelope{
-				Team: "frontend-squad",
-				WS:   "web_ui",
-				ToWS: "core_api",
-				From: "pi_frontend",
-				To:   "pi_api",
-				Kind: KindRequest,
+				Team: "frontend-squad", ToTeam: "frontend-squad", WS: "web_ui", ToWS: "core_api",
+				From: "pi_frontend", To: "pi_api", Kind: KindRequest, Delivery: DeliveryDirect,
 			},
-			want: "agents.core_api.msg.pi_frontend.pi_api",
+			want: "agents.direct.frontend-squad.core_api.pi_api.request",
 		},
 		{
-			name: "workspace broadcast via star",
+			name: "team broadcast",
 			env: Envelope{
-				WS:   "web_ui",
-				From: "pi_frontend",
-				To:   "*",
-				Kind: KindArtifact,
+				Team: "frontend-squad", ToTeam: "frontend-squad", WS: "web_ui", From: "pi_frontend",
+				Kind: KindArtifact, Delivery: DeliveryBroadcast,
 			},
-			want: "agents.web_ui.ws.artifact",
+			want: "agents.bcast.frontend-squad.artifact",
 		},
 		{
-			name: "L2 rejected response routes to agent P2P",
+			name: "L1 rejected response is direct to the submitter",
 			env: Envelope{
-				Team:   "frontend-squad",
-				WS:     "web_ui",
-				From:   "human",
-				To:     "pi_frontend",
-				Kind:   KindResponse,
-				State:  StateRejected,
-				CorrID: "evt_draft_1",
+				Team: "frontend-squad", ToTeam: "frontend-squad", WS: "web_ui", ToWS: "web_ui",
+				From: "human", To: "pi_frontend", Kind: KindResponse, State: StateRejected,
+				CorrID: "evt_draft_1", Delivery: DeliveryDirect,
 			},
-			want: "agents.web_ui.msg.human.pi_frontend",
+			want: "agents.direct.frontend-squad.web_ui.pi_frontend.response",
+		},
+		{
+			name: "missing delivery is rejected",
+			env: Envelope{
+				Team: "frontend-squad", ToTeam: "platform-team", WS: "web_ui", From: "pi_frontend", Kind: KindRequest,
+			},
+			wantErr: true,
 		},
 		{
 			name: "reject reserved inbox ws",
 			env: Envelope{
-				WS:   "inbox",
-				From: "pi_a",
-				To:   "pi_b",
-				Kind: KindRequest,
+				WS:       "inbox",
+				From:     "pi_a",
+				To:       "pi_b",
+				Kind:     KindRequest,
+				Delivery: DeliveryDirect,
+				ToTeam:   "t",
+				Team:     "t",
+				ToWS:     "inbox",
 			},
 			wantErr: true,
 		},
 		{
 			name: "reject subject injection with dot",
 			env: Envelope{
-				WS:   "web.ui",
-				From: "pi_a",
-				To:   "pi_b",
-				Kind: KindRequest,
+				WS:       "web.ui",
+				From:     "pi_a",
+				To:       "pi_b",
+				Kind:     KindRequest,
+				Delivery: DeliveryDirect,
+				ToTeam:   "t",
+				Team:     "t",
+				ToWS:     "web.ui",
 			},
 			wantErr: true,
 		},
 		{
 			name: "reject subject injection with wildcard",
 			env: Envelope{
-				WS:   "web_ui",
-				From: "pi_*",
-				To:   "pi_b",
-				Kind: KindRequest,
+				WS:       "web_ui",
+				From:     "pi_*",
+				To:       "pi_b",
+				Kind:     KindRequest,
+				Delivery: DeliveryDirect,
+				ToTeam:   "t",
+				Team:     "t",
+				ToWS:     "web_ui",
 			},
 			wantErr: true,
 		},
@@ -151,32 +154,39 @@ func TestEnvelopeSubjectRouting(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "reject intra-team request without to",
+			name: "reject direct without to",
 			env: Envelope{
-				WS:   "web_ui",
-				From: "pi_a",
-				Kind: KindRequest,
+				WS:       "web_ui",
+				ToWS:     "web_ui",
+				From:     "pi_a",
+				Kind:     KindRequest,
+				Delivery: DeliveryDirect,
+				ToTeam:   "t",
+				Team:     "t",
 			},
 			wantErr: true,
 		},
 		{
 			name: "reject pending_review draft without cross-team target",
 			env: Envelope{
-				Team:  "frontend-squad",
-				WS:    "web_ui",
-				From:  "pi_frontend",
-				Kind:  KindArtifact,
-				State: StatePendingReview,
+				Team:     "frontend-squad",
+				WS:       "web_ui",
+				From:     "pi_frontend",
+				Kind:     KindArtifact,
+				State:    StatePendingReview,
+				Delivery: DeliveryQueue,
+				ToTeam:   "frontend-squad",
 			},
 			wantErr: true,
 		},
 		{
 			name: "reject cross-team without sender team",
 			env: Envelope{
-				ToTeam: "platform-team",
-				WS:     "web_ui",
-				From:   "pi_a",
-				Kind:   KindArtifact,
+				ToTeam:   "platform-team",
+				WS:       "web_ui",
+				From:     "pi_a",
+				Kind:     KindArtifact,
+				Delivery: DeliveryQueue,
 			},
 			wantErr: true,
 		},
@@ -212,6 +222,42 @@ func TestRefUnmarshal(t *testing.T) {
 	}
 }
 
+func TestValidateRefURI(t *testing.T) {
+	for _, uri := range []string{
+		"https://intranet.local/spec.yaml",
+		"http://127.0.0.1:8080/report.md",
+		"file:///tmp/out.json",
+		"s3://bucket/path/to/obj",
+		"gs://bucket/path/to/obj",
+	} {
+		env := Envelope{WS: "ws_a", From: "a", To: "b", Kind: KindArtifact, Refs: []Ref{{URI: uri}}, Delivery: DeliveryDirect, ToTeam: "t", Team: "t", ToWS: "ws_a"}
+		if err := env.Validate(); err != nil {
+			t.Fatalf("expected valid ref %q, got %v", uri, err)
+		}
+	}
+	for _, uri := range []string{
+		"",
+		"javascript:alert(1)",
+		"JaVaScRiPt:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"vbscript:msgbox(1)",
+		"//evil.example/x",
+		"https://example.com/bad\nline",
+		"https://example.com/has space",
+		"https://example.com/nb\u00a0sp",
+		"https://example.com/em\u2003sp",
+		"https:///no-host",
+		"http://",
+		"s3:///bucket-less",
+		"gs:///no-host",
+	} {
+		env := Envelope{WS: "ws_a", From: "a", To: "b", Kind: KindArtifact, Refs: []Ref{{URI: uri}}, Delivery: DeliveryDirect, ToTeam: "t", Team: "t", ToWS: "ws_a"}
+		if err := env.Validate(); err == nil {
+			t.Fatalf("expected invalid ref %q to be rejected", uri)
+		}
+	}
+}
+
 func TestFillDefaults(t *testing.T) {
 	var e Envelope
 	now := time.Date(2026, 12, 16, 11, 30, 0, 120000000, time.UTC)
@@ -225,78 +271,28 @@ func TestFillDefaults(t *testing.T) {
 	if e.SchemaVersion != CurrentSchemaVersion {
 		t.Fatalf("SchemaVersion = %d, want %d", e.SchemaVersion, CurrentSchemaVersion)
 	}
-}
-
-func TestSchemaVersionDefault(t *testing.T) {
-	e := Envelope{SchemaVersion: 2}
-	e.FillDefaults(time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC))
-	if e.SchemaVersion != 2 {
-		t.Fatalf("SchemaVersion = %d, want 2", e.SchemaVersion)
+	set := Envelope{SchemaVersion: 2}
+	set.FillDefaults(now)
+	if set.SchemaVersion != 2 {
+		t.Fatalf("FillDefaults overwrote an explicit SchemaVersion: %d, want 2", set.SchemaVersion)
 	}
 }
 
 func TestValidateVersionAndHops(t *testing.T) {
+	base := Envelope{Team: "t", WS: "ws_a", From: "agent_a", Kind: KindRequest, Delivery: DeliveryDirect, ToTeam: "t", ToWS: "ws_a", To: "agent_b"}
+	with := func(mut func(*Envelope)) Envelope { e := base; mut(&e); return e }
 	tests := []struct {
 		name    string
 		env     Envelope
 		wantErr bool
 	}{
-		{
-			name: "zero version and hops are valid",
-			env: Envelope{
-				WS:   "ws_a",
-				From: "agent_a",
-				To:   "agent_b",
-				Kind: KindRequest,
-			},
-		},
-		{
-			name: "positive version and hops are valid",
-			env: Envelope{
-				SchemaVersion: CurrentSchemaVersion,
-				WS:            "ws_a",
-				From:          "agent_a",
-				To:            "agent_b",
-				Kind:          KindRequest,
-				Hop:           1,
-				MaxHops:       DefaultMaxHops,
-			},
-		},
-		{
-			name: "negative schema_version rejected",
-			env: Envelope{
-				SchemaVersion: -1,
-				WS:            "ws_a",
-				From:          "agent_a",
-				To:            "agent_b",
-				Kind:          KindRequest,
-			},
-			wantErr: true,
-		},
-		{
-			name: "negative hop rejected",
-			env: Envelope{
-				WS:   "ws_a",
-				From: "agent_a",
-				To:   "agent_b",
-				Kind: KindRequest,
-				Hop:  -1,
-			},
-			wantErr: true,
-		},
-		{
-			name: "negative max_hops rejected",
-			env: Envelope{
-				WS:      "ws_a",
-				From:    "agent_a",
-				To:      "agent_b",
-				Kind:    KindRequest,
-				MaxHops: -1,
-			},
-			wantErr: true,
-		},
+		{"zero version and hops are valid", base, false},
+		{"positive version and hops are valid", with(func(e *Envelope) { e.SchemaVersion, e.Hop, e.MaxHops = CurrentSchemaVersion, 1, DefaultMaxHops }), false},
+		{"schema_version 1 rejected", with(func(e *Envelope) { e.SchemaVersion = 1 }), true},
+		{"negative schema_version rejected", with(func(e *Envelope) { e.SchemaVersion = -1 }), true},
+		{"negative hop rejected", with(func(e *Envelope) { e.Hop = -1 }), true},
+		{"negative max_hops rejected", with(func(e *Envelope) { e.MaxHops = -1 }), true},
 	}
-
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.env.Validate()
@@ -310,19 +306,49 @@ func TestValidateVersionAndHops(t *testing.T) {
 	}
 }
 
+func TestValidateMaxHopsLimit(t *testing.T) {
+	ok := Envelope{WS: "ws_a", From: "agent_a", To: "agent_b", Kind: KindRequest, MaxHops: MaxAllowedHops, Delivery: DeliveryDirect, Team: "t", ToTeam: "t", ToWS: "ws_a"}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("expected max_hops=%d valid, got %v", MaxAllowedHops, err)
+	}
+	over := ok
+	over.MaxHops = MaxAllowedHops + 1
+	if err := over.Validate(); err == nil {
+		t.Fatalf("expected max_hops=%d rejected", over.MaxHops)
+	}
+}
+
+func TestValidateParentID(t *testing.T) {
+	for _, tc := range []struct {
+		parent  string
+		wantErr bool
+	}{
+		{"evt_parent", false},
+		{"evt_child", true},
+		{"bad/parent", true},
+	} {
+		env := Envelope{ID: "evt_child", ParentID: tc.parent, WS: "ws_a", From: "a", To: "b", Kind: KindRequest, Delivery: DeliveryDirect, Team: "t", ToTeam: "t", ToWS: "ws_a"}
+		if err := env.Validate(); (err != nil) != tc.wantErr {
+			t.Fatalf("parent_id=%q: got err=%v, wantErr=%v", tc.parent, err, tc.wantErr)
+		}
+	}
+}
+
 func TestValidateReplyTo(t *testing.T) {
 	validReplyTo := func() *ReplyTo {
-		return &ReplyTo{Team: "team-a", WS: "ws_a", Agent: "agent_a", CorrID: "c_chain_1"}
+		return &ReplyTo{Team: "team-a", WS: "ws_a", Agent: "agent_a", CorrID: "c_chain_1", Mode: DeliveryDirect}
 	}
 	base := func() Envelope {
 		return Envelope{
-			Team:   "team-b",
-			ToTeam: "team-c",
-			WS:     "ws_b",
-			From:   "agent_b",
-			To:     "agent_c",
-			Kind:   KindRequest,
-			Hop:    1,
+			Team:     "team-b",
+			ToTeam:   "team-c",
+			WS:       "ws_b",
+			From:     "agent_b",
+			To:       "agent_c",
+			Kind:     KindRequest,
+			Hop:      1,
+			Delivery: DeliveryDirect,
+			ToWS:     "ws_b",
 		}
 	}
 
@@ -342,22 +368,26 @@ func TestValidateReplyTo(t *testing.T) {
 		{
 			name: "black-box team and corr_id valid",
 			mutate: func(e *Envelope) {
-				e.ReplyTo = &ReplyTo{Team: "team-a", CorrID: "c_chain_1"}
+				e.ReplyTo = &ReplyTo{Team: "team-a", CorrID: "c_chain_1", Mode: DeliveryQueue}
 			},
 		},
 		{
-			name: "agent only valid",
+			name: "missing mode rejected",
 			mutate: func(e *Envelope) {
-				e.ReplyTo = &ReplyTo{Agent: "agent_a"}
+				r := validReplyTo()
+				r.Mode = ""
+				e.ReplyTo = r
 			},
+			wantErr: true,
 		},
 		{
-			name: "optional ws omitted valid",
+			name: "direct without ws rejected",
 			mutate: func(e *Envelope) {
 				r := validReplyTo()
 				r.WS = ""
 				e.ReplyTo = r
 			},
+			wantErr: true,
 		},
 		{
 			name: "optional corr_id omitted valid",
@@ -483,6 +513,45 @@ func assertExpandedContractFixtures(t *testing.T, extra []Envelope) {
 	}
 }
 
+func TestValidateTextFields(t *testing.T) {
+	base := Envelope{WS: "web_ui", From: "pi_a", Kind: KindEvent, State: StateIdle}
+	ok := func(name string, mutate func(*Envelope)) {
+		e := base
+		mutate(&e)
+		if err := e.Validate(); err != nil {
+			t.Fatalf("%s: expected valid, got %v", name, err)
+		}
+	}
+	bad := func(name string, mutate func(*Envelope)) {
+		e := base
+		mutate(&e)
+		if err := e.Validate(); err == nil {
+			t.Fatalf("%s: expected rejection", name)
+		}
+	}
+	long := strings.Repeat("x", 128)
+	ok("128-byte ids", func(e *Envelope) { e.TraceID, e.CorrID = long, long })
+	ok("non-token id kept", func(e *Envelope) { e.TraceID, e.CorrID = "trc/1:a.b", "corr#1" })
+	ok("summary tab newline cr", func(e *Envelope) { e.Summary = "a\tb\nc\r\nd \u00e9 \u4e2d" })
+	bad("trace_id 129 bytes", func(e *Envelope) { e.TraceID = long + "x" })
+	bad("corr_id 129 bytes", func(e *Envelope) { e.CorrID = long + "x" })
+	bad("trace_id space", func(e *Envelope) { e.TraceID = "a b" })
+	bad("corr_id newline", func(e *Envelope) { e.CorrID = "a\nb" })
+	bad("corr_id nbsp", func(e *Envelope) { e.CorrID = "a\u00a0b" })
+	bad("trace_id NUL", func(e *Envelope) { e.TraceID = "a\x00b" })
+	ok("summary near-miss runes", func(e *Envelope) { e.Summary = "\u00a0\u00a1\u2028 \u200b\u200d \U0001F600" })
+	for i := 0; i < 20; i++ { // map order would make this flaky
+		e := base
+		e.TraceID, e.CorrID = "bad trace", "bad corr"
+		if err := e.Validate(); err == nil || !strings.Contains(err.Error(), "trace_id") {
+			t.Fatalf("dual-invalid ids must report trace_id first, got %v", err)
+		}
+	}
+	for _, r := range []rune{0x00, 0x01, 0x08, 0x0b, 0x0c, 0x1b, 0x1f, 0x7f, 0x80, 0x85, 0x9f, 0x061c, 0x200e, 0x200f, 0x202a, 0x202e, 0x2066, 0x2069} {
+		bad(fmt.Sprintf("summary U+%04X", r), func(e *Envelope) { e.Summary = "x" + string(r) + "y" })
+	}
+}
+
 func TestEnvelopeIDValidation(t *testing.T) {
 	base := Envelope{WS: "web_ui", From: "pi_a", Kind: KindEvent, State: StateIdle}
 	for _, bad := range []string{"bad id", "a/b", "a.b", "evt_too_long_" + string(make([]byte, 64))} {
@@ -500,7 +569,7 @@ func TestEnvelopeIDValidation(t *testing.T) {
 }
 
 func TestEnvelopeExpiresAtValidation(t *testing.T) {
-	base := Envelope{WS: "web_ui", From: "pi_a", Kind: KindRequest, To: "pi_b"}
+	base := Envelope{WS: "web_ui", From: "pi_a", Kind: KindRequest, To: "pi_b", Delivery: DeliveryDirect, Team: "t", ToTeam: "t", ToWS: "web_ui"}
 
 	// Empty expires_at is valid (opt-in field).
 	if err := base.Validate(); err != nil {
@@ -580,5 +649,90 @@ func TestEnvelopeEventType(t *testing.T) {
 	legacy := Envelope{WS: "web_ui", From: "pi_a", Kind: KindEvent, State: StateIdle, Summary: "runner idle heartbeat"}
 	if !legacy.IsHeartbeat() {
 		t.Fatal("expected legacy idle heartbeat summary fallback to match")
+	}
+}
+
+func TestDeliverySubjects(t *testing.T) {
+	t.Parallel()
+	base := Envelope{Team: "a", WS: "w1", From: "x", Kind: KindRequest}
+	cases := []struct {
+		name    string
+		mut     func(e *Envelope)
+		want    string
+		wantErr bool
+	}{
+		{"queue same team", func(e *Envelope) { e.Delivery, e.ToTeam = DeliveryQueue, "a" }, "agents.inbox.a.request", false},
+		{"queue cross team", func(e *Envelope) { e.Delivery, e.ToTeam = DeliveryQueue, "b" }, "agents.inbox.b.request", false},
+		{"broadcast", func(e *Envelope) { e.Delivery, e.ToTeam = DeliveryBroadcast, "b" }, "agents.bcast.b.request", false},
+		{"direct", func(e *Envelope) { e.Delivery, e.ToTeam, e.ToWS, e.To = DeliveryDirect, "b", "w2", "y" }, "agents.direct.b.w2.y.request", false},
+		{"direct needs to_ws", func(e *Envelope) { e.Delivery, e.ToTeam, e.To = DeliveryDirect, "b", "y" }, "", true},
+		{"direct rejects wildcard", func(e *Envelope) { e.Delivery, e.ToTeam, e.ToWS, e.To = DeliveryDirect, "b", "w2", "*" }, "", true},
+		{"queue rejects to", func(e *Envelope) { e.Delivery, e.ToTeam, e.To = DeliveryQueue, "b", "y" }, "", true},
+		{"broadcast rejects to", func(e *Envelope) { e.Delivery, e.ToTeam, e.To = DeliveryBroadcast, "b", "y" }, "", true},
+		{"queue rejects to_ws", func(e *Envelope) { e.Delivery, e.ToTeam, e.ToWS = DeliveryQueue, "b", "w2" }, "", true},
+		{"broadcast rejects to_ws", func(e *Envelope) { e.Delivery, e.ToTeam, e.ToWS = DeliveryBroadcast, "b", "w2" }, "", true},
+		{"needs to_team", func(e *Envelope) { e.Delivery = DeliveryQueue }, "", true},
+		{"unknown mode", func(e *Envelope) { e.Delivery, e.ToTeam = "fanout", "b" }, "", true},
+		{"no delivery is rejected", func(e *Envelope) { e.ToTeam, e.To = "b", "y" }, "", true},
+		{"intra-team direct to own team", func(e *Envelope) { e.Delivery, e.ToTeam, e.ToWS, e.To = DeliveryDirect, "a", "w1", "y" }, "agents.direct.a.w1.y.request", false},
+	}
+	for _, tc := range cases {
+		e := base
+		tc.mut(&e)
+		got, err := e.Subject()
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("%s: subject=%q err=%v, want %q wantErr=%v", tc.name, got, err, tc.want, tc.wantErr)
+		}
+	}
+	ev := Envelope{Team: "a", WS: "w1", From: "x", Kind: KindEvent, State: StateIdle, Delivery: DeliveryQueue, ToTeam: "b"}
+	if err := ev.Validate(); err == nil {
+		t.Error("delivery on kind=event must be rejected")
+	}
+}
+
+func TestReplyToModeValidation(t *testing.T) {
+	t.Parallel()
+	mk := func(rt ReplyTo) error {
+		e := Envelope{Team: "a", WS: "w", From: "x", Kind: KindRequest, ToTeam: "b", Delivery: DeliveryQueue, ReplyTo: &rt}
+		return e.Validate()
+	}
+	ok := []ReplyTo{{Team: "a", Mode: "queue"}, {Team: "a", WS: "w", Agent: "x", Mode: "direct"}}
+	bad := []ReplyTo{{Team: "a"}, {Team: "a", Mode: "queue", Agent: "x"}, {Team: "a", Agent: "x", Mode: "direct"}, {Team: "a", WS: "w", Mode: "direct"}, {Team: "a", Mode: "fanout"}}
+	for _, rt := range ok {
+		if err := mk(rt); err != nil {
+			t.Errorf("%+v must be valid: %v", rt, err)
+		}
+	}
+	for _, rt := range bad {
+		if mk(rt) == nil {
+			t.Errorf("%+v must be rejected", rt)
+		}
+	}
+}
+
+func TestNoReplyExclusive(t *testing.T) {
+	base := Envelope{Team: "a", ToTeam: "a", WS: "w", From: "p", Kind: KindRequest, Delivery: DeliveryQueue, Summary: "s"}
+	for name, tc := range map[string]struct {
+		noReply, replyRequired bool
+		ok                     bool
+	}{
+		"neither":  {ok: true},
+		"no_reply": {noReply: true, ok: true},
+		"required": {replyRequired: true, ok: true},
+		"both":     {noReply: true, replyRequired: true},
+	} {
+		e := base
+		e.NoReply, e.ReplyRequired = tc.noReply, tc.replyRequired
+		err := e.Validate()
+		if tc.ok && err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "mutually exclusive")) {
+			t.Fatalf("%s: want mutually exclusive error, got %v", name, err)
+		}
+	}
+	raw, _ := json.Marshal(Envelope{NoReply: true})
+	if !strings.Contains(string(raw), `"no_reply":true`) {
+		t.Fatalf("no_reply must serialize: %s", raw)
 	}
 }

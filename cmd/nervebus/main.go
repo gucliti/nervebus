@@ -100,15 +100,20 @@ func usage() {
 Commands:
   health      Check bus-bridge & JetStream readiness (/healthz)
   whoami      Inspect Bearer token identity (/api/whoami)
+  delivery    Show the delivery/ack receipt of one event id (/api/delivery/<id>, read-only)
+  presence    List live agent leases (/api/presence; scoped to the token's workspaces)
   state       Report agent state (idle|working|blocked|done|error|offline)
+  heartbeat   Emit a liveness heartbeat (idle|working; routes to /api/presence)
   leave       Mark this agent offline on the Board (alias for state offline)
   send        Send a request or artifact (intra-team or cross-team)
   reply       Reply to an incoming message (flags, MSGBUS_* env, or -stdin envelope)
-  inbox       Pull durable team or per-agent inbox messages
+  watch       Tail stream events as NDJSON over read-only SSE (no durable consumer)
   wait        Block (zero LLM tokens) until a matching message arrives
-  ack         Acknowledge a pulled message (ack|nak|in_progress)
   run         Run pull-based agent wakeup daemon (nervebus run [flags] -- <cmd>)
-  version     Print CLI and protocol version
+  auth        Edit a bridge auth file offline: add|rm|list|undo (nervebus auth help)
+  admin       Manage principals and enrollment codes on a kv-mode bridge (nervebus admin)
+  enroll      Redeem a one-time enrollment code for a credential (-code-file / -code-stdin)
+  version     Print CLI and protocol version (also -v, --version)
   help        Show this help
 
 Environment defaults: MSGBUS_URL (8081 local / 8080 compose), MSGBUS_TOKEN, MSGBUS_TEAM, MSGBUS_WS, MSGBUS_AGENT
@@ -118,17 +123,22 @@ Environment defaults: MSGBUS_URL (8081 local / 8080 compose), MSGBUS_TOKEN, MSGB
 type cmdFunc func(ctx context.Context, args []string) error
 
 var commands = map[string]cmdFunc{
-	"health": cmdHealth,
-	"whoami": cmdWhoAmI,
-	"state":  cmdState,
-	"leave":  cmdLeave,
-	"send":   cmdSend,
-	"reply":  cmdReply,
-	"inbox":  cmdInbox,
-	"wait":   cmdWait,
-	"ack":     cmdAck,
-	"run":     cmdRun,
-	"version": cmdVersion,
+	"health":    cmdHealth,
+	"whoami":    cmdWhoAmI,
+	"delivery":  cmdDelivery,
+	"presence":  cmdPresence,
+	"state":     cmdState,
+	"heartbeat": cmdHeartbeat,
+	"leave":     cmdLeave,
+	"send":      cmdSend,
+	"reply":     cmdReply,
+	"watch":     cmdWatch,
+	"wait":      cmdWait,
+	"run":       cmdRun,
+	"auth":      cmdAuth,
+	"admin":     cmdAdmin,
+	"enroll":    cmdEnroll,
+	"version":   cmdVersion,
 }
 
 func cmdVersion(_ context.Context, _ []string) error {
@@ -138,12 +148,21 @@ func cmdVersion(_ context.Context, _ []string) error {
 	})
 }
 
+// subcommandAlias maps the conventional version flags onto the version subcommand.
+func subcommandAlias(arg string) string {
+	switch arg {
+	case "-v", "--version", "-version":
+		return "version"
+	}
+	return arg
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
 	}
-	sub := os.Args[1]
+	sub := subcommandAlias(os.Args[1])
 	if sub == "help" || sub == "-h" || sub == "--help" {
 		usage()
 		return

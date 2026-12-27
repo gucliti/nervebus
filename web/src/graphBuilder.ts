@@ -1,8 +1,13 @@
 import { Edge, MarkerType, Node, XYPosition } from '@xyflow/react';
-import { AgentRecord, AgentState, BusState, EdgeFilter } from './types';
+import { AgentRecord, AgentState, BusState, EdgeFilter, ViewMode } from './types';
 import { TraceHighlight } from './filters';
 import { isAgentOnline } from './reducer';
 import type { BidirectionalEdgeData } from './components/BidirectionalEdge';
+
+/** Builds the React Flow snapshot for the active view without deciding how often to run. */
+export function buildViewGraph(view: ViewMode, opts: GraphBuildOpts): { desiredNodes: Node[]; edges: Edge[] } {
+  return view.level === 'global' ? buildGlobalGraph(opts) : buildWorkspaceGraph(view.ws!, opts);
+}
 
 export type WorkspaceNodeData = {
   ws: string;

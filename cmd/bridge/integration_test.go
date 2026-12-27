@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gucliti/nervebus/internal/api"
 	"github.com/gucliti/nervebus/internal/bus"
 	"github.com/gucliti/nervebus/internal/testutil"
 
@@ -19,10 +18,7 @@ import (
 
 func startTestBridgeEnv(t *testing.T) (*httptest.Server, jetstream.Stream, jetstream.KeyValue) {
 	t.Helper()
-	ts, srv := startBridgeTestServer(t, testBridgeOpts{
-		maxConsumersPerOwner: defaultMaxConsumersPerOwner,
-		consumerInactiveTTL:  defaultConsumerInactiveTTL,
-	})
+	ts, srv := startBridgeTestServer(t, testBridgeOpts{})
 	return ts, srv.stream, srv.reviewKV
 }
 
@@ -60,20 +56,6 @@ func expectStatus(t *testing.T, method, url, token, body string, want int) {
 	}
 }
 
-func pullTeamInbox(t *testing.T, baseURL, team, token string) (int, []api.InboxItem) {
-	t.Helper()
-	r := doJSONReq(t, http.MethodGet, baseURL+"/api/inbox?team="+team+"&max=5", token, "")
-	defer r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("inbox get = %d, want 200", r.StatusCode)
-	}
-	var out api.InboxResponse
-	if err := json.NewDecoder(r.Body).Decode(&out); err != nil {
-		t.Fatalf("decode inbox: %v", err)
-	}
-	return out.MaxDeliver, out.Messages
-}
-
 func assertSSEStream(t *testing.T, baseURL string) {
 	t.Helper()
 	out := testutil.ReadSSE(t, baseURL, "tok-board-operator", 1*time.Second)
@@ -88,10 +70,10 @@ func TestBridgeIntegration(t *testing.T) {
 
 	expectStatus(t, http.MethodGet, ts.URL+"/healthz", "", "", http.StatusOK)
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec"}`,
+		`{"team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","delivery":"queue"}`,
 		http.StatusForbidden)
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"id":"evt_int_draft_1","corr_id":"handoff_int_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Spec v1"}`,
+		`{"id":"evt_int_draft_1","corr_id":"handoff_int_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Spec v1","delivery":"queue"}`,
 		http.StatusAccepted)
 	expectStatus(t, http.MethodGet, ts.URL+"/api/reviews", "tok-board-operator", "", http.StatusOK)
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_int_draft_1/approve", "tok-board-operator", `{}`, http.StatusAccepted)
@@ -99,45 +81,21 @@ func TestBridgeIntegration(t *testing.T) {
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_int_draft_1/approve", "tok-board-operator", `{}`, http.StatusConflict)
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_int_draft_1/reject", "tok-board-operator", `{"feedback":"too late"}`, http.StatusConflict)
 
-	maxDeliver, msgs := pullTeamInbox(t, ts.URL, "platform-team", "tok-platform-agent")
-	if maxDeliver != inboxMaxDeliver || len(msgs) != 1 || msgs[0].NumDelivered != 1 {
-		t.Fatalf("expected max_deliver=%d, 1 msg with num_delivered=1; got max_deliver=%d msgs=%+v", inboxMaxDeliver, maxDeliver, msgs)
-	}
-	var promoted bus.Envelope
-	if err := json.Unmarshal(msgs[0].Envelope, &promoted); err != nil {
-		t.Fatalf("unmarshal promoted: %v", err)
-	}
-	if promoted.CorrID != "handoff_int_1" || promoted.DraftID != "evt_int_draft_1" {
-		t.Fatalf("expected preserved corr_id=handoff_int_1 and draft_id=evt_int_draft_1, got corr=%q draft=%q", promoted.CorrID, promoted.DraftID)
-	}
-
-	wpiBody, _ := json.Marshal(map[string]string{"ack_token": msgs[0].AckToken, "action": "in_progress"})
-	expectStatus(t, http.MethodPost, ts.URL+"/api/inbox/ack", "tok-platform-agent", string(wpiBody), http.StatusOK)
-
-	nakBody, _ := json.Marshal(map[string]string{"ack_token": msgs[0].AckToken, "action": "nak"})
-	expectStatus(t, http.MethodPost, ts.URL+"/api/inbox/ack", "tok-platform-agent", string(nakBody), http.StatusOK)
-
-	_, msgs2 := pullTeamInbox(t, ts.URL, "platform-team", "tok-platform-agent")
-	if len(msgs2) != 1 || msgs2[0].NumDelivered != 2 {
-		t.Fatalf("expected redelivered message with num_delivered=2 after nak, got %+v", msgs2)
-	}
-
-	ackBody, _ := json.Marshal(map[string]string{"ack_token": msgs2[0].AckToken, "action": "ack"})
-	expectStatus(t, http.MethodPost, ts.URL+"/api/inbox/ack", "tok-platform-agent", string(ackBody), http.StatusOK)
-	if _, left := pullTeamInbox(t, ts.URL, "platform-team", "tok-platform-agent"); len(left) != 0 {
-		t.Fatalf("expected 0 messages after ack, got %d", len(left))
+	out := testutil.ReadSSEPath(t, ts.URL, "/api/stream?since_seq=0", "tok-platform-agent", 500*time.Millisecond)
+	if !strings.Contains(out, `"corr_id":"handoff_int_1"`) || !strings.Contains(out, `"draft_id":"evt_int_draft_1"`) {
+		t.Fatalf("expected promoted draft on SSE stream with preserved corr_id/draft_id, got:\n%s", out)
 	}
 
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"id":"evt_int_draft_2","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","state":"pending_review","summary":"Bad"}`,
+		`{"id":"evt_int_draft_2","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","state":"pending_review","summary":"Bad","delivery":"queue"}`,
 		http.StatusAccepted)
 	// An agent cannot forge a rejection to cancel a pending draft.
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"team":"frontend-squad","ws":"web_ui","from":"pi_fe","to":"pi_qa","kind":"response","state":"rejected","corr_id":"evt_int_draft_2"}`,
+		`{"team":"frontend-squad","ws":"web_ui","from":"pi_fe","to":"pi_qa","kind":"response","state":"rejected","corr_id":"evt_int_draft_2","delivery":"direct","to_team":"frontend-squad","to_ws":"web_ui"}`,
 		http.StatusForbidden)
 	// pending_review drafts must target another team.
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"team":"frontend-squad","ws":"web_ui","from":"pi_fe","kind":"artifact","state":"pending_review"}`,
+		`{"team":"frontend-squad","ws":"web_ui","from":"pi_fe","kind":"artifact","state":"pending_review","delivery":"queue","to_team":"frontend-squad"}`,
 		http.StatusBadRequest)
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_int_draft_2/reject", "tok-board-operator", `{"feedback":"Fix schema"}`, http.StatusAccepted)
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_int_draft_2/reject", "tok-board-operator", `{"feedback":"changed"}`, http.StatusConflict)
@@ -151,7 +109,7 @@ func TestReviewAtomicCAS(t *testing.T) {
 
 	// 1. Concurrent approve vs reject: JetStream KV Create CAS ensures exactly one wins (202) and all others get 409.
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"id":"evt_race_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Race test"}`,
+		`{"id":"evt_race_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Race test","delivery":"queue"}`,
 		http.StatusAccepted)
 
 	const total = 8
@@ -195,16 +153,16 @@ func TestReviewAtomicCAS(t *testing.T) {
 
 	// 2. Review draft survives AGENTS_STREAM eviction (simulated via Purge) because it lives in MSGBUS_REVIEWS KV.
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"id":"evt_survive_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Survives stream purge"}`,
+		`{"id":"evt_survive_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Survives stream purge","delivery":"queue"}`,
 		http.StatusAccepted)
 	if err := stream.Purge(context.Background()); err != nil {
 		t.Fatalf("purge stream: %v", err)
 	}
 
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_survive_1/approve", "tok-board-operator", `{}`, http.StatusAccepted)
-	_, msgs := pullTeamInbox(t, ts.URL, "platform-team", "tok-platform-agent")
-	if len(msgs) != 1 {
-		t.Fatalf("expected approved draft delivered after stream purge, got %d messages", len(msgs))
+	out := testutil.ReadSSEPath(t, ts.URL, "/api/stream?since_seq=0", "tok-platform-agent", 500*time.Millisecond)
+	if !strings.Contains(out, `"draft_id":"evt_survive_1"`) {
+		t.Fatalf("expected approved draft delivered on stream after purge, got:\n%s", out)
 	}
 }
 
@@ -235,7 +193,7 @@ func TestReviewOutboxHeal(t *testing.T) {
 
 	// 1. Outbox self-healing: simulate crash after KV claim (PendingPublish=true) before publish.
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"id":"evt_stuck_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Crash heal"}`,
+		`{"id":"evt_stuck_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Crash heal","delivery":"queue"}`,
 		http.StatusAccepted)
 	stuckRec, _ := json.Marshal(reviewDecisionRecord{
 		Status:         "approved",
@@ -244,6 +202,7 @@ func TestReviewOutboxHeal(t *testing.T) {
 			ID: "evt_apv_evt_stuck_1", TS: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 			CorrID: "evt_stuck_1", Team: "frontend-squad", ToTeam: "platform-team",
 			WS: "web_ui", From: "pi_fe", Kind: bus.KindArtifact, ArtifactType: "spec", ApprovedBy: "human_ops", Summary: "Crash heal",
+			Delivery: bus.DeliveryQueue,
 		},
 	})
 	if _, err := reviewKV.Create(context.Background(), kvDecisionPrefix+"evt_stuck_1", stuckRec); err != nil {
@@ -252,9 +211,9 @@ func TestReviewOutboxHeal(t *testing.T) {
 
 	// 2. Legacy KV record without pending_publish field must NOT be replayed on read/upgrade.
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"id":"evt_legacy_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Legacy"}`,
+		`{"id":"evt_legacy_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Legacy","delivery":"queue"}`,
 		http.StatusAccepted)
-	legacyJSON := `{"status":"approved","event":{"id":"evt_apv_evt_legacy_1","corr_id":"evt_legacy_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","approved_by":"human_ops","summary":"Legacy"}}`
+	legacyJSON := `{"status":"approved","event":{"id":"evt_apv_evt_legacy_1","corr_id":"evt_legacy_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","approved_by":"human_ops","summary":"Legacy"},"delivery":"queue"}`
 	if _, err := reviewKV.Create(context.Background(), kvDecisionPrefix+"evt_legacy_1", []byte(legacyJSON)); err != nil {
 		t.Fatalf("seed legacy claim: %v", err)
 	}
@@ -263,30 +222,16 @@ func TestReviewOutboxHeal(t *testing.T) {
 	waitOutboxHealed(t, reviewKV, "evt_stuck_1")
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_stuck_1/approve", "tok-board-operator", `{}`, http.StatusConflict)
 	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_legacy_1/approve", "tok-board-operator", `{}`, http.StatusConflict)
-	_, healed := pullTeamInbox(t, ts.URL, "platform-team", "tok-platform-agent")
-	if len(healed) != 1 || !strings.Contains(string(healed[0].Envelope), "evt_apv_evt_stuck_1") {
-		t.Fatalf("expected only healed evt_apv_evt_stuck_1 (not legacy replay), got %+v", healed)
+	healed := testutil.ReadSSEPath(t, ts.URL, "/api/stream?since_seq=0", "tok-platform-agent", 500*time.Millisecond)
+	if !strings.Contains(healed, "evt_apv_evt_stuck_1") || strings.Contains(healed, "evt_apv_evt_legacy_1") {
+		t.Fatalf("expected only healed evt_apv_evt_stuck_1 (not legacy replay), got:\n%s", healed)
 	}
 
 	// 3. Out-of-band approved_by/rejected_by/draft_id/state=rejected on POST /api/events is rejected even for operators.
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-board-operator",
-		`{"team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","approved_by":"human_ops","corr_id":"evt_stuck_1"}`,
+		`{"team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","approved_by":"human_ops","corr_id":"evt_stuck_1","delivery":"queue"}`,
 		http.StatusForbidden)
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-board-operator",
-		`{"team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","draft_id":"evt_stuck_1"}`,
+		`{"team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","draft_id":"evt_stuck_1","delivery":"queue"}`,
 		http.StatusForbidden)
-
-	// 4. Long-poll FetchContext honors client cancellation without waiting for wait=25s.
-	pollCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(pollCtx, http.MethodGet, ts.URL+"/api/inbox?team=frontend-squad&consumer=cancel-test&wait=25s", nil)
-	req.Header.Set("Authorization", "Bearer tok-frontend-agent")
-	start := time.Now()
-	resp, err := http.DefaultClient.Do(req)
-	if resp != nil {
-		_ = resp.Body.Close()
-	}
-	if err == nil || time.Since(start) > 2*time.Second {
-		t.Fatalf("expected quick context cancel on long-poll, err=%v elapsed=%s", err, time.Since(start))
-	}
 }

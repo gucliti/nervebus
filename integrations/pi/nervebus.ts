@@ -3,10 +3,10 @@
  *
  * Lets multiple interactive Pi TUI windows (and non-Pi agents using `nervebus`
  * CLI / `nervebus run`) collaborate over Nervebus with zero copy-paste:
- *   - Background long-polling (`GET /api/inbox?wait=25s`, zero LLM tokens while idle)
+ *   - Persistent hub stream (`GET /hub/agent`, zero LLM tokens while idle)
  *   - Native idle wakeup via `pi.sendMessage(..., { triggerTurn: true })`
  *   - Queues gracefully as `followUp` when Pi is mid-turn
- *   - Automatic presence: idle on join, working/idle heartbeats (60s), offline on leave/shutdown
+ *   - Presence is held by the hub lease (join on connect, leave on shutdown)
  *   - Built-in loop guard (`hop >= max_hops` -> audit event + human notice, no turn triggered)
  *   - Tools: `nervebus_send`, `nervebus_reply`, `nervebus_state`
  *   - Commands: `/nervebus join <team> [agent] [ws] [--url <url>]`, `/nervebus send <to_team> <msg>`,
@@ -20,22 +20,32 @@
  *
  * Optional env vars for zero-command auto-join:
  *   MSGBUS_URL (default http://127.0.0.1:8081), MSGBUS_TOKEN,
- *   MSGBUS_TEAM, MSGBUS_WS, MSGBUS_AGENT, MSGBUS_CONSUMER
+ *   MSGBUS_TEAM, MSGBUS_WS, MSGBUS_AGENT
+ *   MSGBUS_DEDUP_FILE (explicit durable dedup path), MSGBUS_DEDUP_DIR (test/override dir)
+ *
+ * Durable dedup files are single-owner per bridge URL + identity; do not share one file
+ * between two live processes. The extension talks to the bridge hub only: /hub/join, the
+ * persistent /hub/agent stream, batched /hub/ack and /hub/leave. A bridge without hub_v2 is rejected.
  */
 
 import { randomBytes } from "node:crypto";
-import { hostname } from "node:os";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
+import { dirname, join as pathJoin } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 
 const DEFAULT_URL = "http://127.0.0.1:8081";
-const POLL_WAIT_SECS = 25;
 const PROBE_TIMEOUT_MS = 3_000;
 const PUBLISH_TIMEOUT_MS = 10_000;
 const PUBLISH_MAX_RETRIES = 2;
 const SEEN_ID_LIMIT = 2_048;
 const PENDING_REPLY_LIMIT = 64;
-const HEARTBEAT_MS = 60_000;
+const DEDUP_FLUSH_MS = 1_000;
+const DEDUP_BATCH_SIZE = 256;
+const HUB_ACK_FLUSH_MS = 100;
+const HUB_ACK_BATCH_SIZE = 64;
+
 const DEFAULT_MAX_HOPS = 8;
 const EXPECTED_PROTOCOL_VERSION = 1;
 
@@ -48,7 +58,9 @@ interface ReplyTo {
 	ws?: string;
 	agent?: string;
 	corr_id?: string;
+	mode?: "queue" | "direct";
 }
+
 
 interface ArtifactRef {
 	uri: string;
@@ -64,6 +76,7 @@ interface Envelope {
 	schema_version?: number;
 	trace_id?: string;
 	corr_id?: string;
+	parent_id?: string;
 	draft_id?: string;
 	team?: string;
 	to_team?: string;
@@ -72,7 +85,6 @@ interface Envelope {
 	from: string;
 	to?: string;
 	kind: "request" | "response" | "event" | "artifact";
-	event_type?: "join" | "rejoin" | "heartbeat" | "leave";
 	artifact_type?: string;
 	state?: string;
 	approved_by?: string;
@@ -83,14 +95,29 @@ interface Envelope {
 	reply_to?: ReplyTo;
 	hop?: number;
 	max_hops?: number;
+	delivery?: "queue" | "broadcast" | "direct";
+	reply_required?: boolean;
+	no_reply?: boolean;
+	expires_at?: string;
 }
 
-interface InboxItem {
+interface DeliveryItem {
 	seq: number;
 	subject: string;
 	num_delivered?: number;
 	ack_token?: string;
 	envelope: Envelope;
+}
+
+interface AgentFrame {
+	seq: number;
+	kind: string;
+	id: string;
+	sent?: string;
+	replay?: boolean;
+	reassigned?: boolean;
+	num_delivered?: number;
+	env: Envelope;
 }
 
 interface ConnState {
@@ -99,9 +126,10 @@ interface ConnState {
 	team: string;
 	ws: string;
 	agent: string;
-	consumer: string;
+	hubAckPending: string[];
+	hubAckTimer?: ReturnType<typeof setInterval>;
+	dedup?: DurableDedup;
 	abort: AbortController;
-	heartbeat: ReturnType<typeof setInterval>;
 	busy: boolean;
 	healthy: boolean;
 	lastError: string;
@@ -111,6 +139,8 @@ interface ConnState {
 	seenOrder: string[];
 	repliedIds: Set<string>;
 	repliedOrder: string[];
+	noReplyIds: Set<string>;
+	noReplyOrder: string[];
 	inFlightReplyIds: Set<string>;
 	lastCtx: ExtensionContext | null;
 }
@@ -160,6 +190,156 @@ function authHeaders(token: string, json = false): Record<string, string> {
 	return h;
 }
 
+// DurableDedup mirrors the runner's store: loaded IDs are the in-memory fast path,
+// MarkDone appends to a pending batch, and a background flush writes the batch with one
+// fsync. A crash can lose an unflushed batch and re-execute those IDs (at-least-once).
+class DurableDedup {
+	readonly file: string;
+	readonly loaded: string[] = [];
+	private readonly onError?: (message: string) => void;
+	private order: string[] = [];
+	private set = new Set<string>();
+	private pending: string[] = [];
+	private compactNeeded = false;
+	private timer: ReturnType<typeof setInterval> | undefined;
+
+	constructor(file: string, onError?: (message: string) => void) {
+		this.file = file;
+		this.onError = onError;
+		this.loaded = this.load();
+		this.order = [...this.loaded];
+		this.set = new Set(this.loaded);
+		this.timer = setInterval(() => this.flush(), DEDUP_FLUSH_MS);
+		this.timer.unref?.();
+	}
+
+	private report(message: string) {
+		this.onError?.(message);
+	}
+
+	private load(): string[] {
+		let raw: string;
+		try {
+			if (!existsSync(this.file)) return [];
+			raw = readFileSync(this.file, "utf8");
+		} catch (err) {
+			this.report(`load ${this.file} failed: ${errMessage(err)}`);
+			return [];
+		}
+		const seen = new Set<string>();
+		const order: string[] = [];
+		for (const line of raw.split("\n")) {
+			if (!line.trim()) continue;
+			try {
+				const parsed = JSON.parse(line) as { id?: string };
+				if (!parsed.id || seen.has(parsed.id)) continue;
+				seen.add(parsed.id);
+				order.push(parsed.id);
+			} catch {
+				// Ignore a partial or corrupt tail line.
+			}
+		}
+		if (order.length > SEEN_ID_LIMIT) {
+			this.compactNeeded = true;
+			return order.slice(-SEEN_ID_LIMIT);
+		}
+		return order;
+	}
+
+	private writeIDs(ids: string[], flags: string) {
+		const dir = dirname(this.file);
+		if (dir) mkdirSync(dir, { recursive: true });
+		const fd = openSync(this.file, flags, 0o600);
+		try {
+			const ts = new Date().toISOString();
+			// Prefix every record with a newline, matching the runner: a crash-truncated
+			// tail then cannot swallow the next batch when it is appended.
+			const body = ids.map((id) => "\n" + JSON.stringify({ id, ts }) + "\n").join("");
+			writeSync(fd, body);
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+	}
+
+	private append(ids: string[]) {
+		if (ids.length === 0) return;
+		this.writeIDs(ids, "a");
+	}
+
+	private compact() {
+		const tmp = `${this.file}.${process.pid}.tmp`;
+		try {
+			// Write the compacted window through a temp+rename, with the same newline guard.
+			const compacted = this.order.map((id) => "\n" + JSON.stringify({ id, ts: new Date().toISOString() }) + "\n").join("");
+			const dir = dirname(this.file);
+			if (dir) mkdirSync(dir, { recursive: true });
+			const fd = openSync(tmp, "w", 0o600);
+			try {
+				writeSync(fd, compacted);
+				fsyncSync(fd);
+			} finally {
+				closeSync(fd);
+			}
+			renameSync(tmp, this.file);
+		} catch (err) {
+			try {
+				unlinkSync(tmp);
+			} catch {
+				// Ignore cleanup failure.
+			}
+			throw err;
+		}
+	}
+
+	mark(id: string | undefined) {
+		if (!id || this.set.has(id)) return;
+		this.set.add(id);
+		this.order.push(id);
+		this.pending.push(id);
+		while (this.order.length > SEEN_ID_LIMIT) {
+			const oldest = this.order.shift();
+			if (oldest) this.set.delete(oldest);
+			this.compactNeeded = true;
+		}
+		if (this.pending.length >= DEDUP_BATCH_SIZE) this.flush();
+	}
+
+	flush() {
+		if (this.pending.length === 0 && !this.compactNeeded) return;
+		const pending = this.pending;
+		this.pending = [];
+		const compact = this.compactNeeded;
+		this.compactNeeded = false;
+		try {
+			if (compact) this.compact();
+			else this.append(pending);
+		} catch (err) {
+			this.pending = pending.concat(this.pending);
+			if (compact) this.compactNeeded = true;
+			this.report(`flush ${this.file} failed: ${errMessage(err)}`);
+		}
+	}
+
+	close() {
+		if (this.timer) clearInterval(this.timer);
+		this.timer = undefined;
+		this.flush();
+	}
+}
+
+// The default dedup file is single-owner per (bridge URL, team, workspace, agent).
+// Two live processes using the same identity against the same bridge must not share it;
+// give each a distinct MSGBUS_DEDUP_FILE (or identity). No cross-process lock is taken.
+function dedupFilePath(url: string, team: string, ws: string, agent: string): string {
+	const explicit = process.env.MSGBUS_DEDUP_FILE;
+	if (explicit) return explicit;
+	const urlKey = sanitizeToken(new URL(url).host, "bridge");
+	const base = `${urlKey}-${sanitizeToken(team, "team")}-${sanitizeToken(ws, "ws")}-${sanitizeToken(agent, "agent")}`;
+	const dir = process.env.MSGBUS_DEDUP_DIR;
+	return dir ? pathJoin(dir, `nervebus-dedup-${base}.jsonl`) : pathJoin(tmpdir(), `nervebus-dedup-${base}.jsonl`);
+}
+
 async function fetchJson<T>(url: string, init: RequestInit): Promise<T> {
 	const res = await fetch(url, init);
 	const text = await res.text();
@@ -173,6 +353,41 @@ async function fetchJson<T>(url: string, init: RequestInit): Promise<T> {
 	}
 }
 
+type ReplyToRef = { team?: string; ws?: string; agent?: string; corr_id?: string };
+
+// formatReplyTo renders reply_to as team[/ws][/agent][#corr_id], skipping empty segments.
+function formatReplyTo(rt: ReplyToRef | undefined): string {
+	if (!rt?.team) return "";
+	const path = [rt.team, rt.ws, rt.agent].filter(Boolean).join("/");
+	return rt.corr_id ? `${path}#${rt.corr_id}` : path;
+}
+
+// Incoming payload is data the sender attached, not text to repeat: it gets its own labeled
+// block so a reply does not paste it into the summary.
+function formatPayloadBlock(payload: unknown): string[] {
+	return ["[received envelope.payload (structured data; do NOT paste it into your summary)]", JSON.stringify(payload), "[end envelope.payload]"];
+}
+
+const REPLY_GUIDANCE =
+	"Reply ONCE via nervebus_reply (auto-routes reply_to). Pass reply_to_id=<the id= value above, evt_...> when several messages are pending. Put structured JSON in the tool's payload argument, never inside summary. If the body says no reply is needed (or is a pure receipt, Rule 8), do NOT reply (the body wins over this footer). If forwarding/delegating a relay via nervebus_send, pass parent_id=<this id> and do NOT also call nervebus_reply — let the final agent reply.";
+
+const FORWARD_NOTE =
+	"reply_to is not the sender: nervebus_reply (reply_to_id=<id>) answers reply_to directly; to forward the work instead, call nervebus_send with parent_id=<id> and send no reply.";
+
+// formatHop shows the hop budget once a relay has started (hop > 0) or when it is not the default.
+function formatHop(env: Envelope): string {
+	const hop = env.hop ?? 0;
+	if (hop === 0 && (env.max_hops === undefined || env.max_hops === DEFAULT_MAX_HOPS)) return "";
+	return `hop=${hop}/${env.max_hops ?? DEFAULT_MAX_HOPS}`;
+}
+
+// replyToElsewhere reports a reply_to that targets someone other than the sender (a relayed request).
+function replyToElsewhere(env: Envelope): boolean {
+	const rt = env.reply_to;
+	if (!rt) return false;
+	return rt.team !== env.team || (!!rt.ws && rt.ws !== env.ws) || (!!rt.agent && rt.agent !== env.from);
+}
+
 function formatIncoming(env: Envelope): string {
 	const src = [env.team, env.ws, env.from].filter(Boolean).join("/");
 	const meta = [
@@ -180,8 +395,10 @@ function formatIncoming(env: Envelope): string {
 		`kind=${env.kind}`,
 		env.trace_id ? `trace=${env.trace_id}` : "",
 		env.corr_id ? `corr=${env.corr_id}` : "",
-		env.hop !== undefined ? `hop=${env.hop}/${env.max_hops ?? DEFAULT_MAX_HOPS}` : "",
-		env.reply_to?.team ? `reply_to=${env.reply_to.team}` : "",
+		env.delivery ? `delivery=${env.delivery}` : "",
+		formatHop(env),
+		formatReplyTo(env.reply_to) ? `reply_to=${formatReplyTo(env.reply_to)}` : "",
+		env.no_reply ? "no_reply" : "",
 	]
 		.filter(Boolean)
 		.join(" ");
@@ -190,10 +407,19 @@ function formatIncoming(env: Envelope): string {
 		lines.push(`refs: ${env.refs.map((r) => r.uri).join(", ")}`);
 	}
 	if (env.payload !== undefined) {
-		lines.push(`payload: ${JSON.stringify(env.payload)}`);
+		lines.push(...formatPayloadBlock(env.payload));
 	}
-	lines.push("Reply ONCE via nervebus_reply (auto-routes reply_to; pass reply_to_id if queued). If delegating, let final agent reply.");
-	lines.push("Format: `STATUS: <TOKEN> - <headline>` (review:APPROVE|REQUEST_CHANGES test:PASS|FAIL task:DONE|BLOCKED info:INFO); <=12 lines; short bullets ok; no JSON/fences/logs; omit empty sections.");
+	const formatBody = "`STATUS: <TOKEN> - <headline>` (review:APPROVE|REQUEST_CHANGES test:PASS|FAIL task:DONE|BLOCKED info:INFO); <=12 logical lines; <=1200 chars; details in flat payload (<=64 KiB).";
+	if (env.no_reply) {
+		lines.push("No reply expected (no_reply): do not call nervebus_reply for this message.");
+	} else if (env.kind === "response" || env.kind === "event") {
+		lines.push("Receipt/event — do not reply unless the body asks a question or requests work/a reply (Rule 8).");
+		lines.push(`Format (if replying): ${formatBody}`);
+	} else {
+		lines.push(REPLY_GUIDANCE);
+		if (replyToElsewhere(env)) lines.push(FORWARD_NOTE);
+		lines.push(`Format: ${formatBody}`);
+	}
 	return lines.join("\n");
 }
 
@@ -214,6 +440,24 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 interface Runtime {
 	conn: ConnState | null;
+	/** Join generation: only the newest join/leave/autoJoin attempt may install a connection. */
+	gen: number;
+	autoJoinTimer?: ReturnType<typeof setTimeout> | null;
+	autoJoinAttempts?: number;
+}
+
+function cancelAutoJoin(rt: Runtime) {
+	if (rt.autoJoinTimer) {
+		clearTimeout(rt.autoJoinTimer);
+		rt.autoJoinTimer = null;
+	}
+	rt.autoJoinAttempts = 0;
+}
+
+function isExpiredEnvelope(env: Envelope, nowMs: number = Date.now()): boolean {
+	if (!env.expires_at || typeof env.expires_at !== "string") return false;
+	const ts = Date.parse(env.expires_at);
+	return Number.isFinite(ts) && ts <= nowMs;
 }
 
 async function publishEvent(c: ConnState, env: Partial<Envelope> & Pick<Envelope, "kind">) {
@@ -226,7 +470,7 @@ async function publishEvent(c: ConnState, env: Partial<Envelope> & Pick<Envelope
 	};
 	let lastErr: unknown;
 	for (let attempt = 0; attempt <= PUBLISH_MAX_RETRIES; attempt++) {
-		if (env.event_type !== "leave" && c.abort.signal.aborted) {
+		if (c.abort.signal.aborted) {
 			throw new Error("Nervebus session closed");
 		}
 		try {
@@ -242,7 +486,7 @@ async function publishEvent(c: ConnState, env: Partial<Envelope> & Pick<Envelope
 				throw err;
 			}
 			if (attempt < PUBLISH_MAX_RETRIES) {
-				const retrySignal = env.event_type === "leave" ? AbortSignal.timeout(1_000) : c.abort.signal;
+				const retrySignal = c.abort.signal;
 				await sleep(250 * 2 ** attempt, retrySignal);
 			}
 		}
@@ -255,12 +499,6 @@ function markConnHealthy(c: ConnState) {
 		c.healthy = true;
 		c.lastError = "";
 		c.lastCtx?.ui?.notify?.(`Reconnected to Nervebus (${c.url})`, "info");
-		publishEvent(c, {
-			kind: "event",
-			event_type: "rejoin",
-			state: c.busy ? "working" : "idle",
-			summary: "pi interactive session reconnected",
-		}).catch(() => {});
 	}
 }
 
@@ -273,16 +511,18 @@ function markConnError(c: ConnState, err: unknown) {
 }
 
 function emitState(c: ConnState, state: string, summary: string, extra?: Partial<Envelope>) {
-	publishEvent(c, { kind: "event", state, summary, ...extra }).then(
+	// Fire-and-forget: callers may chain on the returned promise, but an unobserved failure
+	// must never become an unhandled rejection.
+	const p = publishEvent(c, { kind: "event", state, summary, ...extra });
+	void p.then(
 		() => {
-			if (c.abort.signal.aborted) return;
-			markConnHealthy(c);
+			if (!c.abort.signal.aborted) markConnHealthy(c);
 		},
 		(err) => {
-			if (c.abort.signal.aborted) return;
-			markConnError(c, err);
+			if (!c.abort.signal.aborted) markConnError(c, err);
 		},
 	);
+	return p;
 }
 
 function rememberBoundedId(ids: Set<string>, order: string[], id: string | undefined): boolean {
@@ -298,23 +538,60 @@ function rememberBoundedId(ids: Set<string>, order: string[], id: string | undef
 }
 
 function recordSeenId(c: ConnState, id: string | undefined): boolean {
-	return rememberBoundedId(c.seenIds, c.seenOrder, id);
+	const duplicate = rememberBoundedId(c.seenIds, c.seenOrder, id);
+	if (!duplicate) c.dedup?.mark(id);
+	return duplicate;
+}
+
+function recordNoReplyId(c: ConnState, id: string | undefined) {
+	rememberBoundedId(c.noReplyIds, c.noReplyOrder, id);
 }
 
 function recordRepliedId(c: ConnState, id: string | undefined) {
 	rememberBoundedId(c.repliedIds, c.repliedOrder, id);
 }
 
-function enqueueIncoming(c: ConnState, env: Envelope) {
+// enqueueIncoming queues env for reply. Past PENDING_REPLY_LIMIT the oldest entry that is not
+// mid-reply is evicted (an in-flight reply stays retryable if its publish fails); evicted entries
+// are returned so the caller can warn. The rollback restores the queue and lastIncoming, so a
+// failed delivery leaves no trace.
+function enqueueIncoming(c: ConnState, env: Envelope): { rollback: () => void; evicted: Envelope[] } {
+	const prevLastIncoming = c.lastIncoming;
+	const prevQueue = c.pendingReplies.slice();
+	const evicted: Envelope[] = [];
 	c.lastIncoming = env;
 	c.pendingReplies.push(env);
 	while (c.pendingReplies.length > PENDING_REPLY_LIMIT) {
-		c.pendingReplies.shift();
+		const idx = c.pendingReplies.findIndex((e) => e !== env && (!e.id || !c.inFlightReplyIds.has(e.id)));
+		if (idx < 0) break;
+		evicted.push(...c.pendingReplies.splice(idx, 1));
+	}
+	const rollback = () => {
+		c.pendingReplies.splice(0, c.pendingReplies.length, ...prevQueue);
+		c.lastIncoming = prevLastIncoming;
+	};
+	return { rollback, evicted };
+}
+
+// queueForReply makes env replyable. A no_reply message never enters the pending-reply queue,
+// so nervebus_reply cannot pick it; its id is remembered to give a precise refusal.
+function queueForReply(c: ConnState, env: Envelope): { rollback: () => void; evicted: Envelope[] } {
+	if (!env.no_reply) return enqueueIncoming(c, env);
+	recordNoReplyId(c, env.id);
+	return { rollback: () => {}, evicted: [] };
+}
+
+function warnEvicted(c: ConnState, evicted: Envelope[]) {
+	for (const dropped of evicted) {
+		c.lastCtx?.ui?.notify?.(`Nervebus pending-reply queue full (${PENDING_REPLY_LIMIT}): ${dropped.id ?? "unnamed event"} can no longer be replied to by id`, "warning");
 	}
 }
 
 function selectReplyTarget(c: ConnState, replyToId?: string): Envelope | null {
 	if (replyToId) {
+		if (c.noReplyIds.has(replyToId)) {
+			throw new Error(`Nervebus message ${replyToId} is marked no_reply; do not reply to it`);
+		}
 		if (c.inFlightReplyIds.has(replyToId)) {
 			throw new Error(`Reply already in progress for Nervebus message ${replyToId}`);
 		}
@@ -345,24 +622,135 @@ function commitReplyTarget(c: ConnState, original: Envelope) {
 
 async function ackMessage(c: ConnState, token: string | undefined, action: "ack" | "nak") {
 	if (!token) return;
+	// The hub redelivers an unacked message, so a nak is simply "do not ack".
+	if (action === "ack") queueHubAck(c, token);
+}
+
+function queueHubAck(c: ConnState, id: string | undefined) {
+	if (!id) return;
+	c.hubAckPending.push(id);
+	if (c.hubAckPending.length >= HUB_ACK_BATCH_SIZE) void flushHubAcks(c);
+}
+
+async function flushHubAcks(c: ConnState) {
+	if (c.hubAckPending.length === 0) return;
+	const ids = c.hubAckPending;
+	c.hubAckPending = [];
 	try {
-		await fetchJson(`${c.url}/api/inbox/ack`, {
+		await fetchJson(`${c.url}/hub/ack`, {
 			method: "POST",
 			headers: authHeaders(c.token, true),
-			body: JSON.stringify({ ack_token: token, action }),
+			body: JSON.stringify(ids),
 			signal: AbortSignal.timeout(5_000),
 		});
 	} catch (err) {
+		c.hubAckPending = ids.concat(c.hubAckPending);
 		if (!c.abort.signal.aborted) {
-			c.lastCtx?.ui?.notify?.(`Nervebus ${action} failed: ${errMessage(err)}`, "warning");
+			c.lastCtx?.ui?.notify?.(`Nervebus hub ack failed: ${errMessage(err)}`, "warning");
 		}
 	}
 }
 
-async function handleIncomingMessage(pi: ExtensionAPI, c: ConnState, item: InboxItem) {
+async function requestHubLease(c: ConnState) {
+	try {
+		await fetchJson(`${c.url}/hub/join`, {
+			method: "POST",
+			headers: authHeaders(c.token, true),
+			body: "{}",
+			signal: AbortSignal.any([c.abort.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]),
+		});
+	} catch (err) {
+		if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
+			throw taggedError(`Authentication failed at ${c.url} (${err.message}). Set MSGBUS_TOKEN and retry.`, false);
+		}
+		throw err;
+	}
+}
+
+async function consumeHubStream(res: Response, onFrame: (frame: AgentFrame) => Promise<void>) {
+	if (!res.body) throw new Error("hub stream has no body");
+	const reader = res.body.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+	for (;;) {
+		const { value, done } = await reader.read();
+		if (done) break;
+		buffer += decoder.decode(value, { stream: true });
+		for (;;) {
+			const nl = buffer.indexOf("\n");
+			if (nl < 0) break;
+			const line = buffer.slice(0, nl).trim();
+			buffer = buffer.slice(nl + 1);
+			if (line) await onFrame(JSON.parse(line) as AgentFrame);
+		}
+	}
+	buffer += decoder.decode();
+	const tail = buffer.trim();
+	if (tail) await onFrame(JSON.parse(tail) as AgentFrame);
+}
+
+async function runHubLoop(pi: ExtensionAPI, rt: Runtime, c: ConnState) {
+	let backoff = 1000;
+	let needJoin = false; // activateSession already opened the initial lease
+	const signal = c.abort.signal;
+	while (!signal.aborted) {
+		try {
+			if (needJoin) await requestHubLease(c);
+			needJoin = true;
+			const res = await fetch(`${c.url}/hub/agent`, {
+				method: "GET",
+				headers: authHeaders(c.token),
+				signal,
+			});
+			if (!res.ok) {
+				const text = await res.text();
+				throw new HttpError(res.status, text.slice(0, 200).replace(/\s+/g, " ").trim());
+			}
+			markConnHealthy(c);
+			backoff = 1000;
+			await consumeHubStream(res, async (frame) => {
+				if (signal.aborted) return;
+				const item: DeliveryItem = {
+					seq: frame.seq,
+					subject: frame.kind,
+					num_delivered: frame.num_delivered ?? 1,
+					ack_token: frame.id,
+					envelope: frame.env,
+				};
+				await handleIncomingMessage(pi, c, item);
+			});
+			throw new Error("hub stream ended");
+		} catch (err) {
+			const next = await handlePollError(rt, c, err, backoff);
+			if (next === null) return;
+			backoff = next;
+		}
+	}
+}
+
+// isOwnMail reports a broadcast or direct message this session itself sent. An agent's
+// identity is team+ws+name and the bridge forces from to the token name, so a match is always us.
+function isOwnMail(c: ConnState, env: Envelope): boolean {
+	return (env.delivery === "broadcast" || env.delivery === "direct") && env.from === c.agent && env.ws === c.ws && (env.team ?? c.team) === c.team;
+}
+
+async function handleIncomingMessage(pi: ExtensionAPI, c: ConnState, item: DeliveryItem) {
 	const env = item.envelope;
-	if (recordSeenId(c, env.id)) {
+	if (env.id && c.seenIds.has(env.id)) {
 		// Already delivered to this session (e.g. previous ack failed); ack without re-triggering LLM turn.
+		await ackMessage(c, item.ack_token, "ack");
+		return;
+	}
+	if (isExpiredEnvelope(env)) {
+		recordSeenId(c, env.id);
+		await ackMessage(c, item.ack_token, "ack");
+		c.lastCtx?.ui?.notify?.(`Nervebus skipped expired message ${env.id ?? ""} (expires_at=${env.expires_at})`, "warning");
+		return;
+	}
+	if (isOwnMail(c, env)) {
+		// A broadcast reaches its sender too, and a direct message can only name its own sender
+		// by mistake; the sender needs no copy of its own message. Queue work is never dropped here.
+		recordSeenId(c, env.id);
 		await ackMessage(c, item.ack_token, "ack");
 		return;
 	}
@@ -376,23 +764,41 @@ async function handleIncomingMessage(pi: ExtensionAPI, c: ConnState, item: Inbox
 			max_hops: maxHops,
 			payload: { reason: "hop_limit_exceeded", event_id: env.id, hop: env.hop, max_hops: maxHops },
 		});
-		await ackMessage(c, item.ack_token, "ack");
 		c.lastCtx?.ui?.notify?.(`Nervebus hop limit (${env.hop}/${maxHops}) dropped ${env.id}`, "warning");
+		recordSeenId(c, env.id);
+		await ackMessage(c, item.ack_token, "ack");
 		return;
 	}
 
-	enqueueIncoming(c, env);
-	pi.sendMessage(
-		{ customType: "nervebus", content: formatIncoming(env), display: true, details: env },
-		c.busy ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: true },
-	);
-	// Best-effort at-most-once turn ack after enqueueing into Pi; seenIds guards against redelivery if ack fails.
+	const { rollback, evicted } = queueForReply(c, env);
+	try {
+		pi.sendMessage(
+			{ customType: "nervebus", content: formatIncoming(env), display: true, details: env },
+			c.busy ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: true },
+		);
+	} catch (err) {
+		// Commit-after-effect: undo local state and leave the item unacked so redelivery retries.
+		rollback();
+		c.lastCtx?.ui?.notify?.(`Nervebus delivery failed for ${env.id ?? ""}: ${errMessage(err)}`, "warning");
+		return;
+	}
+	warnEvicted(c, evicted);
+	recordSeenId(c, env.id);
+	// Best-effort ack after the message reached Pi; seenIds guards against redelivery if ack fails.
 	await ackMessage(c, item.ack_token, "ack");
 }
 
 async function handlePollError(rt: Runtime, c: ConnState, err: unknown, backoff: number): Promise<number | null> {
 	const signal = c.abort.signal;
 	if (signal.aborted) return null;
+	if ((err as { retryable?: boolean })?.retryable === false) {
+		if (rt.conn === c) {
+			const ctx = c.lastCtx ?? undefined;
+			ctx?.ui?.notify?.(`Nervebus hub authentication failed (${errMessage(err)}); disconnecting.`, "error");
+			void leaveSession(rt, ctx);
+		}
+		return null;
+	}
 	if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
 		if (rt.conn === c) {
 			const ctx = c.lastCtx ?? undefined;
@@ -406,55 +812,29 @@ async function handlePollError(rt: Runtime, c: ConnState, err: unknown, backoff:
 	return Math.min(backoff * 2, 15_000);
 }
 
-async function probeReconnect(c: ConnState, signal: AbortSignal): Promise<void> {
-	const health = await fetchJson<{ ok?: boolean }>(`${c.url}/healthz`, {
-		signal: AbortSignal.any([signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]),
-	});
-	if (health?.ok !== true) {
-		throw new Error("/healthz did not return ok=true");
-	}
-	markConnHealthy(c);
-}
-
-async function runPollLoop(pi: ExtensionAPI, rt: Runtime, c: ConnState, query: string) {
-	let backoff = 1000;
-	const signal = c.abort.signal;
-	const reqTimeoutMs = (POLL_WAIT_SECS + 15) * 1000;
-	while (!signal.aborted) {
-		try {
-			if (!c.healthy) {
-				await probeReconnect(c, signal);
-				backoff = 1000;
-			}
-			const url = `${c.url}/api/inbox?${query}&max=5&wait=${POLL_WAIT_SECS}s&auto_ack=false`;
-			const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(reqTimeoutMs)]);
-			const res = await fetchJson<{ messages: InboxItem[] }>(url, {
-				method: "GET",
-				headers: authHeaders(c.token),
-				signal: reqSignal,
-			});
-			markConnHealthy(c);
-			backoff = 1000;
-			for (const item of res.messages ?? []) {
-				if (signal.aborted) return;
-				await handleIncomingMessage(pi, c, item);
-			}
-		} catch (err) {
-			const next = await handlePollError(rt, c, err, backoff);
-			if (next === null) return;
-			backoff = next;
-		}
-	}
-}
-
 async function leaveSession(rt: Runtime, ctx?: ExtensionContext) {
+	rt.gen += 1;
+	await teardownConn(rt, ctx);
+}
+
+// teardownConn closes the current connection without bumping the join generation, so
+// activateSession can reuse it while still owning its own generation.
+async function teardownConn(rt: Runtime, ctx?: ExtensionContext) {
+	cancelAutoJoin(rt);
 	if (!rt.conn) return;
 	const old = rt.conn;
 	rt.conn = null;
 	old.abort.abort();
-	clearInterval(old.heartbeat);
+	if (old.hubAckTimer) clearInterval(old.hubAckTimer);
+	await flushHubAcks(old);
+	old.dedup?.close();
 	try {
-		await publishEvent(old, { kind: "event", event_type: "leave", state: "offline", summary: "pi session left" });
+		await fetchJson(`${old.url}/hub/leave`, {
+			method: "POST",
+			headers: authHeaders(old.token, true),
+			body: "{}",
+			signal: AbortSignal.timeout(2_000),
+		});
 	} catch {
 		// Ignore shutdown network errors.
 	}
@@ -467,6 +847,12 @@ interface WhoAmI {
 	name?: string;
 	bridge_version?: string;
 	protocol_version?: number;
+	auth_enabled?: boolean;
+	capabilities?: string[];
+}
+
+function taggedError(message: string, retryable: boolean): Error & { retryable: boolean } {
+	return Object.assign(new Error(message), { retryable });
 }
 
 async function probeConnection(url: string, token: string): Promise<WhoAmI> {
@@ -477,12 +863,15 @@ async function probeConnection(url: string, token: string): Promise<WhoAmI> {
 		});
 	} catch (err) {
 		if (err instanceof HttpError) {
-			throw new Error(`Nervebus health check failed at ${url} (${err.message}). Check URL or bus-bridge status.`);
+			throw taggedError(
+				`Nervebus health check failed at ${url} (${err.message}). Check URL or bus-bridge status.`,
+				err.status >= 500 || err.status === 429,
+			);
 		}
-		throw new Error(`Cannot reach Nervebus at ${url}: ${errMessage(err)}`);
+		throw taggedError(`Cannot reach Nervebus at ${url}: ${errMessage(err)}`, true);
 	}
 	if (health?.ok !== true) {
-		throw new Error(`Endpoint ${url} is not a healthy Nervebus bus-bridge (/healthz did not return ok=true).`);
+		throw taggedError(`Endpoint ${url} is not a healthy Nervebus bus-bridge (/healthz did not return ok=true).`, true);
 	}
 	try {
 		return await fetchJson<WhoAmI>(`${url}/api/whoami`, {
@@ -491,29 +880,81 @@ async function probeConnection(url: string, token: string): Promise<WhoAmI> {
 		});
 	} catch (err) {
 		if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
-			throw new Error(`Authentication failed at ${url} (${err.message}). Set MSGBUS_TOKEN and retry.`);
+			throw taggedError(`Authentication failed at ${url} (${err.message}). Set MSGBUS_TOKEN and retry.`, false);
 		}
-		throw new Error(`Identity check (/api/whoami) failed at ${url}: ${errMessage(err)}`);
+		const retryable = err instanceof HttpError ? err.status >= 500 || err.status === 429 : true;
+		throw taggedError(`Identity check (/api/whoami) failed at ${url}: ${errMessage(err)}`, retryable);
 	}
 }
 
-async function joinSession(pi: ExtensionAPI, rt: Runtime, ctx: ExtensionContext, opts: JoinOptions = {}) {
-	let url: string;
-	let who: WhoAmI;
-	const token = process.env.MSGBUS_TOKEN || "";
-	try {
-		url = normalizeUrl(opts.url || process.env.MSGBUS_URL || DEFAULT_URL);
-		who = await probeConnection(url, token);
-	} catch (err) {
+function handleStartupJoinError(pi: ExtensionAPI, rt: Runtime, ctx: ExtensionContext, err: unknown) {
+	const retryable = (err as { retryable?: boolean })?.retryable !== false;
+	if (!retryable || rt.conn) {
+		cancelAutoJoin(rt);
 		ctx.ui?.notify?.(`Nervebus join failed: ${errMessage(err)}`, "error");
 		return;
 	}
+	const attempts = (rt.autoJoinAttempts ?? 0) + 1;
+	rt.autoJoinAttempts = attempts;
+	const delay = Math.min(1_000 * 2 ** Math.min(attempts - 1, 5), 30_000);
+	ctx.ui?.notify?.(`Nervebus join failed (${errMessage(err)}); retrying in ${delay}ms`, "warning");
+	rt.autoJoinTimer = setTimeout(() => {
+		rt.autoJoinTimer = null;
+		if (!rt.conn) void attemptStartupJoin(pi, rt, ctx);
+	}, delay);
+	rt.autoJoinTimer.unref?.();
+}
 
-	await leaveSession(rt);
-	const team = sanitizeToken(opts.team || process.env.MSGBUS_TEAM || who.team || "", "pi-team");
-	const ws = sanitizeToken(opts.ws || process.env.MSGBUS_WS || who.default_ws || team, team);
-	const agent = sanitizeToken(opts.agent || process.env.MSGBUS_AGENT || who.name || `pi-${hostname()}`, "pi_agent");
-	const consumer = sanitizeToken(process.env.MSGBUS_CONSUMER || `pi-${agent}`, `pi-${agent}`);
+// runJoin is the single join entry point. Each call takes a new generation, so a stale
+// attempt (superseded by a newer join, leave or auto-join) aborts after every await
+// without touching rt.conn. Manual joins report errors; startup joins retry with backoff.
+async function runJoin(pi: ExtensionAPI, rt: Runtime, ctx: ExtensionContext, opts: JoinOptions, manual: boolean) {
+	const gen = ++rt.gen;
+	if (manual) cancelAutoJoin(rt);
+	const token = process.env.MSGBUS_TOKEN || "";
+	try {
+		const url = normalizeUrl(opts.url || process.env.MSGBUS_URL || DEFAULT_URL);
+		const who = await probeConnection(url, token);
+		if (rt.gen !== gen) return;
+		if (!manual) cancelAutoJoin(rt);
+		await activateSession(pi, rt, ctx, opts, url, token, who, gen);
+	} catch (err) {
+		if (rt.gen !== gen) return;
+		if (manual) ctx.ui?.notify?.(`Nervebus join failed: ${errMessage(err)}`, "error");
+		else handleStartupJoinError(pi, rt, ctx, err);
+	}
+}
+
+function attemptStartupJoin(pi: ExtensionAPI, rt: Runtime, ctx: ExtensionContext) {
+	return runJoin(pi, rt, ctx, {}, false);
+}
+
+function joinSession(pi: ExtensionAPI, rt: Runtime, ctx: ExtensionContext, opts: JoinOptions = {}) {
+	return runJoin(pi, rt, ctx, opts, true);
+}
+
+async function activateSession(
+	pi: ExtensionAPI,
+	rt: Runtime,
+	ctx: ExtensionContext,
+	opts: JoinOptions,
+	url: string,
+	token: string,
+	who: WhoAmI,
+	gen: number,
+) {
+	if (!Array.isArray(who.capabilities) || !who.capabilities.includes("hub_v2")) {
+		if (who.auth_enabled === false) {
+			throw taggedError(`Bridge at ${url} runs without token authentication; hub v2 requires auth. Restart bus-bridge with -auth-file and set MSGBUS_TOKEN.`, false);
+		}
+		throw taggedError(`Bridge at ${url} does not advertise hub_v2; upgrade bus-bridge.`, false);
+	}
+	await teardownConn(rt);
+	if (rt.gen !== gen) return; // superseded while the old connection was closing
+	// The hub binds the stream to the token identity, so whoami wins over flags.
+	const team = sanitizeToken(who.team || opts.team || process.env.MSGBUS_TEAM || "", "pi-team");
+	const ws = sanitizeToken(who.default_ws || opts.ws || process.env.MSGBUS_WS || team, team);
+	const agent = sanitizeToken(who.name || opts.agent || process.env.MSGBUS_AGENT || `pi-${hostname()}`, "pi_agent");
 
 	const state: ConnState = {
 		url,
@@ -521,7 +962,7 @@ async function joinSession(pi: ExtensionAPI, rt: Runtime, ctx: ExtensionContext,
 		team,
 		ws,
 		agent,
-		consumer,
+		hubAckPending: [],
 		abort: new AbortController(),
 		busy: false,
 		healthy: true,
@@ -532,18 +973,33 @@ async function joinSession(pi: ExtensionAPI, rt: Runtime, ctx: ExtensionContext,
 		seenOrder: [],
 		repliedIds: new Set(),
 		repliedOrder: [],
+		noReplyIds: new Set(),
+		noReplyOrder: [],
 		inFlightReplyIds: new Set(),
 		lastCtx: ctx,
-		heartbeat: setInterval(() => {
-			if (rt.conn !== state) return;
-			const kind = state.busy ? "working" : "idle";
-			emitState(state, kind, `runner ${kind} heartbeat`, { event_type: "heartbeat" });
-		}, HEARTBEAT_MS),
 	};
+	const dedup = new DurableDedup(dedupFilePath(url, team, ws, agent), (message) => {
+		ctx.ui?.notify?.(`Nervebus dedup ${message}`, "warning");
+	});
+	for (const id of dedup.loaded) rememberBoundedId(state.seenIds, state.seenOrder, id);
+	state.dedup = dedup;
+	try {
+		await requestHubLease(state);
+	} catch (err) {
+		dedup.close();
+		throw err;
+	}
+	if (rt.gen !== gen) {
+		dedup.close();
+		state.abort.abort();
+		return;
+	}
 	rt.conn = state;
-	emitState(state, "idle", "pi interactive session online", { event_type: "join" });
-	void runPollLoop(pi, rt, state, `team=${encodeURIComponent(team)}&consumer=${encodeURIComponent(consumer)}`);
-	void runPollLoop(pi, rt, state, `ws=${encodeURIComponent(ws)}&agent=${encodeURIComponent(agent)}`);
+	state.hubAckTimer = setInterval(() => {
+		void flushHubAcks(state);
+	}, HUB_ACK_FLUSH_MS);
+	state.hubAckTimer.unref?.();
+	void runHubLoop(pi, rt, state);
 	const serverProto = who.protocol_version && who.protocol_version > 0 ? who.protocol_version : 1;
 	if (serverProto !== EXPECTED_PROTOCOL_VERSION) {
 		ctx.ui?.notify?.(
@@ -616,6 +1072,7 @@ function registerNervebusCommand(pi: ExtensionAPI, rt: Runtime) {
 				try {
 					const res = await publishEvent(rt.conn, {
 						kind: "request",
+						delivery: "queue",
 						to_team: parts[1],
 						summary: parts.slice(2).join(" "),
 						max_hops: DEFAULT_MAX_HOPS,
@@ -641,48 +1098,121 @@ function registerNervebusCommand(pi: ExtensionAPI, rt: Runtime) {
 	});
 }
 
+function findPendingById(c: ConnState, id: string): Envelope | null {
+	const found = c.pendingReplies.find((e) => e.id === id);
+	if (found) return found;
+	return c.lastIncoming?.id === id ? c.lastIncoming : null;
+}
+
+// assertHopBudget refuses to publish an over-budget message (hop >= max_hops) locally; the
+// bridge applies the same gate on ingest and answers 400 before persistence.
+function assertHopBudget(hop: number, maxHops: number | undefined) {
+	const max = maxHops && maxHops > 0 ? maxHops : DEFAULT_MAX_HOPS;
+	if (hop >= max) {
+		throw new Error(`Hop budget exhausted (hop ${hop} >= max_hops ${max}); the bridge would reject this relay with 400`);
+	}
+}
+
+// Hops advance only on an explicit relay (parent_id) or nervebus_reply; a matching trace_id
+// or corr_id never inherits hop, max_hops or parent_id.
+function resolveSendHops(
+	c: ConnState,
+	params: { hop?: number; max_hops?: number; parent_id?: string },
+): { hop: number; max_hops?: number; parent_id?: string } {
+	if (params.hop !== undefined && (!Number.isInteger(params.hop) || params.hop < 0)) {
+		throw new Error(`Invalid hop ${params.hop}: must be a non-negative integer`);
+	}
+	const relay = params.parent_id ? findPendingById(c, params.parent_id) : null;
+	const hop = params.hop ?? (relay ? (relay.hop ?? 0) + 1 : 0);
+	const relayMax = relay?.max_hops && relay.max_hops > 0 ? relay.max_hops : undefined;
+	let maxHops = params.max_hops ?? relayMax ?? (params.parent_id ? undefined : DEFAULT_MAX_HOPS);
+	if (relayMax !== undefined && maxHops !== undefined && maxHops > relayMax) {
+		maxHops = relayMax;
+	}
+	assertHopBudget(hop, maxHops);
+	return { hop, max_hops: maxHops, parent_id: params.parent_id };
+}
+
+// SEND_PARAMS is the nervebus_send schema: delivery and to_team are always required; only
+// delivery=direct uses to_ws/to; reply_to_mode is required with any reply_to_* field.
+const SEND_PARAMS = Type.Object({
+	summary: Type.String({ description: "Concise message summary or task instructions" }),
+	delivery: Type.Union([Type.Literal("queue"), Type.Literal("broadcast"), Type.Literal("direct")], {
+		description: "queue: one agent of to_team handles it; broadcast: every agent of to_team; direct: exactly to_team/to_ws/to",
+	}),
+	to_team: Type.String({ description: "Target team (your own team for intra-team messages)" }),
+	to: Type.Optional(Type.String({ description: "Target agent (delivery=direct only)" })),
+	to_ws: Type.Optional(Type.String({ description: "Target workspace (delivery=direct only)" })),
+	kind: Type.Optional(Type.Union([Type.Literal("request"), Type.Literal("artifact")])),
+	artifact_type: Type.Optional(Type.String({ description: "Sub-topic for kind=artifact" })),
+	review: Type.Optional(Type.Boolean({ description: "Set true to send cross-team artifact to L2 Review Gate" })),
+	ref: Type.Optional(Type.String({ description: "External artifact URI (for payloads >64 KiB)" })),
+	payload: Type.Optional(Type.Unknown({ description: "Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit." })),
+	trace_id: Type.Optional(Type.String()),
+	corr_id: Type.Optional(Type.String()),
+	reply_to_team: Type.Optional(Type.String({ description: "Where the final reply goes: team" })),
+	reply_to_ws: Type.Optional(Type.String({ description: "Where the final reply goes: workspace (reply_to_mode=direct)" })),
+	reply_to_agent: Type.Optional(Type.String({ description: "Where the final reply goes: agent (reply_to_mode=direct)" })),
+	reply_to_corr: Type.Optional(Type.String({ description: "Origin corr_id for the final reply" })),
+	reply_to_mode: Type.Optional(Type.Union([Type.Literal("queue"), Type.Literal("direct")], {
+		description: "Required with reply_to_team: queue (any agent of that team) or direct (team/ws/agent)",
+	})),
+	parent_id: Type.Optional(Type.String({ description: "Triggering event id for an explicit relay (hop = parent hop+1, max_hops clamped to the parent's). Omit for a fresh thread at hop 0; trace_id/corr_id never imply a parent" })),
+	hop: Type.Optional(Type.Number({ description: "Relay hop (default: parent hop+1 when parent_id is a pending message, else 0)" })),
+	max_hops: Type.Optional(Type.Number({ description: "Max relay hops (default 8; clamped to the parent's budget when parent_id is set)" })),
+	no_reply: Type.Optional(Type.Boolean({ description: "Mark the message as needing no reply: receivers omit the reply instruction and nervebus_reply to it is rejected. Excludes reply_required" })),
+	reply_required: Type.Optional(Type.Boolean({ description: "Ask a receiving nervebus run to answer (it sends a terminal response if its child writes none). Excludes no_reply" })),
+});
+
+// sendReplyTo builds reply_to from the nervebus_send params; reply_to_mode is required.
+function sendReplyTo(params: Static<typeof SEND_PARAMS>): ReplyTo | undefined {
+	if (!params.reply_to_team) return undefined;
+	if (!params.reply_to_mode) throw new Error("reply_to_mode is required with reply_to_team (queue|direct)");
+	return {
+		team: params.reply_to_team,
+		ws: params.reply_to_ws,
+		agent: params.reply_to_agent,
+		corr_id: params.reply_to_corr,
+		mode: params.reply_to_mode,
+	};
+}
+
+async function executeSend(c: ConnState, params: Static<typeof SEND_PARAMS>) {
+	if (params.no_reply && params.reply_required) throw new Error("no_reply and reply_required are mutually exclusive");
+	const kind = params.kind ?? (params.artifact_type || params.review ? "artifact" : "request");
+	const replyTo = sendReplyTo(params);
+	const { hop, max_hops, parent_id } = resolveSendHops(c, params);
+	const direct = params.delivery === "direct";
+	return publishEvent(c, {
+		kind,
+		delivery: params.delivery,
+		to_team: params.to_team,
+		to: direct ? params.to : undefined,
+		to_ws: direct ? params.to_ws : undefined,
+		artifact_type: params.artifact_type,
+		state: params.review ? "pending_review" : undefined,
+		refs: params.ref ? [{ uri: params.ref }] : undefined,
+		payload: params.payload,
+		trace_id: params.trace_id,
+		corr_id: params.corr_id,
+		parent_id,
+		reply_to: replyTo,
+		hop,
+		max_hops,
+		summary: params.summary,
+		no_reply: params.no_reply || undefined,
+		reply_required: params.reply_required || undefined,
+	});
+}
+
 function registerSendTool(pi: ExtensionAPI, rt: Runtime) {
 	pi.registerTool({
 		name: "nervebus_send",
 		label: "Nervebus Send",
 		description: "Send a request or artifact to another Nervebus team or agent.",
-		parameters: Type.Object({
-			summary: Type.String({ description: "Concise message summary or task instructions" }),
-			to_team: Type.Optional(Type.String({ description: "Target team for cross-team inbox delivery" })),
-			to: Type.Optional(Type.String({ description: "Target agent for intra-team P2P" })),
-			to_ws: Type.Optional(Type.String({ description: "Optional target workspace hint" })),
-			kind: Type.Optional(Type.Union([Type.Literal("request"), Type.Literal("artifact")])),
-			artifact_type: Type.Optional(Type.String({ description: "Sub-topic for kind=artifact" })),
-			review: Type.Optional(Type.Boolean({ description: "Set true to send cross-team artifact to L2 Review Gate" })),
-			ref: Type.Optional(Type.String({ description: "External artifact URI (for payloads >64 KiB)" })),
-			payload: Type.Optional(Type.Unknown({ description: "Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit." })),
-			trace_id: Type.Optional(Type.String()),
-			corr_id: Type.Optional(Type.String()),
-			reply_to_team: Type.Optional(Type.String({ description: "Origin team for multi-hop direct reply" })),
-			reply_to_corr: Type.Optional(Type.String({ description: "Origin corr_id for multi-hop direct reply" })),
-			max_hops: Type.Optional(Type.Number({ description: "Max relay hops (default 8)" })),
-		}),
+		parameters: SEND_PARAMS,
 		async execute(_id, params) {
-			const c = requireConn(rt);
-			const kind = params.kind ?? (params.artifact_type || params.review || params.ref ? "artifact" : "request");
-			const replyTo = params.reply_to_team
-				? { team: params.reply_to_team, corr_id: params.reply_to_corr }
-				: undefined;
-			const res = await publishEvent(c, {
-				kind,
-				to_team: params.to_team,
-				to: params.to,
-				to_ws: params.to_ws,
-				artifact_type: params.artifact_type,
-				state: params.review ? "pending_review" : undefined,
-				refs: params.ref ? [{ uri: params.ref }] : undefined,
-				payload: params.payload,
-				trace_id: params.trace_id,
-				corr_id: params.corr_id,
-				reply_to: replyTo,
-				max_hops: params.max_hops ?? DEFAULT_MAX_HOPS,
-				summary: params.summary,
-			});
+			const res = await executeSend(requireConn(rt), params);
 			return { content: [{ type: "text", text: JSON.stringify(res) }], details: res };
 		},
 	});
@@ -691,26 +1221,67 @@ function registerSendTool(pi: ExtensionAPI, rt: Runtime) {
 interface ReplyParams {
 	summary: string;
 	reply_to_id?: string;
+	delivery?: "queue" | "broadcast" | "direct";
 	to_team?: string;
+	to_ws?: string;
 	to?: string;
 	payload?: unknown;
 	trace_id?: string;
 	corr_id?: string;
 }
 
+type Route = { delivery?: Envelope["delivery"]; to_team?: string; to_ws?: string; to?: string };
+
+// originRoute answers a request that carries no reply_to: direct and broadcast requests are
+// answered direct to the sender, a queue request to the sender's team queue. A broadcast is
+// never echoed back (it fans out N*M); without a sender ws or agent it falls back to the queue.
+function originRoute(orig: Envelope): Route {
+	if (orig.delivery === "broadcast") {
+		return orig.ws && orig.from ? { delivery: "direct", to_team: orig.team, to_ws: orig.ws, to: orig.from } : { delivery: "queue", to_team: orig.team };
+	}
+	return orig.delivery === "direct" ? { delivery: "direct", to_team: orig.team, to_ws: orig.ws, to: orig.from } : { delivery: orig.delivery, to_team: orig.team };
+}
+
+// replyRoute picks the reply route: reply_to.mode when the request carries reply_to, else
+// originRoute. Explicit params override it; only delivery=direct keeps agent addressing.
+function replyRoute(orig: Envelope | null, params: ReplyParams): Route {
+	const rt = orig?.reply_to;
+	let route: Route = {};
+	if (rt?.mode) {
+		route = rt.mode === "direct" ? { delivery: "direct", to_team: rt.team, to_ws: rt.ws, to: rt.agent } : { delivery: "queue", to_team: rt.team };
+	} else if (orig) {
+		route = originRoute(orig);
+	}
+	route = {
+		delivery: params.delivery ?? route.delivery,
+		to_team: params.to_team ?? route.to_team,
+		to_ws: params.to_ws ?? route.to_ws,
+		to: params.to ?? route.to,
+	};
+	if (route.delivery !== "direct") route = { delivery: route.delivery, to_team: route.to_team };
+	return route;
+}
+
+// assertNotSelfTarget rejects a direct reply addressed to this session: the hub would hand it
+// straight back and the answer would loop until the hop budget ran out.
+function assertNotSelfTarget(c: ConnState, route: Route) {
+	if (route.delivery === "direct" && route.to === c.agent && route.to_ws === c.ws && (route.to_team ?? c.team) === c.team) {
+		throw new Error("Refusing to reply to myself: the reply would be delivered back to this session");
+	}
+}
+
 function buildReplyEnvelope(c: ConnState, orig: Envelope | null, params: ReplyParams) {
-	const replyTo = orig?.reply_to;
-	const replyTeam = replyTo?.team || orig?.team;
-	const toTeam = params.to_team ?? (replyTeam && replyTeam !== c.team ? replyTeam : undefined);
-	const to = params.to ?? (toTeam ? undefined : replyTo?.agent || orig?.from);
+	const hop = orig ? (orig.hop ?? 0) + 1 : 0;
+	assertHopBudget(hop, orig?.max_hops);
+	const route = replyRoute(orig, params);
+	assertNotSelfTarget(c, route);
 	return {
 		kind: "response" as const,
-		to_team: toTeam,
-		to,
-		to_ws: replyTo?.ws || orig?.ws,
+		...route,
 		trace_id: params.trace_id ?? orig?.trace_id,
-		corr_id: params.corr_id ?? replyTo?.corr_id ?? orig?.corr_id ?? orig?.id,
-		hop: orig ? (orig.hop ?? 0) + 1 : 0,
+		corr_id: params.corr_id ?? orig?.reply_to?.corr_id ?? orig?.corr_id ?? orig?.id,
+		parent_id: orig?.id,
+		hop,
 		max_hops: orig?.max_hops,
 		summary: params.summary,
 		payload: params.payload,
@@ -719,8 +1290,8 @@ function buildReplyEnvelope(c: ConnState, orig: Envelope | null, params: ReplyPa
 
 async function executeReply(c: ConnState, params: ReplyParams) {
 	const orig = selectReplyTarget(c, params.reply_to_id);
-	if (!orig && !params.to_team && !params.to) {
-		throw new Error("No pending Nervebus message to reply to; pass reply_to_id or explicit to_team/to");
+	if (!orig && !(params.delivery && params.to_team)) {
+		throw new Error("No pending Nervebus message to reply to; pass reply_to_id or explicit delivery + to_team");
 	}
 	if (orig?.id) c.inFlightReplyIds.add(orig.id);
 	try {
@@ -736,12 +1307,16 @@ function registerReplyTool(pi: ExtensionAPI, rt: Runtime) {
 	pi.registerTool({
 		name: "nervebus_reply",
 		label: "Nervebus Reply",
-		description: "Reply ONCE to an incoming Nervebus message (defaults to oldest pending message, or pass reply_to_id). Automatically preserves trace_id, corr_id, hop+1, and routes to reply_to when set (do not also call nervebus_send to the same target).",
+		description: "Reply ONCE to an incoming Nervebus message (defaults to oldest pending message, or pass reply_to_id). Automatically preserves trace_id, corr_id, hop+1, and routes to reply_to when set (do not also call nervebus_send to the same target). OMIT delivery, to_team, to_ws and to: the reply then mirrors the request (direct request -> direct reply; a broadcast request is also answered direct to its sender). Pass them only to override the route on purpose.",
 		parameters: Type.Object({
 			summary: Type.String({ description: "Concise reply text" }),
 			reply_to_id: Type.Optional(Type.String({ description: "Specific incoming message id=... to reply to" })),
+			delivery: Type.Optional(Type.Union([Type.Literal("queue"), Type.Literal("broadcast"), Type.Literal("direct")], {
+				description: "OMIT to mirror the request (reply_to.mode when set, else the request's delivery: direct -> direct, broadcast -> direct to the sender). Pass only to override the route on purpose.",
+			})),
 			to_team: Type.Optional(Type.String({ description: "Override target team" })),
-			to: Type.Optional(Type.String({ description: "Override target agent" })),
+			to_ws: Type.Optional(Type.String({ description: "Override target workspace (delivery=direct)" })),
+			to: Type.Optional(Type.String({ description: "Override target agent (delivery=direct)" })),
 			payload: Type.Optional(Type.Unknown({ description: "Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit." })),
 			trace_id: Type.Optional(Type.String()),
 			corr_id: Type.Optional(Type.String()),
@@ -774,7 +1349,6 @@ function registerStateTool(pi: ExtensionAPI, rt: Runtime) {
 			const c = requireConn(rt);
 			const res = await publishEvent(c, {
 				kind: "event",
-				event_type: params.state === "offline" ? "leave" : undefined,
 				state: params.state,
 				summary: params.summary ?? "",
 				trace_id: params.trace_id,
@@ -785,10 +1359,11 @@ function registerStateTool(pi: ExtensionAPI, rt: Runtime) {
 }
 
 export default function nervebusExtension(pi: ExtensionAPI) {
-	const rt: Runtime = { conn: null };
+	const rt: Runtime = { conn: null, gen: 0 };
 	pi.on("session_start", async (_ev, ctx) => {
 		if (process.env.MSGBUS_TEAM || (process.env.MSGBUS_AGENT && process.env.MSGBUS_WS)) {
-			await joinSession(pi, rt, ctx);
+			cancelAutoJoin(rt);
+			await attemptStartupJoin(pi, rt, ctx);
 		}
 	});
 	pi.on("agent_start", (_ev, ctx) => {

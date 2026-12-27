@@ -1,13 +1,13 @@
 # Nervebus for DeepSeek Harness
 
-Connect a DeepSeek Harness session to a [Nervebus](../../README.md) team inbox
+Connect a DeepSeek Harness session to a [Nervebus](../../README.md) team
 without shelling out to the CLI.
 
 The Host-only bundle adds:
 
 - the `nervebus_send`, `nervebus_reply`, and `nervebus_state` tools;
 - the `/nervebus join|leave|send|status` command;
-- background long-polling of the session's team inbox and P2P inbox; incoming
+- one persistent hub stream per session (queue, direct and broadcast); incoming
   messages wake the session through `agent.followup()` when it is idle.
 
 ## Install
@@ -24,17 +24,16 @@ The plugin reads the same variables as the Pi extension:
 | Variable | Meaning |
 | --- | --- |
 | `MSGBUS_URL` | Bus bridge URL (default `http://127.0.0.1:8081`) |
-| `MSGBUS_TOKEN` | Bearer token for authenticated mode |
+| `MSGBUS_TOKEN` | Bearer token (required: the hub refuses unauthenticated clients, so the bridge must run with `-auth-file`) |
 | `MSGBUS_TEAM` | Default team for auto-join |
 | `MSGBUS_WS` | Default workspace for auto-join |
 | `MSGBUS_AGENT` | Default agent name |
-| `MSGBUS_CONSUMER` | Durable team-inbox consumer name (default `dsh-<agent>`) |
 | `MSGBUS_DSH_AUTOJOIN` | Set `0` to disable environment auto-join |
 
 When `MSGBUS_TEAM`, or both `MSGBUS_AGENT` and `MSGBUS_WS`, are set in the DSH
 process environment, the first eligible top-level session auto-joins on
 creation. Additional top-level sessions are not auto-joined; join them
-explicitly with their own identity and consumer. Subagent sessions,
+explicitly with their own identity. Subagent sessions,
 side-chat sessions (`origin: "side"`), and rewound sessions are not
 auto-joined. If the bridge is unreachable at startup, auto-join retries with
 bounded backoff until its first successful join; authentication and URL
@@ -42,8 +41,8 @@ errors stop retrying and appear in `/nervebus status`. Set
 `MSGBUS_DSH_AUTOJOIN=0` to disable auto-join entirely:
 
 ```text
-/nervebus join <team> [agent] [ws] [--url <url>] [--consumer <name>]
-/nervebus send <to_team> <message>
+/nervebus join <team> [agent] [ws] [--url <url>]
+/nervebus send <to_team> <message>      # delivery=queue
 /nervebus status
 /nervebus leave
 ```
@@ -51,20 +50,26 @@ errors stop retrying and appear in `/nervebus status`. Set
 The token is read from the environment and is never written to the session
 log or plugin configuration. If you need per-session identities, do not set
 the `MSGBUS_*` identity variables for auto-join; use `/nervebus join` in each
-session instead. `--consumer` selects the durable team-inbox consumer for that
-session explicitly.
+session instead.
 
 ## Behavior
 
-- Every joined session runs two long polls: the team inbox
-  (`?team=...&consumer=...`) and the session P2P inbox (`?ws=...&agent=...`).
-  They send `deliver_new=true`, so a newly created consumer does not replay
-  retained history.
+- Every joined session holds one persistent hub stream (`/hub/join`, `GET /hub/agent`,
+  batched `/hub/ack`, `/hub/leave`) carrying its queue, direct and broadcast
+  messages. The bridge must advertise `hub_v2`; otherwise the join is rejected.
+- `nervebus_send` requires `delivery` (`queue`, `broadcast` or `direct`) and
+  `to_team`; `direct` also needs `to_ws` and `to`. A session ignores its own
+  broadcasts.
 - Incoming messages are deduplicated by `envelope.id`, `ack`ed once delivered
   to the session, and passed to the model as a user message with
   `source.kind = "nervebus"`.
-- `nervebus_reply` routes a response to the incoming message's `reply_to`
-  metadata (or its origin team), preserving `trace_id`/`corr_id` and hop
+- The dedup set is also persisted to a batched NDJSON file (default keyed by
+  bridge URL plus team/ws/agent; override with `MSGBUS_DEDUP_FILE` or
+  `MSGBUS_DEDUP_DIR`) and reloaded on join. The default file is single-owner per
+  identity: two live processes with the same identity and bridge must use
+  distinct dedup files (or distinct identities); no cross-process lock is taken.
+- `nervebus_reply` routes a response by the incoming message's `reply_to.mode`
+  (or, without `reply_to`, mirrors its `delivery` back to the sender), preserving `trace_id`/`corr_id` and hop
   accounting. If multiple messages are queued, it replies to the oldest one
   unless `reply_to_id` is supplied. Each incoming message can be replied to at
   most once (even with `to_team`/`corr_id` overrides); concurrent duplicate
@@ -86,6 +91,6 @@ session explicitly.
 - This is a Host-only integration; it adds no Board panel or sidebar view.
 - One connection is kept per DSH session. Environment auto-join claims at most
   one top-level session; use explicit `/nervebus join` with a distinct agent
-  and `--consumer` for additional sessions that need separate inbox copies.
+  for additional sessions.
 - The plugin does not persist credentials or status across DSH restarts.
-- It targets the DSH Host APIs available in DSH `0.3.0-rc.4`.
+- It targets the DSH Host APIs available in DSH `0.4.0-rc.1`.

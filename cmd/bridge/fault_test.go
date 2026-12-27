@@ -9,7 +9,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/gucliti/nervebus/internal/bus"
 	"github.com/gucliti/nervebus/internal/testutil"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -44,7 +46,7 @@ func TestMultiReplicaReviewCAS(t *testing.T) {
 	ts2, _ := newReplicaBridge(t, natsURL, "bridge-replica-2")
 
 	expectStatus(t, http.MethodPost, ts1.URL+"/api/events", "tok-frontend-agent",
-		`{"id":"evt_mrep_1","corr_id":"handoff_mrep","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Multi replica race"}`,
+		`{"id":"evt_mrep_1","corr_id":"handoff_mrep","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Multi replica race","delivery":"queue"}`,
 		http.StatusAccepted)
 
 	const total = 10
@@ -89,29 +91,76 @@ func TestMultiReplicaReviewCAS(t *testing.T) {
 	}
 }
 
-func TestPublishFailOutboxRetry(t *testing.T) {
-	t.Parallel()
+func setupFailedApproveDraft(t *testing.T, suffix, draftID, corrID string) (*httptest.Server, *Server) {
+	t.Helper()
 	natsURL := startLocalNATS(t)
-	ts, srv := newReplicaBridge(t, natsURL, "bridge-fault")
+	ts, srv := newReplicaBridge(t, natsURL, suffix)
 	faultJS := &failNextPublishJS{JetStream: srv.js}
 	srv.js = faultJS
-
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"id":"evt_fault_1","corr_id":"handoff_fault","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Fault test"}`,
+		`{"id":"`+draftID+`","corr_id":"`+corrID+`","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","delivery":"queue","artifact_type":"spec","state":"pending_review","summary":"Fault test"}`,
 		http.StatusAccepted)
-
-	// Inject publish failure after KV claim succeeds: bridge returns 503 and preserves outbox claim.
 	faultJS.failNext.Store(true)
-	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_fault_1/approve", "tok-board-operator", `{}`, http.StatusServiceUnavailable)
+	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/"+draftID+"/approve", "tok-board-operator", `{}`, http.StatusServiceUnavailable)
+	return ts, srv
+}
 
-	// Claim is still intact (not deleted), so a rival reject gets 409 Conflict.
-	expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_fault_1/reject", "tok-board-operator", `{"feedback":"rival"}`, http.StatusConflict)
+func assertFailedApproveHeals(t *testing.T, suffix, draftID, corrID string, trigger func(*httptest.Server, *Server)) {
+	t.Helper()
+	ts, srv := setupFailedApproveDraft(t, suffix, draftID, corrID)
+	trigger(ts, srv)
+	waitOutboxHealed(t, srv.reviewKV, draftID)
+	out := testutil.ReadSSEPath(t, ts.URL, "/api/stream?since_seq=0", "tok-platform-agent", 500*time.Millisecond)
+	wantID := `"id":"evt_apv_` + draftID + `"`
+	wantCorr := `"corr_id":"` + corrID + `"`
+	var matches int
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "data:") && strings.Contains(line, wantID) && strings.Contains(line, wantCorr) {
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("expected exactly 1 healed approval event (%s, %s), got %d:\n%s", wantID, wantCorr, matches, out)
+	}
+}
 
-	// Subsequent GET /api/reviews triggers async outbox healing and delivers once.
-	expectStatus(t, http.MethodGet, ts.URL+"/api/reviews", "tok-board-operator", "", http.StatusOK)
-	waitOutboxHealed(t, srv.reviewKV, "evt_fault_1")
-	_, msgs := pullTeamInbox(t, ts.URL, "platform-team", "tok-platform-agent")
-	if len(msgs) != 1 || !strings.Contains(string(msgs[0].Envelope), `"corr_id":"handoff_fault"`) {
-		t.Fatalf("expected 1 outbox-healed message with handoff_fault, got %+v", msgs)
+func TestPublishFailOutboxRetry(t *testing.T) {
+	t.Parallel()
+	t.Run("get_reviews_heals", func(t *testing.T) {
+		assertFailedApproveHeals(t, "bridge-fault", "evt_fault_1", "handoff_fault", func(ts *httptest.Server, _ *Server) {
+			expectStatus(t, http.MethodPost, ts.URL+"/api/reviews/evt_fault_1/reject", "tok-board-operator", `{"feedback":"rival"}`, http.StatusConflict)
+			expectStatus(t, http.MethodGet, ts.URL+"/api/reviews", "tok-board-operator", "", http.StatusOK)
+		})
+	})
+	t.Run("background_retry_heals", func(t *testing.T) {
+		assertFailedApproveHeals(t, "bridge-fault-bg", "evt_fault_bg_1", "handoff_bg", func(_ *httptest.Server, srv *Server) {
+			srv.reconcileDueRetries(context.Background(), time.Now())
+			srv.reviews.reconcileWG.Wait()
+		})
+	})
+}
+
+func TestDraftKVFirst(t *testing.T) {
+	t.Parallel()
+	natsURL := startLocalNATS(t)
+	_, srv := newReplicaBridge(t, natsURL, "bridge-draft-kv")
+	faultJS := &failNextPublishJS{JetStream: srv.js}
+	srv.js = faultJS
+	faultJS.failNext.Store(true)
+
+	// Stream failure after KV persist keeps the draft safely in KV (no TOCTOU delete,
+	// no ghost draft) and returns the draft ID so retry or withdraw works cleanly.
+	draft := &bus.Envelope{Team: "frontend-squad", ToTeam: "platform-team", WS: "web_ui", From: "pi_fe", Kind: bus.KindArtifact, State: bus.StatePendingReview, Summary: "retry me", Delivery: bus.DeliveryQueue}
+	_, _, err := srv.routeAndPublishEvent(context.Background(), draft)
+	if err == nil || !strings.Contains(err.Error(), draft.ID) {
+		t.Fatalf("expected publish error naming draft ID %q, got %v", draft.ID, err)
+	}
+	if _, gerr := srv.reviewKV.Get(context.Background(), kvDraftPrefix+draft.ID); gerr != nil {
+		t.Fatalf("expected KV draft retained after ambiguous publish failure, got err=%v", gerr)
+	}
+
+	// Retrying with the same draft ID is idempotent in KV and delivers once on stream.
+	if _, ack, rerr := srv.routeAndPublishEvent(context.Background(), draft); rerr != nil || ack.Sequence == 0 {
+		t.Fatalf("expected idempotent retry success, got ack=%v err=%v", ack, rerr)
 	}
 }

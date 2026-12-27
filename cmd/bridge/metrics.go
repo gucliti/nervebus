@@ -2,14 +2,13 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
+	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,55 +18,26 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-const (
-	maxDeliverAdvisorySubject = "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES." + bus.StreamName + ".>"
-	advisoryQueueGroup        = "nervebus-advisory-capture"
-	advisoryTypeMaxDeliver    = "io.nats.jetstream.advisory.v1.max_deliver"
-	maxAdvisoryBytes          = 4096
-	advisoryLogQueueCap       = 64
-	advisoryLogBurst          = 5
-	advisoryConsumerTruncLen  = 64
-)
-
-type maxDeliverAdvisory struct {
-	Type       string `json:"type"`
-	Stream     string `json:"stream"`
-	Consumer   string `json:"consumer"`
-	StreamSeq  uint64 `json:"stream_seq"`
-	Deliveries uint64 `json:"deliveries"`
-}
-
-type maxDeliverLogEvent struct {
-	stream     string
-	consumer   string
-	kind       string
-	streamSeq  uint64
-	deliveries uint64
-}
+// hubCloseReasons lists every reason a hub stream can close; each is exported as a series
+// from the first scrape so rate() works before the first close.
+var hubCloseReasons = [...]string{"client_closed", "kicked", "left", "replaced", "shutdown", "slow_client", "write_error"}
 
 type bridgeMetrics struct {
-	teamMaxDeliveries    atomic.Uint64
-	agentMaxDeliveries   atomic.Uint64
-	unknownMaxDeliveries atomic.Uint64
-	suppressedLogs       atomic.Uint64
-	sseClients           atomic.Int64
-	orderedConsumers     atomic.Int64
+	sseClients       atomic.Int64
+	orderedConsumers atomic.Int64
+	hubClosed        [len(hubCloseReasons)]atomic.Uint64
+	http             httpMetrics
+}
 
-	subMu sync.RWMutex
-	sub   *nats.Subscription
-	logCh chan maxDeliverLogEvent
+// countHubClose counts one closed hub stream. Nil-safe; unknown reasons are ignored.
+func (m *bridgeMetrics) countHubClose(reason string) {
+	if i := slices.Index(hubCloseReasons[:], reason); m != nil && i >= 0 {
+		m.hubClosed[i].Add(1)
+	}
 }
 
 func newBridgeMetrics() *bridgeMetrics {
-	return &bridgeMetrics{logCh: make(chan maxDeliverLogEvent, advisoryLogQueueCap)}
-}
-
-func initBridgeMetrics(ctx context.Context, nc *nats.Conn) *bridgeMetrics {
-	m := newBridgeMetrics()
-	if err := m.startAdvisoryCapture(ctx, nc); err != nil {
-		log.Printf("bridge: max_deliver advisory capture disabled: %v", err)
-	}
-	return m
+	return &bridgeMetrics{}
 }
 
 // trackOrdered counts an in-flight ephemeral OrderedConsumer; call the returned func when done.
@@ -80,139 +50,14 @@ func (m *bridgeMetrics) trackOrdered() func() {
 	return func() { m.orderedConsumers.Add(-1) }
 }
 
-// trackSSE counts one live SSE client, which also holds one OrderedConsumer.
+// trackSSE counts one live Board SSE client connection. The shared SSE reader's
+// single OrderedConsumer is counted by trackOrdered, not per client.
 func (m *bridgeMetrics) trackSSE() func() {
 	if m == nil {
 		return func() {}
 	}
 	m.sseClients.Add(1)
-	m.orderedConsumers.Add(1)
-	return func() {
-		m.sseClients.Add(-1)
-		m.orderedConsumers.Add(-1)
-	}
-}
-
-func classifyConsumerKind(consumer string) string {
-	kind, _, ok := parseConsumerOwner(consumer)
-	if !ok {
-		return "unknown"
-	}
-	if kind == "ws" {
-		return "agent"
-	}
-	return kind
-}
-
-func sanitizeLogToken(s string) string {
-	if len(s) > advisoryConsumerTruncLen {
-		s = s[:advisoryConsumerTruncLen]
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f || r == ' ' {
-			b.WriteByte('_')
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-func (m *bridgeMetrics) incKind(kind string) {
-	switch kind {
-	case "team":
-		m.teamMaxDeliveries.Add(1)
-	case "agent":
-		m.agentMaxDeliveries.Add(1)
-	default:
-		m.unknownMaxDeliveries.Add(1)
-	}
-}
-
-func (m *bridgeMetrics) handleAdvisory(msg *nats.Msg) {
-	if msg == nil || len(msg.Data) > maxAdvisoryBytes {
-		return
-	}
-	var adv maxDeliverAdvisory
-	if err := json.Unmarshal(msg.Data, &adv); err != nil {
-		return
-	}
-	if adv.Type != advisoryTypeMaxDeliver || adv.Stream != bus.StreamName {
-		return
-	}
-	kind := classifyConsumerKind(adv.Consumer)
-	m.incKind(kind)
-	ev := maxDeliverLogEvent{
-		stream:     adv.Stream,
-		consumer:   sanitizeLogToken(adv.Consumer),
-		kind:       kind,
-		streamSeq:  adv.StreamSeq,
-		deliveries: adv.Deliveries,
-	}
-	select {
-	case m.logCh <- ev:
-	default:
-		m.suppressedLogs.Add(1)
-	}
-}
-
-func (m *bridgeMetrics) runAdvisoryLogger(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	tokens := advisoryLogBurst
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if tokens < advisoryLogBurst {
-				tokens++
-			}
-		case ev := <-m.logCh:
-			if tokens <= 0 {
-				m.suppressedLogs.Add(1)
-				continue
-			}
-			tokens--
-			sup := m.suppressedLogs.Swap(0)
-			log.Printf("bridge: max_deliveries stream=%s consumer=%s consumer_kind=%s stream_seq=%d deliveries=%d suppressed=%d",
-				ev.stream, ev.consumer, ev.kind, ev.streamSeq, ev.deliveries, sup)
-		}
-	}
-}
-
-func (m *bridgeMetrics) startAdvisoryCapture(ctx context.Context, nc *nats.Conn) error {
-	if nc == nil {
-		return fmt.Errorf("nats connection unavailable")
-	}
-	sub, err := nc.QueueSubscribe(maxDeliverAdvisorySubject, advisoryQueueGroup, m.handleAdvisory)
-	if err != nil {
-		return fmt.Errorf("queue subscribe advisory: %w", err)
-	}
-	if err := nc.FlushTimeout(2 * time.Second); err != nil {
-		_ = sub.Unsubscribe()
-		return fmt.Errorf("flush advisory subscription: %w", err)
-	}
-	m.subMu.Lock()
-	m.sub = sub
-	m.subMu.Unlock()
-	go m.runAdvisoryLogger(ctx)
-	return nil
-}
-
-func (m *bridgeMetrics) captureUp(nc *nats.Conn) int {
-	if nc == nil || nc.Status() != nats.CONNECTED {
-		return 0
-	}
-	m.subMu.RLock()
-	sub := m.sub
-	m.subMu.RUnlock()
-	if sub != nil && sub.IsValid() {
-		return 1
-	}
-	return 0
+	return func() { m.sseClients.Add(-1) }
 }
 
 func isLoopbackRemote(remoteAddr string) bool {
@@ -244,7 +89,7 @@ func writeStreamMetrics(b *strings.Builder, label string, info *jetstream.Stream
 		up = 1
 		msgs = info.State.Msgs
 		bytes = info.State.Bytes
-		consumers = uint64(info.State.Consumers)
+		consumers = nonNegU64(info.State.Consumers)
 		lastSeq = info.State.LastSeq
 	}
 	fmt.Fprintf(b, "nervebus_stream_up{stream=%q} %d\n", label, up)
@@ -254,15 +99,11 @@ func writeStreamMetrics(b *strings.Builder, label string, info *jetstream.Stream
 	fmt.Fprintf(b, "nervebus_stream_last_seq{stream=%q} %d\n", label, lastSeq)
 }
 
-func writeMetricsPayload(b *strings.Builder, m *bridgeMetrics, nc *nats.Conn, agentsInfo *jetstream.StreamInfo, agentsOK bool, presInfo *jetstream.StreamInfo, presOK bool) {
+func writeMetricsPayload(b *strings.Builder, m *bridgeMetrics, agentsInfo *jetstream.StreamInfo, agentsOK bool) {
 	b.WriteString("# HELP nervebus_build_info Bridge build and protocol version.\n")
 	b.WriteString("# TYPE nervebus_build_info gauge\n")
 	fmt.Fprintf(b, "nervebus_build_info{bridge_version=\"%s\",protocol_version=\"%d\"} 1\n",
 		escapePromLabel(version), bus.ProtocolVersion)
-
-	b.WriteString("# HELP nervebus_advisory_capture_up Whether MaxDeliver advisory capture is active.\n")
-	b.WriteString("# TYPE nervebus_advisory_capture_up gauge\n")
-	fmt.Fprintf(b, "nervebus_advisory_capture_up %d\n", m.captureUp(nc))
 
 	b.WriteString("# HELP nervebus_stream_up Stream reachability (1=ok, 0=unavailable).\n")
 	b.WriteString("# TYPE nervebus_stream_up gauge\n")
@@ -275,36 +116,122 @@ func writeMetricsPayload(b *strings.Builder, m *bridgeMetrics, nc *nats.Conn, ag
 	b.WriteString("# HELP nervebus_stream_last_seq Last sequence number in stream.\n")
 	b.WriteString("# TYPE nervebus_stream_last_seq gauge\n")
 	writeStreamMetrics(b, "agents", agentsInfo, agentsOK)
-	writeStreamMetrics(b, "presence", presInfo, presOK)
-
-	b.WriteString("# HELP nervebus_max_deliveries_total Best-effort JetStream MaxDeliver advisories observed.\n")
-	b.WriteString("# TYPE nervebus_max_deliveries_total counter\n")
-	fmt.Fprintf(b, "nervebus_max_deliveries_total{consumer_kind=\"team\"} %d\n", m.teamMaxDeliveries.Load())
-	fmt.Fprintf(b, "nervebus_max_deliveries_total{consumer_kind=\"agent\"} %d\n", m.agentMaxDeliveries.Load())
-	fmt.Fprintf(b, "nervebus_max_deliveries_total{consumer_kind=\"unknown\"} %d\n", m.unknownMaxDeliveries.Load())
 
 	b.WriteString("# HELP nervebus_sse_clients Live /api/stream SSE connections.\n")
 	b.WriteString("# TYPE nervebus_sse_clients gauge\n")
 	fmt.Fprintf(b, "nervebus_sse_clients %d\n", m.sseClients.Load())
-	b.WriteString("# HELP nervebus_ordered_consumers_inflight Ephemeral OrderedConsumers held by SSE clients and snapshot scans.\n")
+	b.WriteString("# HELP nervebus_ordered_consumers_inflight Ephemeral OrderedConsumers held by the shared SSE reader and ephemeral scans.\n")
 	b.WriteString("# TYPE nervebus_ordered_consumers_inflight gauge\n")
 	fmt.Fprintf(b, "nervebus_ordered_consumers_inflight %d\n", m.orderedConsumers.Load())
+	b.WriteString("# HELP nervebus_hub_stream_closed_total Hub agent streams closed, by reason.\n")
+	b.WriteString("# TYPE nervebus_hub_stream_closed_total counter\n")
+	for i, reason := range hubCloseReasons {
+		fmt.Fprintf(b, "nervebus_hub_stream_closed_total{reason=\"%s\"} %d\n", reason, m.hubClosed[i].Load())
+	}
+}
+
+// writeAuthMetrics exports auth reload outcomes and the number of active principals. The
+// gauge reads the last good snapshot, so a failed reload never changes it.
+func writeAuthMetrics(b *strings.Builder, a *AuthStore) {
+	b.WriteString("# HELP nervebus_auth_reload_total Auth reloads that applied a change (success) or failed, by source and trigger.\n")
+	b.WriteString("# TYPE nervebus_auth_reload_total counter\n")
+	for i, s := range authReloadSeries {
+		for r, result := range [...]string{"failure", "success"} {
+			if s[1] == "admin" && r == 0 {
+				continue
+			}
+			var n uint64
+			if a != nil {
+				n = a.reloads[i][r].Load()
+			}
+			fmt.Fprintf(b, "nervebus_auth_reload_total{source=\"%s\",trigger=\"%s\",result=\"%s\"} %d\n", s[0], s[1], result, n)
+		}
+	}
+	n := 0
+	if a.Enabled() {
+		n = a.tokenCount()
+	}
+	b.WriteString("# HELP nervebus_auth_entries Active principals in the auth store (0 when auth is disabled).\n")
+	b.WriteString("# TYPE nervebus_auth_entries gauge\n")
+	fmt.Fprintf(b, "nervebus_auth_entries %d\n", n)
+}
+
+// writeDeliveryMetrics exports the delivery receipt index size and its evictions. It only
+// reads counters, so a scrape never sweeps or changes the index.
+func writeDeliveryMetrics(b *strings.Builder, x *deliveryIndex) {
+	b.WriteString("# HELP nervebus_delivery_index_entries Delivery receipts currently held in memory.\n")
+	b.WriteString("# TYPE nervebus_delivery_index_entries gauge\n")
+	fmt.Fprintf(b, "nervebus_delivery_index_entries %d\n", x.size())
+	b.WriteString("# HELP nervebus_delivery_index_evictions_total Delivery receipts dropped from memory, by reason.\n")
+	b.WriteString("# TYPE nervebus_delivery_index_evictions_total counter\n")
+	fmt.Fprintf(b, "nervebus_delivery_index_evictions_total{reason=\"capacity\"} %d\n", x.evictions(evictCapacity))
+	fmt.Fprintf(b, "nervebus_delivery_index_evictions_total{reason=\"ttl\"} %d\n", x.evictions(evictTTL))
+}
+
+const consumerListTimeout = 2 * time.Second
+
+// listConsumerInfos drains the stream's consumer lister completely before returning, so a
+// mid-listing failure yields an error and no partial result. ok=false means unavailable.
+func (s *Server) listConsumerInfos(parent context.Context) ([]*jetstream.ConsumerInfo, bool) {
+	if s.nc == nil || s.nc.Status() != nats.CONNECTED || s.stream == nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(parent, consumerListTimeout)
+	defer cancel()
+	lister := s.stream.ListConsumers(ctx)
+	var infos []*jetstream.ConsumerInfo
+	for info := range lister.Info() {
+		infos = append(infos, info)
+	}
+	if err := lister.Err(); err != nil {
+		return nil, false
+	}
+	return infos, true
+}
+
+// writeConsumerMetrics emits durable-consumer lag gauges. When ok is false only the
+// up=0 line is written (never partial consumer lines).
+func writeConsumerMetrics(b *strings.Builder, infos []*jetstream.ConsumerInfo, ok bool) {
+	b.WriteString("# HELP nervebus_consumer_metrics_up Whether durable consumer lag was read (1=ok, 0=unavailable).\n")
+	b.WriteString("# TYPE nervebus_consumer_metrics_up gauge\n")
+	if !ok {
+		b.WriteString("nervebus_consumer_metrics_up 0\n")
+		return
+	}
+	b.WriteString("nervebus_consumer_metrics_up 1\n")
+	durable := make([]*jetstream.ConsumerInfo, 0, len(infos))
+	for _, info := range infos {
+		if info != nil && info.Config.Durable != "" {
+			durable = append(durable, info)
+		}
+	}
+	sort.Slice(durable, func(i, j int) bool { return durable[i].Config.Durable < durable[j].Config.Durable })
+	gauges := []struct {
+		name, help string
+		value      func(*jetstream.ConsumerInfo) uint64
+	}{
+		{"nervebus_consumer_pending", "Messages not yet delivered to the durable consumer.", func(i *jetstream.ConsumerInfo) uint64 { return i.NumPending }},
+		{"nervebus_consumer_ack_pending", "Delivered messages awaiting ack.", func(i *jetstream.ConsumerInfo) uint64 { return uint64(max(i.NumAckPending, 0)) }},
+		{"nervebus_consumer_redelivered", "Messages currently marked redelivered.", func(i *jetstream.ConsumerInfo) uint64 { return uint64(max(i.NumRedelivered, 0)) }},
+	}
+	for _, g := range gauges {
+		fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s gauge\n", g.name, g.help, g.name)
+		for _, info := range durable {
+			fmt.Fprintf(b, "%s{consumer=\"%s\"} %d\n",
+				g.name, escapePromLabel(info.Config.Durable), g.value(info))
+		}
+	}
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, _ *Principal) {
-	var agentsInfo, presInfo *jetstream.StreamInfo
-	var agentsOK, presOK bool
+	var agentsInfo *jetstream.StreamInfo
+	var agentsOK bool
 	if s.nc != nil && s.nc.Status() == nats.CONNECTED {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if s.stream != nil {
 			if info, err := s.stream.Info(ctx); err == nil {
 				agentsInfo, agentsOK = info, true
-			}
-		}
-		if ps := s.currentPresenceStream(); ps != nil {
-			if info, err := ps.Info(ctx); err == nil {
-				presInfo, presOK = info, true
 			}
 		}
 	}
@@ -316,7 +243,16 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, _ *Princi
 
 	var b strings.Builder
 	b.Grow(1024)
-	writeMetricsPayload(&b, m, s.nc, agentsInfo, agentsOK, presInfo, presOK)
+	writeMetricsPayload(&b, m, agentsInfo, agentsOK)
+	m.http.writeProm(&b)
+	writeAuthMetrics(&b, s.auth)
+	var dx *deliveryIndex
+	if s.hub != nil {
+		dx = s.hub.delivery
+	}
+	writeDeliveryMetrics(&b, dx)
+	infos, lagOK := s.listConsumerInfos(r.Context())
+	writeConsumerMetrics(&b, infos, lagOK)
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

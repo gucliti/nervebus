@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,10 +12,7 @@ import (
 	"time"
 )
 
-const (
-	maxTokenFileBytes     = 4096
-	defaultReloadCooldown = time.Second
-)
+const maxTokenFileBytes = 4096
 
 // AuthError is returned for HTTP 401/403 responses and wraps ErrAuthFailed.
 type AuthError struct {
@@ -55,7 +53,7 @@ func ReadTokenFile(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read token file: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
@@ -116,20 +114,6 @@ func NewFromTokenFlags(baseURL string, fs *flag.FlagSet, token, tokenFile string
 	return New(baseURL, staticTok, timeout), nil
 }
 
-func (c *Client) nowFn() time.Time {
-	if c.now != nil {
-		return c.now()
-	}
-	return time.Now()
-}
-
-func (c *Client) cooldown() time.Duration {
-	if c.reloadCooldown > 0 {
-		return c.reloadCooldown
-	}
-	return defaultReloadCooldown
-}
-
 func (c *Client) readTokenFn(path string) (string, error) {
 	if c.readToken != nil {
 		return c.readToken(path)
@@ -137,30 +121,47 @@ func (c *Client) readTokenFn(path string) (string, error) {
 	return ReadTokenFile(path)
 }
 
-func (c *Client) tryReloadToken(used string) (string, bool) {
+// ErrTokenReload marks a failed or partial token file read after a 401. The cached token is
+// kept, so the failure is transient: the next attempt reads the file again.
+var ErrTokenReload = errors.New("token file reload failed")
+
+// TokenReloadError carries the read or parse failure behind ErrTokenReload.
+type TokenReloadError struct{ Err error }
+
+func (e *TokenReloadError) Error() string { return "token file reload failed: " + e.Err.Error() }
+func (e *TokenReloadError) Unwrap() []error {
+	return []error{ErrTokenReload, e.Err}
+}
+
+// HasTokenFile reports whether the client re-reads a token file on 401.
+func (c *Client) HasTokenFile() bool { return c.tokenFile != "" }
+
+// reloadToken re-reads the token file after a 401 made with used. The file is the source of
+// truth at the moment of the 401, so there is no time-based suppression. Calls are serialized:
+// a caller that finds the cached token already replaced by another goroutine just uses it.
+// It returns a token to retry with, or "" when the file holds nothing new.
+func (c *Client) reloadToken(used string) (string, error) {
 	if c.tokenFile == "" {
-		return "", false
+		return "", nil
 	}
 	c.reloadMu.Lock()
 	defer c.reloadMu.Unlock()
-
 	if cur := c.Token(); cur != used && cur != "" {
-		return cur, true
+		return cur, nil
 	}
-	now := c.nowFn()
-	if !c.lastReloadAttempt.IsZero() && now.Sub(c.lastReloadAttempt) < c.cooldown() {
-		return "", false
-	}
-	c.lastReloadAttempt = now
-
 	next, err := c.readTokenFn(c.tokenFile)
-	if err != nil || next == "" || next == used {
-		return "", false
+	if err != nil {
+		return "", &TokenReloadError{Err: err}
+	}
+	if next == "" || next == used {
+		return "", nil
 	}
 	c.token.Store(next)
-	return next, true
+	return next, nil
 }
 
+// doWithAuthRetry sends the request; on 401 with a token file it reloads and retries once
+// with a freshly built request (same method, headers and replayable body).
 func (c *Client) doWithAuthRetry(
 	ctx context.Context,
 	httpCli *http.Client,
@@ -175,16 +176,23 @@ func (c *Client) doWithAuthRetry(
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
 		return resp, err
 	}
-	next, ok := c.tryReloadToken(used)
-	if !ok {
+	next, rerr := c.reloadToken(used)
+	if rerr != nil {
+		drainClose(resp)
+		return nil, rerr
+	}
+	if next == "" {
 		return resp, nil
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-
+	drainClose(resp)
 	retryReq, err := makeReq(next)
 	if err != nil {
 		return nil, err
 	}
 	return httpCli.Do(retryReq)
+}
+
+func drainClose(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
 }

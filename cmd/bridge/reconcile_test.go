@@ -21,6 +21,7 @@ func seedPendingDecision(t *testing.T, kv jetstream.KeyValue, id string) {
 	draft := bus.Envelope{
 		ID: id, TS: nowTS, Team: "team-a", ToTeam: "team-b", WS: "ws_a", From: "pi_a",
 		Kind: bus.KindArtifact, State: bus.StatePendingReview, Summary: "pending " + id,
+		Delivery: bus.DeliveryQueue,
 	}
 	draftRaw, _ := json.Marshal(draft)
 	if _, err := kv.Create(context.Background(), kvDraftPrefix+id, draftRaw); err != nil {
@@ -32,6 +33,7 @@ func seedPendingDecision(t *testing.T, kv jetstream.KeyValue, id string) {
 			ID: "evt_apv_" + id, TS: nowTS, DraftID: id, CorrID: id,
 			Team: "team-a", ToTeam: "team-b", WS: "ws_a", From: "pi_a",
 			Kind: bus.KindArtifact, ApprovedBy: "human_ops", Summary: "approved " + id,
+			Delivery: bus.DeliveryQueue,
 		},
 	}
 	decRaw, _ := json.Marshal(dec)
@@ -137,42 +139,48 @@ func TestOutboxAsyncShutdown(t *testing.T) {
 	}
 }
 
-// TestOutboxRetry verifies transient failure releases semaphore and retries cleanly after cooldown.
-func TestOutboxRetry(t *testing.T) {
-	t.Parallel()
-	srv := startOutboxTestServer(t, context.Background(), "retry")
-	t.Cleanup(srv.reviews.reconcileWG.Wait)
-	seedPendingDecision(t, srv.reviewKV, "d_retry_1")
-
-	var attempts atomic.Int32
-	srv.reviews.publishFn = func(pctx context.Context, js jetstream.JetStream, env *bus.Envelope) (string, *jetstream.PubAck, error) {
-		if attempts.Add(1) == 1 {
-			return "", nil, errors.New("transient publish error")
-		}
-		return bus.PublishEnvelope(pctx, js, env)
-	}
-
-	if _, _, err := srv.loadReviewFromKV(context.Background(), "d_retry_1"); err != nil {
+func assertTransientOutboxHeals(t *testing.T, suffix, draftID string, retryFn func(*Server)) {
+	t.Helper()
+	srv, attempts := setupTransientOutbox(t, suffix, draftID)
+	if _, _, err := srv.loadReviewFromKV(context.Background(), draftID); err != nil {
 		t.Fatalf("first read: %v", err)
 	}
 	srv.reviews.reconcileWG.Wait()
 	if attempts.Load() != 1 {
 		t.Fatalf("expected 1 failed attempt, got %d", attempts.Load())
 	}
-
-	// Expire the backoff window and re-read; semaphore was released and retry succeeds.
-	srv.reviews.reconcileMu.Lock()
-	srv.reviews.reconcileAt["d_retry_1"].lastAttempt = time.Now().Add(-outboxBackoffCap - time.Second)
-	srv.reviews.reconcileMu.Unlock()
-
-	if _, _, err := srv.loadReviewFromKV(context.Background(), "d_retry_1"); err != nil {
-		t.Fatalf("retry read: %v", err)
-	}
+	srv.reconcileDueRetries(context.Background(), time.Now())
 	srv.reviews.reconcileWG.Wait()
-	waitOutboxHealed(t, srv.reviewKV, "d_retry_1")
+	if attempts.Load() != 1 {
+		t.Fatalf("expected retry suppressed during backoff, got %d attempts", attempts.Load())
+	}
+	srv.reviews.reconcileMu.Lock()
+	srv.reviews.reconcileAt[draftID].lastAttempt = time.Now().Add(-outboxBackoffCap - time.Second)
+	srv.reviews.reconcileMu.Unlock()
+	retryFn(srv)
+	srv.reviews.reconcileWG.Wait()
+	waitOutboxHealed(t, srv.reviewKV, draftID)
 	if attempts.Load() != 2 {
 		t.Fatalf("expected 2 total attempts after retry, got %d", attempts.Load())
 	}
+}
+
+// TestOutboxRetry verifies transient failure releases the worker and retries cleanly after
+// cooldown via both review reads and reconcileDueRetries.
+func TestOutboxRetry(t *testing.T) {
+	t.Parallel()
+	t.Run("review_read", func(t *testing.T) {
+		assertTransientOutboxHeals(t, "retry", "d_retry_1", func(srv *Server) {
+			if _, _, err := srv.loadReviewFromKV(context.Background(), "d_retry_1"); err != nil {
+				t.Fatalf("retry read: %v", err)
+			}
+		})
+	})
+	t.Run("reconcile_due_retries", func(t *testing.T) {
+		assertTransientOutboxHeals(t, "retrydue", "d_due_1", func(srv *Server) {
+			srv.reconcileDueRetries(context.Background(), time.Now())
+		})
+	})
 }
 
 // TestOutboxStaleReplay verifies that a pending_publish decision older than the
@@ -187,6 +195,7 @@ func TestOutboxStaleReplay(t *testing.T) {
 	draft := bus.Envelope{
 		ID: "d_long_1", TS: oldTS, Team: "team-a", ToTeam: "team-b", WS: "ws_a", From: "pi_a",
 		Kind: bus.KindArtifact, State: bus.StatePendingReview, Summary: "pending long outage",
+		Delivery: bus.DeliveryQueue,
 	}
 	draftRaw, _ := json.Marshal(draft)
 	if _, err := srv.reviewKV.Create(context.Background(), kvDraftPrefix+"d_long_1", draftRaw); err != nil {
@@ -198,6 +207,7 @@ func TestOutboxStaleReplay(t *testing.T) {
 			ID: "evt_apv_d_long_1", TS: oldTS, DraftID: "d_long_1", CorrID: "d_long_1",
 			Team: "team-a", ToTeam: "team-b", WS: "ws_a", From: "pi_a",
 			Kind: bus.KindArtifact, ApprovedBy: "human_ops", Summary: "approved long outage",
+			Delivery: bus.DeliveryQueue,
 		},
 	}
 	decRaw, _ := json.Marshal(dec)
@@ -312,7 +322,7 @@ func TestApproveMarkFail(t *testing.T) {
 	ts, srv := newReplicaBridge(t, natsURL, "bridge-approve-markfail")
 
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok-frontend-agent",
-		`{"id":"evt_amf_1","corr_id":"amf_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Approve mark fail"}`, http.StatusAccepted)
+		`{"id":"evt_amf_1","corr_id":"amf_1","team":"frontend-squad","to_team":"platform-team","ws":"web_ui","from":"pi_fe","kind":"artifact","artifact_type":"spec","state":"pending_review","summary":"Approve mark fail","delivery":"queue"}`, http.StatusAccepted)
 
 	// Inject a KV mark failure AFTER the publish succeeds: approve must still return 202.
 	var markCalls atomic.Int32
@@ -406,7 +416,7 @@ func TestOutboxStaleSnapshot(t *testing.T) {
 			// Hand the reconcile a STALE snapshot (PendingPublish=true) while KV is no longer pending.
 			stale := reviewDecisionRecord{
 				Status: "approved", PendingPublish: true,
-				Event: bus.Envelope{ID: "evt_apv_d_stale_1", TS: time.Now().UTC().Format(time.RFC3339Nano), DraftID: "d_stale_1", CorrID: "d_stale_1", Team: "team-a", ToTeam: "team-b", WS: "ws_a", From: "pi_a", Kind: bus.KindArtifact, ApprovedBy: "human_ops", Summary: "stale"},
+				Event: bus.Envelope{ID: "evt_apv_d_stale_1", TS: time.Now().UTC().Format(time.RFC3339Nano), DraftID: "d_stale_1", CorrID: "d_stale_1", Team: "team-a", ToTeam: "team-b", WS: "ws_a", From: "pi_a", Kind: bus.KindArtifact, ApprovedBy: "human_ops", Summary: "stale", Delivery: bus.DeliveryQueue},
 			}
 			srv.reconcileOutboxDecision(context.Background(), "d_stale_1", &stale)
 			srv.reviews.reconcileWG.Wait()
@@ -427,27 +437,6 @@ func TestOutboxStaleSnapshot(t *testing.T) {
 				t.Fatal("expected reconcileAt to be cleaned up for a stale snapshot")
 			}
 		})
-	}
-}
-
-// TestOutboxCorruptDecision verifies that a corrupt (non-JSON) KV decision record makes
-// outboxClaimStillPending return a wrapped error (so the heal backs off via
-// recordOutboxFailure) instead of silently retrying the publish forever.
-func TestOutboxCorruptDecision(t *testing.T) {
-	t.Parallel()
-	srv := startOutboxTestServer(t, context.Background(), "corrupt")
-	t.Cleanup(srv.reviews.reconcileWG.Wait)
-	seedPendingDecision(t, srv.reviewKV, "d_corrupt_1")
-	if _, err := srv.reviewKV.Put(context.Background(), kvDecisionPrefix+"d_corrupt_1", []byte("{not-json")); err != nil {
-		t.Fatalf("put corrupt decision: %v", err)
-	}
-
-	pending, err := srv.outboxClaimStillPending(context.Background(), "d_corrupt_1")
-	if err == nil {
-		t.Fatal("expected a wrapped error for a corrupt decision record")
-	}
-	if pending {
-		t.Fatal("expected pending=false when the decision record is corrupt")
 	}
 }
 
@@ -480,7 +469,7 @@ func TestOutboxConfirmedGone(t *testing.T) {
 
 	stale := reviewDecisionRecord{
 		Status: "approved", PendingPublish: true,
-		Event: bus.Envelope{ID: "evt_apv_d_gone_1", TS: time.Now().UTC().Format(time.RFC3339Nano), DraftID: "d_gone_1", CorrID: "d_gone_1", Team: "team-a", ToTeam: "team-b", WS: "ws_a", From: "pi_a", Kind: bus.KindArtifact, ApprovedBy: "human_ops", Summary: "gone"},
+		Event: bus.Envelope{ID: "evt_apv_d_gone_1", TS: time.Now().UTC().Format(time.RFC3339Nano), DraftID: "d_gone_1", CorrID: "d_gone_1", Team: "team-a", ToTeam: "team-b", WS: "ws_a", From: "pi_a", Kind: bus.KindArtifact, ApprovedBy: "human_ops", Summary: "gone", Delivery: bus.DeliveryQueue},
 	}
 	srv.reconcileOutboxDecision(context.Background(), "d_gone_1", &stale)
 	srv.reviews.reconcileWG.Wait()
@@ -503,4 +492,48 @@ func TestOutboxConfirmedGone(t *testing.T) {
 	if stillTracked {
 		t.Fatal("expected reconcileAt to be cleaned up")
 	}
+}
+
+// TestOutboxMultiDraftDrain verifies a single loadAllReviewsFromKV scan drains ALL
+// pending_publish drafts sequentially (concurrency=1) without dropping the 2nd..Nth.
+func TestOutboxMultiDraftDrain(t *testing.T) {
+	t.Parallel()
+	srv := startOutboxTestServer(t, context.Background(), "multidrain")
+	t.Cleanup(srv.reviews.reconcileWG.Wait)
+	for _, id := range []string{"d_multi_1", "d_multi_2", "d_multi_3"} {
+		seedPendingDecision(t, srv.reviewKV, id)
+	}
+	var active, peak atomic.Int32
+	srv.reviews.publishFn = func(pctx context.Context, js jetstream.JetStream, env *bus.Envelope) (string, *jetstream.PubAck, error) {
+		if n := active.Add(1); n > peak.Load() {
+			peak.Store(n)
+		}
+		defer active.Add(-1)
+		return bus.PublishEnvelope(pctx, js, env)
+	}
+	if _, err := srv.loadAllReviewsFromKV(context.Background()); err != nil {
+		t.Fatalf("loadAllReviewsFromKV: %v", err)
+	}
+	srv.reviews.reconcileWG.Wait()
+	for _, id := range []string{"d_multi_1", "d_multi_2", "d_multi_3"} {
+		waitOutboxHealed(t, srv.reviewKV, id)
+	}
+	if peak.Load() != 1 {
+		t.Fatalf("expected serialized drain peak=1, got %d", peak.Load())
+	}
+}
+
+func setupTransientOutbox(t *testing.T, suffix, draftID string) (*Server, *atomic.Int32) {
+	t.Helper()
+	srv := startOutboxTestServer(t, context.Background(), suffix)
+	t.Cleanup(srv.reviews.reconcileWG.Wait)
+	seedPendingDecision(t, srv.reviewKV, draftID)
+	var attempts atomic.Int32
+	srv.reviews.publishFn = func(pctx context.Context, js jetstream.JetStream, env *bus.Envelope) (string, *jetstream.PubAck, error) {
+		if attempts.Add(1) == 1 {
+			return "", nil, errors.New("transient publish error")
+		}
+		return bus.PublishEnvelope(pctx, js, env)
+	}
+	return srv, &attempts
 }

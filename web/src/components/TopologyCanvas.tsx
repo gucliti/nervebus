@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   applyNodeChanges,
   Background,
@@ -24,13 +24,13 @@ import { AgentState, BusState, EdgeFilter, ViewMode } from '../types';
 import { edgeFilterKey, TraceHighlight } from '../filters';
 import {
   AgentNodeData,
-  buildGlobalGraph,
-  buildWorkspaceGraph,
+  buildViewGraph,
   GraphBuildOpts,
   PositionLookup,
   WorkspaceNodeData,
 } from '../graphBuilder';
 import { BidirectionalEdge, BidirectionalEdgeData } from './BidirectionalEdge';
+import { GraphStore } from '../graphStore';
 
 const STATE_STYLES: Record<
   AgentState,
@@ -212,6 +212,8 @@ function loadSavedPositions(): Record<string, XYPosition> {
 
 interface Props {
   busState: BusState;
+  /** BoardStore commit version; forces memo/effect invalidation for in-place maps. */
+  version?: number;
   view: ViewMode;
   nowMs: number;
   hideOffline: boolean;
@@ -223,18 +225,30 @@ interface Props {
   onSelectEdge: (filter: EdgeFilter) => void;
 }
 
-export const TopologyCanvas: React.FC<Props> = ({
-  busState,
-  view,
-  nowMs,
-  hideOffline,
-  teamFocus,
-  selectedEdge,
-  traceHighlight,
-  onSelectWorkspace,
-  onSelectAgent,
-  onSelectEdge,
-}) => {
+interface TopologyBuildOpts extends GraphBuildOpts {
+  view: ViewMode;
+}
+
+// useGraphSnapshot feeds board state into the GraphStore and returns its latest snapshot.
+// Selection is applied immediately; the builder itself is coalesced to <=10Hz.
+function useGraphSnapshot(buildOpts: TopologyBuildOpts, version: number | undefined) {
+  const storeRef = useRef<GraphStore<TopologyBuildOpts> | null>(null);
+  if (!storeRef.current) {
+    const store = new GraphStore<TopologyBuildOpts>((opts) => buildViewGraph(opts.view, opts), 100);
+    store.update(buildOpts);
+    storeRef.current = store;
+  }
+  const graphStore = storeRef.current;
+  const graph = useSyncExternalStore(graphStore.subscribe, graphStore.getSnapshot);
+  useEffect(() => {
+    graphStore.setSelection(buildOpts.selectedEdgeId);
+    graphStore.update(buildOpts);
+  }, [version, graphStore, buildOpts]);
+  return graph;
+}
+
+export const TopologyCanvas: React.FC<Props> = (props) => {
+  const { busState, version, view, nowMs, hideOffline, teamFocus, selectedEdge, traceHighlight, onSelectWorkspace, onSelectAgent, onSelectEdge } = props;
   const savedPositionsRef = useRef<Record<string, XYPosition>>(loadSavedPositions());
   const viewKey = view.level === 'global' ? 'global' : `ws:${view.ws}`;
   const selectedEdgeId = edgeFilterKey(selectedEdge);
@@ -244,8 +258,8 @@ export const TopologyCanvas: React.FC<Props> = ({
     [viewKey],
   );
 
-  const { desiredNodes, edges } = useMemo(() => {
-    const opts: GraphBuildOpts = {
+  const buildOpts = useMemo<TopologyBuildOpts>(
+    () => ({
       busState,
       nowMs,
       hideOffline,
@@ -255,17 +269,19 @@ export const TopologyCanvas: React.FC<Props> = ({
       onSelectEdge,
       selectedEdgeId,
       traceHL: traceHighlight,
-    };
-    return view.level === 'global' ? buildGlobalGraph(opts) : buildWorkspaceGraph(view.ws!, opts);
-  }, [busState, view, nowMs, hideOffline, teamFocus, getInitialPosition, onSelectWorkspace, onSelectEdge, selectedEdgeId, traceHighlight]);
+      view,
+    }),
+    [busState, nowMs, hideOffline, teamFocus, getInitialPosition, onSelectWorkspace, onSelectEdge, selectedEdgeId, traceHighlight, view],
+  );
+  const graph = useGraphSnapshot(buildOpts, version);
 
   return (
     <CanvasView
       key={viewKey}
       viewKey={viewKey}
       viewLevel={view.level}
-      desiredNodes={desiredNodes}
-      edges={edges}
+      desiredNodes={graph.nodes}
+      edges={graph.edges}
       savedPositionsRef={savedPositionsRef}
       onSelectWorkspace={onSelectWorkspace}
       onSelectAgent={onSelectAgent}
@@ -295,6 +311,34 @@ const AutoFitOnPopulate: React.FC<{ nodeCount: number }> = ({ nodeCount }) => {
   return null;
 };
 
+// mergeDesiredNodes keeps each existing node's live state (position, drag) and takes the
+// builder's type, data and style.
+function mergeDesiredNodes(prev: Node[], desiredNodes: Node[]): Node[] {
+  const prevById = new Map(prev.map((n) => [n.id, n]));
+  return desiredNodes.map((desired) => {
+    const existing = prevById.get(desired.id);
+    return existing ? { ...existing, type: desired.type, data: desired.data, style: desired.style } : desired;
+  });
+}
+
+// persistPositionChanges records dragged node positions and saves them when any changed.
+function persistPositionChanges(saved: Record<string, XYPosition>, viewKey: string, changes: NodeChange[]): void {
+  let persisted = false;
+  for (const ch of changes) {
+    if (ch.type === 'position' && ch.position) {
+      saved[`${viewKey}::${ch.id}`] = ch.position;
+      persisted = true;
+    }
+  }
+  if (!persisted) return;
+  try {
+    window.localStorage.setItem(POSITIONS_STORAGE_KEY, JSON.stringify(saved));
+  } catch (err) {
+    // Storage may be full or blocked; positions stay in memory for this session.
+    console.warn('msgbus: failed to persist node positions', err);
+  }
+}
+
 const CanvasView: React.FC<CanvasViewProps> = ({
   viewKey,
   viewLevel,
@@ -307,32 +351,13 @@ const CanvasView: React.FC<CanvasViewProps> = ({
   const [nodes, setNodes] = useState<Node[]>(() => desiredNodes);
 
   useEffect(() => {
-    setNodes((prev) => {
-      const prevById = new Map(prev.map((n) => [n.id, n]));
-      return desiredNodes.map((desired) => {
-        const existing = prevById.get(desired.id);
-        return existing ? { ...existing, type: desired.type, data: desired.data, style: desired.style } : desired;
-      });
-    });
+    setNodes((prev) => mergeDesiredNodes(prev, desiredNodes));
   }, [desiredNodes]);
 
   const onNodesChange = useCallback(
     (changes: NodeChange[]) => {
       setNodes((prev) => applyNodeChanges(changes, prev));
-      let persisted = false;
-      for (const ch of changes) {
-        if (ch.type === 'position' && ch.position) {
-          savedPositionsRef.current[`${viewKey}::${ch.id}`] = ch.position;
-          persisted = true;
-        }
-      }
-      if (persisted) {
-        try {
-          window.localStorage.setItem(POSITIONS_STORAGE_KEY, JSON.stringify(savedPositionsRef.current));
-        } catch {
-          // Ignore storage quota errors
-        }
-      }
+      persistPositionChanges(savedPositionsRef.current, viewKey, changes);
     },
     [viewKey, savedPositionsRef],
   );

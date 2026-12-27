@@ -1,14 +1,14 @@
 [
   {
     "token": "tok-frontend-agent",
-    "name": "frontend-agent",
+    "name": "pi_fe",
     "team": "frontend-squad",
     "allowed_workspaces": ["web_ui"],
     "role": "agent"
   },
   {
     "token": "tok-platform-agent",
-    "name": "platform-agent",
+    "name": "pi_api",
     "team": "platform-team",
     "allowed_workspaces": ["core_api"],
     "role": "agent"

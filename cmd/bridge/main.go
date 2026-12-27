@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,18 +29,17 @@ import (
 var version = "dev"
 
 type presenceState struct {
-	mu       sync.RWMutex
-	stream   jetstream.Stream
-	cacheTTL time.Duration
-	cache    genCache[[]api.PresenceEntry]
+	leases     *presenceLeaseRegistry
+	leasesOnce sync.Once
 }
 
 type reviewState struct {
 	cache         genCache[map[string]*api.ReviewItem]
 	reconcileMu   sync.Mutex
 	reconcileAt   map[string]*outboxBackoff
-	reconcileOnce sync.Once
-	reconcileSem  chan struct{}
+	outboxPending map[string]outboxEntry
+	outboxRetry   map[string]outboxEntry
+	outboxRunning bool
 	reconcileWG   sync.WaitGroup
 	publishFn     func(context.Context, jetstream.JetStream, *bus.Envelope) (string, *jetstream.PubAck, error)
 	markFn        func(context.Context, string, string, bus.Envelope) error
@@ -51,13 +50,6 @@ type reviewState struct {
 	// expired (singleflight): one scan serves all waiters.
 	reviewMu     sync.Mutex
 	reviewFlight *reviewsFlight
-}
-
-type inboxState struct {
-	ackWait              time.Duration
-	maxConsumersPerOwner int
-	consumerInactiveTTL  time.Duration
-	createMu             sync.Mutex
 }
 
 type Server struct {
@@ -71,30 +63,19 @@ type Server struct {
 
 	presence presenceState
 	reviews  reviewState
-	inbox    inboxState
-	webUI    http.Handler
+	hops     hopIndex
+	sse      sseState
 
-	reconnectMu    sync.Mutex
-	reconnectWired bool
-	onReconnect    []func()
-}
+	bodySlots keyedLimiter // in-flight POST body reads per principal
+	webUI     http.Handler
+	hub       *hub
 
-// registerReconnect installs a single NATS reconnect callback on first use and appends fn.
-func (s *Server) registerReconnect(fn func()) {
-	if s.nc == nil || fn == nil {
-		return
-	}
-	s.reconnectMu.Lock()
-	first := !s.reconnectWired
-	s.reconnectWired = true
-	s.onReconnect = append(s.onReconnect, fn)
-	s.reconnectMu.Unlock()
+	admin adminState // KV-backed control plane (nil kv in file mode)
 
-	if first {
-		s.nc.SetReconnectHandler(func(_ *nats.Conn) {
-			s.dispatchReconnect()
-		})
-	}
+	authSessions authSessions // live hub and SSE connections, ended by an auth reload
+
+	reconnectMu sync.Mutex
+	onReconnect []func()
 }
 
 func (s *Server) dispatchReconnect() {
@@ -111,38 +92,75 @@ func main() {
 		addr                 = flag.String("addr", envOrDefault("BRIDGE_ADDR", "127.0.0.1:8081"), "HTTP listen address")
 		natsURL              = flag.String("nats", envOrDefault("NATS_URL", "nats://127.0.0.1:4222"), "NATS server URL")
 		authFile             = flag.String("auth-file", os.Getenv("BRIDGE_AUTH_FILE"), "Optional JSON file mapping Bearer tokens to teams/roles")
+		authDir              = flag.String("auth-dir", os.Getenv("BRIDGE_AUTH_DIR"), "Optional directory whose *.json files are merged with -auth-file (one all-or-nothing batch)")
+		authSourceMode       = flag.String("auth-source", envOrDefault("BRIDGE_AUTH_SOURCE", authSourceFile), "Where principals live: file (-auth-file/-auth-dir, default) or kv (shared JetStream KV with the admin API; the files only seed an empty KV)")
+		enrollTTL            = flag.Duration("enroll-ttl", defaultEnrollTTL, "Default lifetime of a one-time enrollment code (max 24h)")
+		authReload           = flag.Duration("auth-reload-interval", defaultAuthReloadInterval, "How often to poll the auth sources for changes (0 = reload on SIGHUP only)")
 		noAuth               = flag.Bool("no-auth", false, "Explicitly disable token authentication (default when -auth-file is empty)")
 		corsOrigins          = flag.String("cors-origins", envOrDefault("BRIDGE_CORS_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173"), "Comma-separated CORS allowed origins")
-		ackWait              = flag.Duration("inbox-ack-wait", inboxAckWait, "JetStream AckWait for durable inbox consumers")
-		maxConsumersPerOwner = flag.Int("max-consumers-per-owner", defaultMaxConsumersPerOwner, "Max durable inbox consumers per team or workspace (0 = unlimited)")
-		consumerInactiveTTL  = flag.Duration("consumer-inactive-ttl", defaultConsumerInactiveTTL, "InactiveThreshold for newly created durable consumers (0 = none)")
-		presenceCacheTTL     = flag.Duration("presence-cache-ttl", defaultPresenceCacheTTL, "TTL for /api/presence snapshot cache")
 		webDir               = flag.String("web-dir", os.Getenv("BRIDGE_WEB_DIR"), "Optional directory containing built web UI static assets")
+		maxSSEPerPrincipal   = flag.Int("max-sse-per-principal", defaultMaxSSEPerPrincipal, "Max concurrent /api/stream connections per principal (0 = unlimited)")
+		hubLedger            = flag.String("hub-ledger", "", "Hub queue ownership ledger path (required)")
+		hubCheckpoint        = flag.String("hub-checkpoint", "", "Hub direct/broadcast checkpoint path (default: ledger+'.ckpt')")
+		hubAckWait           = flag.Duration("hub-ackwait", 5*time.Second, "Hub JetStream consumer AckWait")
+		hubQCap              = flag.Int("hub-qcap", 4096, "Per-agent hub send queue")
+		hubSndBuf            = flag.Int("hub-sndbuf", 0, "Hub TCP write buffer (0 = OS default)")
+		hubGoneTimeout       = flag.Duration("hub-gonetimeout", 30*time.Second, "Hub queue reroute timeout after leave/gone")
+		hubDurable           = flag.String("hub-durable", "hub", "Hub durable consumer name")
+		hubGroupWindow       = flag.Duration("hub-group-window", 1500*time.Microsecond, "Hub queue ledger group-commit window")
+		hubFetchMaxWait      = flag.Duration("hub-fetchmax", 50*time.Millisecond, "Hub JetStream fetch max wait")
+		hubTeamMax           = flag.Int("hub-team-max", 50, "Hub per-team agent cap (mixed legacy+hub leases)")
+		hubBroadcastRate     = flag.Float64("hub-broadcast-rate", 10, "Hub per-team broadcast rate limit per second")
+		logFormat            = flag.String("log-format", logFormatText, "Log format on stderr: text or json")
+		logLevel             = flag.String("log-level", "info", "Minimum log level: debug, info, warn or error")
 		showVersion          = flag.Bool("version", false, "Print bus-bridge version and exit")
 		healthcheck          = flag.Bool("healthcheck", false, "Probe local /healthz endpoint and exit 0 when healthy")
 	)
 	flag.Parse()
 
+	logger, lerr := buildProcessLogger(os.Stderr, *logFormat, *logLevel)
+	if lerr != nil {
+		fmt.Fprintln(os.Stderr, "bus-bridge:", lerr)
+		os.Exit(2)
+	}
+	setBridgeLogger(logger)
+
 	if runEarlyBridgeCmd(*showVersion, *healthcheck, *addr) {
 		return
+	}
+
+	ledgerPath := strings.TrimSpace(*hubLedger)
+	if ledgerPath == "" {
+		fatal("-hub-ledger is required", nil)
 	}
 
 	webHandler, closeWeb := openBridgeWebHandler(*webDir)
 	defer closeWeb()
 
 	allowedOrigins := parseCORSOrigins(*corsOrigins)
-	auth := loadBridgeAuth(*authFile, *noAuth)
+	authSrc := authSource{file: *authFile, dir: *authDir}
+	auth := loadBridgeAuth(authSrc, *noAuth, *addr, *authSourceMode)
+	kvMode := *authSourceMode == authSourceKV
 
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if auth.Enabled() && *authFile != "" {
-		startAuthReloadListener(rootCtx, auth, *authFile)
+	// The listener starts before the server exists so an early SIGHUP never kills the
+	// process; there are no sessions to end until live is set.
+	var live atomic.Pointer[Server]
+	reloadLive := func() kicks {
+		if s := live.Load(); s != nil {
+			return s.applyAuthReload()
+		}
+		return kicks{}
+	}
+	if auth.Enabled() && !kvMode {
+		startAuthReloader(rootCtx, auth, authSrc, *authReload, reloadLive)
 	}
 
 	ln, nc, js, stream, err := connectWithPrebind(rootCtx, *addr, *natsURL, bus.ConnectAndEnsureStream)
 	if err != nil {
-		log.Fatal(err)
+		fatal("connect", err)
 	}
 	defer func() {
 		_ = ln.Close()
@@ -151,19 +169,20 @@ func main() {
 		}
 	}()
 
-	presenceStream, err := bus.EnsurePresenceStream(rootCtx, js)
-	if err != nil {
-		log.Fatalf("ensure presence stream: %v", err)
-	}
-
 	reviewKV, err := bus.EnsureReviewKV(rootCtx, js)
 	if err != nil {
-		log.Fatalf("ensure review kv: %v", err)
+		fatal("ensure review kv", err)
 	}
 
-	metrics := initBridgeMetrics(rootCtx, nc)
+	kvAdmin, err := kvAuthWhenEnabled(kvMode, rootCtx, js, auth, authSrc, reloadLive)
+	if err != nil {
+		fatal("auth kv", err)
+	}
+
+	metrics := newBridgeMetrics()
 
 	srv := &Server{
+		admin:       adminState{kv: kvAdmin, defaultTTL: *enrollTTL},
 		nc:          nc,
 		js:          js,
 		stream:      stream,
@@ -172,32 +191,47 @@ func main() {
 		shutdownCtx: rootCtx,
 		metrics:     metrics,
 		presence: presenceState{
-			stream:   presenceStream,
-			cacheTTL: *presenceCacheTTL,
+			leases: newPresenceLeaseRegistry(time.Now),
 		},
-		inbox: inboxState{
-			ackWait:              *ackWait,
-			maxConsumersPerOwner: *maxConsumersPerOwner,
-			consumerInactiveTTL:  *consumerInactiveTTL,
-		},
+		sse:   sseState{maxPerPrincipal: mustSSECap(*maxSSEPerPrincipal)},
 		webUI: webHandler,
 	}
-	srv.registerPresenceReconnect(rootCtx)
-	if _, err := srv.loadAllReviewsFromKV(rootCtx); err != nil {
-		log.Printf("bridge: startup review outbox reconcile failed: %v", err)
-	}
+	srv.startOutboxRetryLoop(rootCtx, outboxRetryInterval)
+	srv.warmHopIndex(rootCtx)
+	srv.startSSEShared(rootCtx)
 
-	httpSrv := &http.Server{
-		Addr:              *addr,
-		Handler:           srv.newHandler(allowedOrigins),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		WriteTimeout:      0, // Disabled for long-lived SSE connections (ADR-0003).
+	cpPath := *hubCheckpoint
+	if cpPath == "" {
+		cpPath = ledgerPath + ".ckpt"
 	}
+	h, err := newHub(srv, hubConfig{
+		ledgerPath: ledgerPath, checkpointPath: cpPath, qcap: *hubQCap, sndBuf: *hubSndBuf,
+		ackWait: *hubAckWait, goneTimeout: *hubGoneTimeout, durable: *hubDurable, groupWindow: *hubGroupWindow,
+		fetchMaxWait: *hubFetchMaxWait, teamCap: *hubTeamMax, broadcastRate: *hubBroadcastRate,
+	})
+	if err != nil {
+		fatal("hub", err)
+	}
+	srv.hub = h
+	live.Store(srv)
+	// Heal crashed decision claims only now: the hop index is warm and the hub's broadcast
+	// limiter is wired, so healed publishes pass the same gates as live ones.
+	if n, err := srv.sweepDecisionOutbox(rootCtx); err != nil {
+		bridgeLog().Warn("reviews.startup_sweep_failed", errAttr(err))
+	} else if n > 0 {
+		bridgeLog().Info("reviews.startup_sweep_queued", "decisions", n)
+	}
+	defer func() {
+		if cerr := h.Close(); cerr != nil {
+			bridgeLog().Warn("hub.close_failed", errAttr(cerr))
+		}
+	}()
+
+	httpSrv := newHTTPServer(*addr, srv.newHandler(allowedOrigins))
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("bus-bridge listening on http://%s (nats=%s)", ln.Addr().String(), bus.RedactURL(*natsURL))
+		bridgeLog().Info("bridge.listening", "addr", ln.Addr().String(), "nats", bus.RedactURL(*natsURL))
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -207,17 +241,32 @@ func main() {
 	select {
 	case err := <-errCh:
 		if err != nil {
-			log.Fatalf("http server error: %v", err)
+			fatal("http server", err)
 		}
 	case <-rootCtx.Done():
-		log.Printf("shutting down bus-bridge...")
+		bridgeLog().Info("bridge.shutdown")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("http shutdown error: %v", err)
+			bridgeLog().Warn("bridge.shutdown_failed", errAttr(err))
 		}
 		srv.reviews.reconcileWG.Wait()
 	}
+}
+
+// rejectServerAssignedFields rejects client-supplied server-stamped fields
+// (received_at and review withdrawal metadata, which only DELETE /api/reviews/{draftId} sets).
+func rejectServerAssignedFields(body []byte) error {
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &rawFields); err != nil {
+		return nil
+	}
+	for _, field := range []string{"received_at", "withdrawn_by", "withdrawn_at"} {
+		if _, present := rawFields[field]; present {
+			return fmt.Errorf("%s is server-assigned", field)
+		}
+	}
+	return nil
 }
 
 func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request, principal *Principal) {
@@ -226,6 +275,11 @@ func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request, princip
 		return
 	}
 
+	release, ok := s.acquireBody(w, principal)
+	if !ok {
+		return
+	}
+	defer release()
 	r.Body = http.MaxBytesReader(w, r.Body, bus.MaxMsgSize)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -238,12 +292,9 @@ func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request, princip
 		return
 	}
 
-	var rawFields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &rawFields); err == nil {
-		if _, present := rawFields["received_at"]; present {
-			writeJSONError(w, http.StatusBadRequest, "received_at is server-assigned")
-			return
-		}
+	if err := rejectServerAssignedFields(body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	var env bus.Envelope
@@ -257,6 +308,8 @@ func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request, princip
 		return
 	}
 
+	// A missing schema_version means the current one; an explicit older one fails Validate.
+	env.FillDefaults(time.Now())
 	if err := env.Validate(); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -264,7 +317,7 @@ func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request, princip
 
 	subj, ack, err := s.routeAndPublishEvent(r.Context(), &env)
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("publish failed: %v", err))
+		writePublishError(w, err)
 		return
 	}
 
@@ -274,6 +327,39 @@ func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request, princip
 		Seq:       ack.Sequence,
 		Duplicate: ack.Duplicate,
 	})
+}
+
+// writePublishError maps a publish failure to the HTTP status the client should see.
+// Deterministic rejections (id conflict, exhausted hop budget, stale presence lease)
+// are permanent: replaying the same envelope can never succeed, so they are 4xx rather
+// than a retryable 503.
+func writePublishError(w http.ResponseWriter, err error) {
+	var conflict *idConflictError
+	if errors.As(err, &conflict) {
+		writeJSONError(w, http.StatusConflict, conflict.Error())
+		return
+	}
+	var hopErr *hopLimitError
+	if errors.As(err, &hopErr) {
+		writeJSONError(w, http.StatusBadRequest, hopErr.Error())
+		return
+	}
+	var staleErr *staleLeaseError
+	if errors.As(err, &staleErr) {
+		writeJSONError(w, http.StatusBadRequest, staleErr.Error())
+		return
+	}
+	var rateErr *broadcastRateError
+	if errors.As(err, &rateErr) {
+		writeJSONError(w, http.StatusTooManyRequests, rateErr.Error())
+		return
+	}
+	var hbCapErr *heartbeatTeamCapError
+	if errors.As(err, &hbCapErr) {
+		writeJSONError(w, http.StatusBadRequest, hbCapErr.Error())
+		return
+	}
+	writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("publish failed: %v", err))
 }
 
 func logPresenceEvent(env *bus.Envelope, seq uint64, duplicate bool) {
@@ -287,7 +373,7 @@ func logPresenceEvent(env *bus.Envelope, seq uint64, duplicate bool) {
 	case bus.EventTypeHeartbeat:
 		return
 	case "":
-		// Legacy summary fallback for older clients during migration (ADR-0014 S1.3a).
+		// Legacy summary fallback for older clients during migration.
 		switch env.State {
 		case bus.StateIdle:
 			if strings.Contains(env.Summary, "reconnected") {
@@ -306,9 +392,8 @@ func logPresenceEvent(env *bus.Envelope, seq uint64, duplicate bool) {
 	if action == "" {
 		return
 	}
-	// Structured fields only — never log raw untrusted env.Summary (ADR-0014 S1.4).
-	log.Printf("bridge: agent %s team=%s ws=%s agent=%s state=%s seq=%d",
-		action, env.Team, env.WS, env.From, env.State, seq)
+	// Structured fields only — never log raw untrusted env.Summary.
+	bridgeLog().Info("presence.agent", "action", action, "team", env.Team, "ws", env.WS, "agent", env.From, "state", env.State, "seq", seq)
 }
 
 func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request, principal *Principal) {
@@ -327,9 +412,12 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request, principal 
 		AllowedTeams:      principal.AllowedTeams,
 		AllowedWorkspaces: allowedWS,
 		DefaultWS:         principal.DefaultWorkspace(),
+		AuthSource:        s.auth.Source(),
 	}
-	if s.currentPresenceStream() != nil {
-		resp.Capabilities = []string{"presence_v1"}
+	resp.Capabilities = []string{"presence_v1"}
+	if s.auth.Enabled() {
+		// Hub streams bind to a token identity; a no-auth bridge is Board/producer only.
+		resp.Capabilities = append(resp.Capabilities, "hub_v2", "delivery_v1")
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -339,6 +427,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		OK:              false,
 		BridgeVersion:   version,
 		ProtocolVersion: bus.ProtocolVersion,
+		AuthSource:      s.auth.Source(),
 	}
 	if s.nc.Status() != nats.CONNECTED {
 		base.NATS = s.nc.Status().String()
@@ -359,16 +448,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	base.Stream = info.Config.Name
 	base.Msgs = &msgs
 	base.LastSeq = &lastSeq
-	if hasPres, status := s.checkPresenceHealth(ctx); hasPres {
-		if status != "ok" {
-			base.OK = false
-			base.PresenceStream = status
-			writeJSON(w, http.StatusServiceUnavailable, base)
-			return
-		}
-		base.PresenceStream = "ok"
-		base.Capabilities = []string{"presence_v1"}
-	}
+	base.Capabilities = []string{"presence_v1"}
 	if s.reviewKV != nil {
 		if _, err := s.reviewKV.Status(ctx); err != nil {
 			base.OK = false
@@ -407,12 +487,15 @@ func corsMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 	allowAll := slices.Contains(allowedOrigins, "*")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
+		if !allowAll {
+			// The response differs by Origin even when this origin is refused, so caches must key on it.
+			w.Header().Add("Vary", "Origin")
+		}
 		if origin != "" {
 			if allowAll {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
 			} else if slices.Contains(allowedOrigins, origin) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
 			}
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
@@ -425,10 +508,44 @@ func corsMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 	})
 }
 
+// bridgeReadTimeout bounds reading a whole request (headers + body), stopping slow-body
+// holders. Idle SSE streams are unaffected (no body to read).
+const bridgeReadTimeout = 15 * time.Second
+
+func newHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       bridgeReadTimeout,
+		IdleTimeout:       60 * time.Second,
+		WriteTimeout:      0, // Disabled for long-lived SSE connections.
+	}
+}
+
+// writeJSON serializes v before touching the response, so an encoding failure becomes a
+// real 500 instead of a 200 with an empty body.
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		bridgeLog().Warn("http.encode_failed", "status", status, errAttr(err))
+		status, body = http.StatusInternalServerError, []byte(`{"error":"internal encoding error"}`)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(append(body, '\n'))
+}
+
+// sanitizeEnvelopeForEgress replaces an invalid or too-deep payload with a marker. It clones
+// the envelope when it changes anything, so shared/cached envelopes are never mutated.
+func sanitizeEnvelopeForEgress(env *bus.Envelope) *bus.Envelope {
+	payload, changed := bus.SanitizePayloadForEgress(env.Payload)
+	if !changed {
+		return env
+	}
+	cp := *env
+	cp.Payload = payload
+	return &cp
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
@@ -442,42 +559,37 @@ func envOrDefault(key, def string) string {
 	return def
 }
 
-func startAuthReloadListener(ctx context.Context, auth *AuthStore, authFile string) {
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGHUP)
-	go func() {
-		defer signal.Stop(ch)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ch:
-				if err := auth.Reload(authFile); err != nil {
-					log.Printf("bridge: auth reload failed (keeping last-known-good): %v", err)
-				} else {
-					log.Printf("bridge: auth file reloaded (%s)", authFile)
-				}
-			}
+// loadBridgeAuth builds the auth store, or a disabled one for --no-auth. A bridge without
+// tokens is only acceptable on a loopback address.
+func loadBridgeAuth(src authSource, noAuth bool, addr, mode string) *AuthStore {
+	switch mode {
+	case authSourceFile:
+	case authSourceKV:
+		if noAuth {
+			fatal("-auth-source=kv cannot be combined with -no-auth", nil)
 		}
-	}()
-}
-
-func loadBridgeAuth(authFile string, noAuth bool) *AuthStore {
-	if authFile == "" || noAuth {
-		log.Printf("bridge: running in local --no-auth mode")
+		return newAuthStore(map[string]Principal{}) // filled from the KV once NATS is up
+	default:
+		fatal(fmt.Sprintf("-auth-source must be %q or %q, got %q", authSourceFile, authSourceKV, mode), nil)
+	}
+	if src.empty() || noAuth {
+		if err := checkNoAuthBind(addr); err != nil {
+			fatal("no-auth bind", err)
+		}
+		bridgeLog().Warn("auth.disabled", "mode", "no_auth", "note", "local Board/producer only; non-production, /hub/* requires token auth")
 		return NewDisabledAuth()
 	}
-	auth, err := LoadAuthFile(authFile)
+	auth, err := LoadAuthSources(src)
 	if err != nil {
-		log.Fatalf("load auth file: %v", err)
+		fatal("load auth", err)
 	}
-	log.Printf("bridge: token authentication enabled (%s)", authFile)
+	bridgeLog().Info("auth.enabled", "source", authSourceFile, "path", src.String(), "tokens", auth.tokenCount())
 	return auth
 }
 
 func mustRunHealthcheck(addr string) {
 	if err := runHealthcheck(addr); err != nil {
-		log.Fatalf("healthcheck failed: %v", err)
+		fatal("healthcheck", err)
 	}
 }
 
@@ -506,7 +618,7 @@ func runHealthcheck(addr string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}

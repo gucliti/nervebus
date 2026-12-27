@@ -117,9 +117,6 @@ func TestTokenReloadAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWithTokenFile: %v", err)
 	}
-	now := time.Now()
-	cli.now = func() time.Time { return now }
-	cli.reloadCooldown = time.Second
 	cli.readToken = func(path string) (string, error) {
 		reads.Add(1)
 		return ReadTokenFile(path)
@@ -136,15 +133,14 @@ func TestTokenReloadAuth(t *testing.T) {
 		t.Fatalf("unchanged file must not retry: calls=%d reads=%d", len(seenAuths), reads.Load())
 	}
 
-	// Within cooldown, another 401 does NOT read disk again.
-	_ = os.WriteFile(tokPath, []byte("new_tok"), 0o600)
+	// An unchanged file is checked again on every 401, with no second request.
 	_, err = cli.PublishEvent(context.Background(), env)
-	if !errors.Is(err, ErrAuthFailed) || reads.Load() != 1 {
-		t.Fatalf("cooldown must suppress disk read: err=%v reads=%d", err, reads.Load())
+	if !errors.Is(err, ErrAuthFailed) || reads.Load() != 2 || len(seenAuths) != 2 {
+		t.Fatalf("each 401 must check the file once and send no retry: err=%v reads=%d calls=%d", err, reads.Load(), len(seenAuths))
 	}
 
-	// Past cooldown, concurrent 401s perform only 1 disk read and replay exact POST body.
-	now = now.Add(2 * time.Second)
+	// Rotation is picked up at once; concurrent 401s perform only 1 disk read and replay the exact POST body.
+	_ = os.WriteFile(tokPath, []byte("new_tok"), 0o600)
 	seenAuths, seenBody = nil, nil
 	var wg sync.WaitGroup
 	for range 4 {
@@ -157,8 +153,8 @@ func TestTokenReloadAuth(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if reads.Load() != 2 {
-		t.Fatalf("expected single concurrent reload (total reads=2), got %d", reads.Load())
+	if reads.Load() != 3 {
+		t.Fatalf("expected single concurrent reload (total reads=3), got %d", reads.Load())
 	}
 	if cli.Token() != "new_tok" {
 		t.Fatalf("expected rotated token new_tok, got %q", cli.Token())
@@ -173,14 +169,13 @@ func TestTokenReloadAuth(t *testing.T) {
 	if !errors.Is(err, ErrAuthFailed) || !errors.As(err, &authErr) || authErr.Status != http.StatusForbidden {
 		t.Fatalf("expected typed 403 AuthError, got %v", err)
 	}
-	if reads.Load() != 2 || len(seenAuths) != 1 {
+	if reads.Load() != 3 || len(seenAuths) != 1 {
 		t.Fatalf("403 must not reload or retry: reads=%d calls=%d", reads.Load(), len(seenAuths))
 	}
 
 	// Double 401 stops after a single retry.
 	activeTok.Store("server_rotated_again")
 	_ = os.WriteFile(tokPath, []byte("wrong_new_tok"), 0o600)
-	now = now.Add(2 * time.Second)
 	seenAuths = nil
 	_, err = cli.PublishEvent(context.Background(), env)
 	if !errors.Is(err, ErrAuthFailed) || len(seenAuths) != 2 {

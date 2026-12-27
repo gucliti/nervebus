@@ -24,7 +24,7 @@ func ReadSSEPath(t *testing.T, baseURL, path, token string, timeout time.Duratio
 	if err != nil {
 		t.Fatalf("sse get: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("sse %s status=%d, want 200", path, resp.StatusCode)
 	}

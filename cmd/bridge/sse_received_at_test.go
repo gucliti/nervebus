@@ -14,7 +14,7 @@ import (
 	"github.com/gucliti/nervebus/internal/testutil"
 )
 
-// TestSSEReceivedAtAuthority verifies POST rejection, direct-NATS overwrite on SSE, and inbox exclusion.
+// TestSSEReceivedAtAuthority verifies POST rejection and direct-NATS overwrite on SSE.
 func TestSSEReceivedAtAuthority(t *testing.T) {
 	t.Parallel()
 	natsURL := testutil.StartNATS(t)
@@ -32,9 +32,9 @@ func TestSSEReceivedAtAuthority(t *testing.T) {
 
 	// 1. Caller-supplied received_at (string, empty, null, or duplicate-null) is rejected on POST /api/events.
 	for _, body := range []string{
-		`{"team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"request","received_at":"2020-01-01T00:00:00.000Z","summary":"spoof"}`,
-		`{"team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"request","received_at":null,"summary":"null spoof"}`,
-		`{"team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"request","received_at":"2020-01-01T00:00:00.000Z","received_at":null,"summary":"dup spoof"}`,
+		`{"team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"request","received_at":"2020-01-01T00:00:00.000Z","summary":"spoof","delivery":"queue"}`,
+		`{"team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"request","received_at":null,"summary":"null spoof","delivery":"queue"}`,
+		`{"team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"request","received_at":"2020-01-01T00:00:00.000Z","received_at":null,"summary":"dup spoof","delivery":"queue"}`,
 	} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/api/events", strings.NewReader(body))
@@ -45,8 +45,8 @@ func TestSSEReceivedAtAuthority(t *testing.T) {
 		}
 	}
 
-	// 2. Direct NATS message with spoofed 2020 received_at is overwritten on SSE and omitted on /api/inbox.
-	spoofed := `{"id":"evt_direct_spoof","ts":"2020-01-01T00:00:00.000Z","received_at":"2020-01-01T00:00:00.000Z","schema_version":1,"team":"team-a","to_team":"team-b","ws":"ws_a","from":"sim_a","kind":"request","summary":"direct spoof"}`
+	// 2. Direct NATS message with spoofed 2020 received_at is overwritten on SSE.
+	spoofed := `{"id":"evt_direct_spoof","ts":"2020-01-01T00:00:00.000Z","received_at":"2020-01-01T00:00:00.000Z","schema_version":2,"team":"team-a","to_team":"team-b","ws":"ws_a","from":"sim_a","kind":"request","summary":"direct spoof","delivery":"queue"}`
 	if _, err := js.Publish(ctx, "agents.inbox.team-b.request", []byte(spoofed)); err != nil {
 		t.Fatalf("direct publish: %v", err)
 	}
@@ -65,10 +65,5 @@ func TestSSEReceivedAtAuthority(t *testing.T) {
 	}
 	if gotSSE.TS != "2020-01-01T00:00:00.000Z" {
 		t.Fatalf("expected SSE ts preserved for audit, got %q", gotSSE.TS)
-	}
-
-	inboxRaw := expectJSON(t, http.MethodGet, ts.URL+"/api/inbox?team=team-b&consumer=c_recv&max=1&wait=1s", "", http.StatusOK)
-	if strings.Contains(string(inboxRaw), `"received_at"`) {
-		t.Fatalf("/api/inbox must never emit received_at: %s", inboxRaw)
 	}
 }

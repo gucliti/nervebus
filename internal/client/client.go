@@ -27,20 +27,33 @@ func WithRawSink(ctx context.Context, dst *json.RawMessage) context.Context {
 	return context.WithValue(ctx, rawSinkKey{}, dst)
 }
 
-// ErrAuthFailed indicates a non-retryable 401/403 response from bus-bridge.
+// ErrAuthFailed indicates a 401/403 response from bus-bridge. It is final for one-shot calls;
+// a token-file stream follower still retries a 401 with backoff, while a static-token 401 and
+// every 403 are not retryable.
 var ErrAuthFailed = errors.New("authentication failed")
 
 // Client talks to bus-bridge over plain HTTP/JSON.
 type Client struct {
-	baseURL           string
-	token             atomic.Value // string
-	tokenFile         string
-	http              *http.Client
-	reloadMu          sync.Mutex
-	lastReloadAttempt time.Time
-	reloadCooldown    time.Duration
-	readToken         func(string) (string, error)
-	now               func() time.Time
+	baseURL   string
+	token     atomic.Value // string
+	tokenFile string
+	http      *http.Client
+	reloadMu  sync.Mutex
+	readToken func(string) (string, error)
+}
+
+// noRedirect stops the client from following 3xx responses, so the Bearer token and
+// POST body are never replayed to a redirect target. The 3xx surfaces as a status error.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// idleConnTimeout is below the bridge's 60s idle close, so the client drops an idle
+// keep-alive connection before the server does and never reuses one the server has closed.
+const idleConnTimeout = 45 * time.Second
+
+func newTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.IdleConnTimeout = idleConnTimeout
+	return t
 }
 
 // New creates a bridge HTTP client with a static Bearer token. Trailing slashes are trimmed from baseURL.
@@ -49,16 +62,15 @@ func New(baseURL, token string, timeout time.Duration) *Client {
 		timeout = 45 * time.Second
 	}
 	c := &Client{
-		baseURL:        trimRightSlash(baseURL),
-		http:           &http.Client{Timeout: timeout},
-		reloadCooldown: defaultReloadCooldown,
+		baseURL: trimRightSlash(baseURL),
+		http:    &http.Client{Timeout: timeout, CheckRedirect: noRedirect, Transport: newTransport()},
 	}
 	c.token.Store(token)
 	return c
 }
 
 // NewWithTokenFile creates a bridge HTTP client that reads its initial Bearer
-// token from tokenFile and reloads it on 401 responses (ADR-0014 S2.F).
+// token from tokenFile and reloads it on 401 responses.
 func NewWithTokenFile(baseURL, tokenFile string, timeout time.Duration) (*Client, error) {
 	tok, err := ReadTokenFile(tokenFile)
 	if err != nil {
@@ -91,8 +103,11 @@ type WhoAmIResponse = api.WhoAmIResponse
 // HealthResponse is returned by GET /healthz.
 type HealthResponse = api.HealthResponse
 
+// PresenceResponse is the GET /api/presence snapshot.
+type PresenceResponse = api.PresenceResponse
+
 // ProtocolMismatchWarning returns a non-empty warning when serverVersion differs
-// from bus.ProtocolVersion. An omitted/zero version defaults to 1 (ADR-0014 S1.5).
+// from bus.ProtocolVersion. An omitted/zero version defaults to 1.
 func ProtocolMismatchWarning(serverVersion int) string {
 	if serverVersion <= 0 {
 		serverVersion = 1
@@ -106,36 +121,16 @@ func ProtocolMismatchWarning(serverVersion int) string {
 // PublishResponse is returned by POST /api/events.
 type PublishResponse = api.PublishResponse
 
-// InboxQuery specifies a durable team or per-agent inbox pull.
-type InboxQuery struct {
-	Team       string
-	Consumer   string
-	WS         string
-	Agent      string
-	Max        int
-	Wait       time.Duration
-	AutoAck    bool
-	DeliverNew bool
-}
-
-// InboxItem represents a single pulled message from GET /api/inbox.
-type InboxItem = api.InboxItem
-
-// InboxResponse is returned by GET /api/inbox.
-type InboxResponse = api.InboxResponse
-
-// InboxAckResponse is returned by POST /api/inbox/ack.
-type InboxAckResponse = api.InboxAckResponse
-
 // Exceeds worst-case 50 * MaxMsgSize (3.2 MiB) even with 6x Go JSON HTML-escaping expansion (~19.2 MiB) + wrapper overhead.
-const maxResponseBytes = 32 * 1024 * 1024
+// maxResponseBytes caps one response body; a var so tests can shrink it.
+var maxResponseBytes int64 = 32 * 1024 * 1024
 
 func readAndDecodeBody(ctx context.Context, body io.Reader, out any, op string) error {
 	raw, err := io.ReadAll(io.LimitReader(body, maxResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("read %s response: %w", op, err)
 	}
-	if len(raw) > maxResponseBytes {
+	if int64(len(raw)) > maxResponseBytes {
 		return fmt.Errorf("read %s response: exceeds %d byte limit", op, maxResponseBytes)
 	}
 	if sink, ok := ctx.Value(rawSinkKey{}).(*json.RawMessage); ok && sink != nil {
@@ -191,7 +186,7 @@ func (c *Client) doJSON(
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if !statusAllowed(resp.StatusCode, okStatuses) {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -223,6 +218,20 @@ func (c *Client) WhoAmI(ctx context.Context) (WhoAmIResponse, error) {
 	return doJSONTyped[WhoAmIResponse](ctx, c, http.MethodGet, "/api/whoami", nil, "whoami", http.StatusOK)
 }
 
+// Delivery calls GET /api/delivery/{eventID}: a read-only receipt for one routed delivery.
+func (c *Client) Delivery(ctx context.Context, eventID string) (api.DeliveryResponse, error) {
+	return doJSONTyped[api.DeliveryResponse](ctx, c, http.MethodGet, "/api/delivery/"+url.PathEscape(eventID), nil, "delivery", http.StatusOK)
+}
+
+// Presence calls GET /api/presence (in-memory liveness leases, scoped to the token's workspaces).
+func (c *Client) Presence(ctx context.Context) (PresenceResponse, error) {
+	res, err := doJSONTyped[PresenceResponse](ctx, c, http.MethodGet, "/api/presence", nil, "presence", http.StatusOK)
+	if res.Agents == nil {
+		res.Agents = []api.PresenceEntry{} // typed callers never see a nil list
+	}
+	return res, err
+}
+
 // PublishEvent calls POST /api/events, ensuring a client-generated ID/TS/schema_version
 // so callers that retry on transient errors benefit from JetStream Msg-Id deduplication.
 func (c *Client) PublishEvent(ctx context.Context, env *bus.Envelope) (PublishResponse, error) {
@@ -232,16 +241,89 @@ func (c *Client) PublishEvent(ctx context.Context, env *bus.Envelope) (PublishRe
 	return doJSONTyped[PublishResponse](ctx, c, http.MethodPost, "/api/events", env, "publish event", http.StatusAccepted, http.StatusOK)
 }
 
+// StreamFrame is one decoded SSE frame from GET /api/stream.
+type StreamFrame struct {
+	// Event is the SSE event name: "msg" for envelopes, "reset" for a cursor reset frame.
+	Event string
+	// Seq is the SSE id: sequence number (0 for reset frames).
+	Seq  uint64
+	Data json.RawMessage
+}
+
+// HTTPStatusError is returned for unexpected non-200 HTTP responses that are
+// not authentication failures (401/403 yield *AuthError).
+type HTTPStatusError struct {
+	Status int
+	Op     string
+	Body   string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return e.Op + " status " + strconv.Itoa(e.Status) + ": " + e.Body
+}
+
+// StreamCursor selects the starting point for GET /api/stream.
+type StreamCursor struct {
+	// SinceSeq requests events strictly after this stream sequence when set.
+	SinceSeq *uint64
+	// LastN requests the last N events when SinceSeq is nil (0 = server default).
+	LastN uint64
+}
+
 // StreamSSE subscribes to GET /api/stream starting strictly after sinceSeq.
 // It uses a timeout-free HTTP client so callers control lifetime via ctx.
 // Returning done=true from onEvent stops the stream cleanly with nil error.
+// Reset frames are ignored; use StreamSSEFrames to observe them.
 func (c *Client) StreamSSE(
 	ctx context.Context,
 	sinceSeq uint64,
 	onEvent func(seq uint64, raw json.RawMessage) (done bool, err error),
 ) error {
-	reqURL := c.baseURL + "/api/stream?since_seq=" + strconv.FormatUint(sinceSeq, 10)
-	streamHTTP := &http.Client{}
+	cursor := StreamCursor{SinceSeq: &sinceSeq}
+	return c.StreamSSEFrames(ctx, cursor, func(f StreamFrame) (bool, error) {
+		if f.Event != "msg" {
+			return false, nil
+		}
+		return onEvent(f.Seq, f.Data)
+	})
+}
+
+// StreamSSEFrames opens GET /api/stream with cursor and delivers every frame
+// ("msg" envelopes and "reset" cursor frames). It is read-only and never creates
+// or touches durable consumers. Returning done=true stops the stream cleanly.
+func (c *Client) StreamSSEFrames(
+	ctx context.Context,
+	cursor StreamCursor,
+	onFrame func(StreamFrame) (done bool, err error),
+) error {
+	return c.withStream(ctx, cursor, func(r io.Reader) error { return scanSSEFrames(r, onFrame) })
+}
+
+func (c *Client) withStream(ctx context.Context, cursor StreamCursor, consume func(io.Reader) error) error {
+	body, err := c.openStreamSSE(ctx, cursor)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = body.Close() }()
+	return consume(body)
+}
+
+func (c *Client) openStreamSSE(ctx context.Context, cursor StreamCursor) (io.ReadCloser, error) {
+	if cursor.SinceSeq != nil && cursor.LastN > 0 {
+		return nil, fmt.Errorf("use either since_seq or last_n, not both")
+	}
+	q := url.Values{}
+	if cursor.SinceSeq != nil {
+		q.Set("since_seq", strconv.FormatUint(*cursor.SinceSeq, 10))
+	}
+	if cursor.LastN > 0 {
+		q.Set("last_n", strconv.FormatUint(cursor.LastN, 10))
+	}
+	reqURL := c.baseURL + "/api/stream"
+	if encoded := q.Encode(); encoded != "" {
+		reqURL += "?" + encoded
+	}
+	streamHTTP := &http.Client{CheckRedirect: noRedirect}
 	resp, err := c.doWithAuthRetry(ctx, streamHTTP, func(tok string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
@@ -254,19 +336,19 @@ func (c *Client) StreamSSE(
 		return req, nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer resp.Body.Close()
-
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return &AuthError{Status: resp.StatusCode, Op: "stream", Body: string(bytes.TrimSpace(raw))}
+		_ = resp.Body.Close()
+		return nil, &AuthError{Status: resp.StatusCode, Op: "stream", Body: string(bytes.TrimSpace(raw))}
 	}
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("stream status %d: %s", resp.StatusCode, bytes.TrimSpace(raw))
+		_ = resp.Body.Close()
+		return nil, &HTTPStatusError{Status: resp.StatusCode, Op: "stream", Body: string(bytes.TrimSpace(raw))}
 	}
-	return scanSSEStream(resp.Body, onEvent)
+	return resp.Body, nil
 }
 
 type sseAccumulator struct {
@@ -275,19 +357,19 @@ type sseAccumulator struct {
 	data      strings.Builder
 }
 
-func (a *sseAccumulator) feed(line string, onEvent func(seq uint64, raw json.RawMessage) (bool, error)) (bool, error) {
+func (a *sseAccumulator) feed(line string, onFrame func(StreamFrame) (bool, error)) (bool, error) {
 	if line == "" {
 		evName, evSeq := a.eventName, a.seq
 		a.eventName, a.seq = "", 0
 		if a.data.Len() == 0 {
 			return false, nil
 		}
-		raw := json.RawMessage(a.data.String())
+		data := json.RawMessage(a.data.String())
 		a.data.Reset()
-		if evName != "" && evName != "msg" {
-			return false, nil
+		if evName == "" {
+			evName = "msg"
 		}
-		return onEvent(evSeq, raw)
+		return onFrame(StreamFrame{Event: evName, Seq: evSeq, Data: data})
 	}
 	switch {
 	case strings.HasPrefix(line, "event:"):
@@ -302,55 +384,19 @@ func (a *sseAccumulator) feed(line string, onEvent func(seq uint64, raw json.Raw
 	return false, nil
 }
 
-func scanSSEStream(r io.Reader, onEvent func(seq uint64, raw json.RawMessage) (done bool, err error)) error {
+func scanSSEFrames(r io.Reader, onFrame func(StreamFrame) (bool, error)) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 	var acc sseAccumulator
 	for scanner.Scan() {
-		if done, err := acc.feed(scanner.Text(), onEvent); done || err != nil {
+		if done, err := acc.feed(scanner.Text(), onFrame); done || err != nil {
 			return err
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return err
 	}
-	_, err := acc.feed("", onEvent)
-	return err
-}
-
-// PullInbox calls GET /api/inbox.
-func (c *Client) PullInbox(ctx context.Context, query InboxQuery) (InboxResponse, error) {
-	var out InboxResponse
-	q := url.Values{}
-	if query.Team != "" {
-		q.Set("team", query.Team)
-		if query.Consumer != "" {
-			q.Set("consumer", query.Consumer)
-		}
-	} else {
-		q.Set("ws", query.WS)
-		q.Set("agent", query.Agent)
-	}
-	if query.Max > 0 {
-		q.Set("max", strconv.Itoa(query.Max))
-	}
-	if query.Wait > 0 {
-		q.Set("wait", query.Wait.String())
-	}
-	if query.AutoAck {
-		q.Set("auto_ack", "true")
-	} else {
-		q.Set("auto_ack", "false")
-	}
-	if query.DeliverNew {
-		q.Set("deliver_new", "true")
-	}
-	err := c.doJSON(ctx, http.MethodGet, "/api/inbox?"+q.Encode(), nil, &out, "inbox pull", http.StatusOK)
-	return out, err
-}
-
-// Ack calls POST /api/inbox/ack with action "ack", "nak", or "in_progress".
-func (c *Client) Ack(ctx context.Context, ackToken, action string) (InboxAckResponse, error) {
-	return doJSONTyped[InboxAckResponse](ctx, c, http.MethodPost, "/api/inbox/ack",
-		api.InboxAckRequest{AckToken: ackToken, Action: action}, "inbox "+action, http.StatusOK)
+	// Per the WHATWG SSE spec, a frame still buffered at EOF has no blank-line
+	// terminator and is discarded rather than dispatched.
+	return nil
 }

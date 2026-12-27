@@ -3,11 +3,21 @@
 // Run: node integrations/pi/nervebus.test.mjs (or `make test-pi`).
 
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+
+const dedupDir = mkdtempSync(join(tmpdir(), "nervebus-pi-dedup-"));
+process.env.MSGBUS_DEDUP_DIR = dedupDir;
+process.once("exit", () => {
+	try {
+		rmSync(dedupDir, { recursive: true, force: true });
+	} catch {
+		// Best-effort test cleanup.
+	}
+});
 
 function findPiNodeModules() {
 	if (process.env.PI_NODE_MODULES) return process.env.PI_NODE_MODULES;
@@ -57,11 +67,338 @@ function makeCtx(notes) {
 	return { ui: { notify: (msg, level) => notes.push({ msg, level }) } };
 }
 
-function serve(handler) {
+function serveRaw(handler) {
 	return new Promise((resolve) => {
 		const s = http.createServer(handler);
 		s.listen(0, "127.0.0.1", () => resolve({ server: s, url: `http://127.0.0.1:${s.address().port}` }));
 	});
+}
+
+// pumpInboxToStream polls the mock's inbox replies (team and direct queries) and writes each
+// message to the hub stream as an ndjson frame until the stream closes. A fetch that fails
+// because the mock is shutting down ends this round; the next round retries.
+async function pumpInboxToStream(base, res, closed) {
+	let seq = 0;
+	while (!closed.v) {
+		for (const q of ["team=team&consumer=team", "ws=w&agent=a&agent_team=team"]) {
+			if (closed.v) return;
+			const r = await fetch(`${base}/api/inbox?${q}&max=5&wait=1s&auto_ack=false`, { signal: AbortSignal.timeout(2000) }).catch((err) => err);
+			if (r instanceof Error) break;
+			const body = await r.json().catch((err) => ({ messages: [], err }));
+			if (body.err) break;
+			for (const m of body.messages ?? []) {
+				seq += 1;
+				res.write(JSON.stringify({ seq: m.seq ?? seq, kind: "q", id: m.ack_token, num_delivered: m.num_delivered ?? 1, env: m.envelope }) + "\n");
+			}
+		}
+		await new Promise((r) => setTimeout(r, 20));
+	}
+}
+
+// relayHubAcks replays a /hub/ack batch to the mock as one POST /api/inbox/ack per id.
+async function relayHubAcks(base, req, res) {
+	const ids = await new Promise((resolve) => readJSONBody(req, resolve));
+	for (const id of ids) {
+		const r = await fetch(`${base}/api/inbox/ack`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ ack_token: id, action: "ack" }),
+		}).catch((err) => err);
+		// The mock is shutting down: report the batch as failed so the extension keeps it.
+		if (r instanceof Error) return writeJSON(res, 502, { error: r.message });
+	}
+	writeJSON(res, 200, ids);
+}
+
+// openHubStream answers /hub/agent with an ndjson stream fed from the mock inbox.
+function openHubStream(base, res) {
+	res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+	res.flushHeaders?.();
+	const closed = { v: false };
+	res.on("close", () => {
+		closed.v = true;
+	});
+	void pumpInboxToStream(base, res, closed);
+}
+
+// advertiseHub adds the hub_v2 capability to the mock's JSON whoami reply.
+function advertiseHub(res) {
+	const end = res.end.bind(res);
+	res.end = (chunk, ...rest) => {
+		const j = typeof chunk === "string" && chunk.startsWith("{") ? JSON.parse(chunk) : null;
+		if (j && !j.error) return end(JSON.stringify({ ...j, capabilities: ["hub_v2"] }), ...rest);
+		return end(chunk, ...rest);
+	};
+}
+
+// serve wraps a request/response style mock bridge so the hub-only extension can talk to it:
+// whoami gains hub_v2, /hub/join and /hub/leave succeed, /hub/ack is replayed to the mock as
+// POST /api/inbox/ack, and /hub/agent streams the mock's inbox replies as frames. Mocks keep
+// serving their message batches in the inbox shape; the extension never calls /api/inbox.
+async function serve(handler) {
+	let base = "";
+	const routes = {
+		"/hub/join": (_req, res) => writeJSON(res, 202, { joined: true }),
+		"/hub/leave": (_req, res) => writeJSON(res, 200, { left: true }),
+		"/hub/ack": (req, res) => relayHubAcks(base, req, res),
+		"/hub/agent": (_req, res) => openHubStream(base, res),
+	};
+	const r = await serveRaw((req, res) => {
+		const path = new URL(req.url, "http://127.0.0.1").pathname;
+		if (routes[path]) return routes[path](req, res);
+		if (path === "/api/whoami") advertiseHub(res);
+		return handler(req, res);
+	});
+	base = r.url;
+	return r;
+}
+
+async function waitFor(predicate, timeoutMs = 5000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.fail("timed out waiting for condition");
+}
+
+function hubFrame(id, summary = "hub message") {
+	return {
+		seq: 1,
+		kind: "q",
+		id,
+		sent: new Date().toISOString(),
+		replay: false,
+		reassigned: false,
+		num_delivered: 1,
+		env: { id, team: "team-x", ws: "wx", from: "px", kind: "request", corr_id: "c-hub", summary },
+	};
+}
+
+async function serveHubFixture() {
+	const streams = [];
+	const hubAckBatches = [];
+	const events = [];
+	const state = {
+		hubJoinCalls: 0,
+		hubLeaveCalls: 0,
+		legacyInboxHits: 0,
+		legacyAckHits: 0,
+		get streamCount() {
+			return streams.length;
+		},
+		get hubAckBatches() {
+			return hubAckBatches;
+		},
+		get events() {
+			return events;
+		},
+		write(frames) {
+			this.writeRaw(frames.map((frame) => JSON.stringify(frame) + "\n").join(""));
+		},
+		writeRaw(text) {
+			const stream = streams[streams.length - 1];
+			if (!stream) throw new Error("no open hub stream");
+			stream.write(text);
+		},
+		endStream(index) {
+			streams[index]?.end();
+		},
+	};
+	const { server, url } = await serveRaw(async (req, res) => {
+		const path = new URL(req.url, "http://127.0.0.1").pathname;
+		if (path === "/healthz") return writeJSON(res, 200, { ok: true });
+		if (path === "/api/whoami") {
+			return writeJSON(res, 200, {
+				team: "team-h",
+				default_ws: "ws-h",
+				name: "pi_h",
+				protocol_version: 1,
+				capabilities: ["hub_v2"],
+			});
+		}
+		if (path === "/hub/join" && req.method === "POST") {
+			state.hubJoinCalls += 1;
+			return writeJSON(res, 202, { joined: true });
+		}
+		if (path === "/hub/agent") {
+			res.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" });
+			res.flushHeaders?.();
+			streams.push(res);
+			return;
+		}
+		if (path === "/hub/ack" && req.method === "POST") {
+			const ids = await new Promise((resolve) => readJSONBody(req, resolve));
+			hubAckBatches.push(ids);
+			return writeJSON(res, 200, ids);
+		}
+		if (path === "/hub/leave" && req.method === "POST") {
+			state.hubLeaveCalls += 1;
+			return writeJSON(res, 200, { left: true });
+		}
+		if (path === "/api/events" && req.method === "POST") {
+			const event = await new Promise((resolve) => readJSONBody(req, resolve));
+			events.push(event);
+			return writeJSON(res, 202, { id: event.id, subject: "s", seq: events.length });
+		}
+		if (path === "/api/inbox") {
+			state.legacyInboxHits += 1;
+			return writeJSON(res, 200, { messages: [] });
+		}
+		if (path === "/api/inbox/ack") {
+			state.legacyAckHits += 1;
+			return writeJSON(res, 200, { ok: true });
+		}
+		res.writeHead(404);
+		res.end("{}");
+	});
+	return {
+		url,
+		state,
+		close: async () => {
+			for (const stream of streams) stream.end();
+			server.closeAllConnections?.();
+			await new Promise((resolve) => server.close(resolve));
+		},
+	};
+}
+
+async function testHubDedupTail() {
+	const fixture = await serveHubFixture();
+	const dir = mkdtempSync(join(tmpdir(), "nervebus-dedup-tail-"));
+	const file = join(dir, "dedup.jsonl");
+	const savedFile = process.env.MSGBUS_DEDUP_FILE;
+	writeFileSync(file, '{"id":"evt_tail_old"}\n{"id":"evt_tail_partial"');
+	process.env.MSGBUS_DEDUP_FILE = file;
+	try {
+		const sent1 = [];
+		const pi1 = makeMockPi(sent1);
+		ext(pi1);
+		await pi1.commands.get("nervebus").handler(`join team-h pi_h ws-h --url ${fixture.url}`, makeCtx([]));
+		await waitFor(() => fixture.state.streamCount >= 1);
+		fixture.state.write([hubFrame("evt_tail_new")]);
+		await waitFor(() => sent1.length >= 1);
+		await waitFor(() => fixture.state.hubAckBatches.flat().includes("evt_tail_new"));
+		await pi1.commands.get("nervebus").handler("leave", makeCtx([]));
+		await waitFor(() => fixture.state.hubLeaveCalls >= 1);
+
+		const sent2 = [];
+		const pi2 = makeMockPi(sent2);
+		ext(pi2);
+		await pi2.commands.get("nervebus").handler(`join team-h pi_h ws-h --url ${fixture.url}`, makeCtx([]));
+		await waitFor(() => fixture.state.streamCount >= 2);
+		fixture.state.write([hubFrame("evt_tail_new")]);
+		await waitFor(() => fixture.state.hubAckBatches.flat().filter((id) => id === "evt_tail_new").length >= 2);
+		assert.equal(sent2.filter((m) => m.msg.content.includes("evt_tail_new")).length, 0, "post-tail batch must survive reload");
+		await pi2.commands.get("nervebus").handler("leave", makeCtx([]));
+	} finally {
+		if (savedFile === undefined) delete process.env.MSGBUS_DEDUP_FILE;
+		else process.env.MSGBUS_DEDUP_FILE = savedFile;
+		rmSync(dir, { recursive: true, force: true });
+		await fixture.close();
+	}
+	console.log("  ok  hub v2 partial-tail dedup reload");
+}
+
+async function testHubV2Stream() {
+	const fixture = await serveHubFixture();
+	const sent = [];
+	const notes = [];
+	const pi = makeMockPi(sent);
+	ext(pi);
+	try {
+		await pi.commands.get("nervebus").handler(`join team-h pi_h ws-h --url ${fixture.url}`, makeCtx(notes));
+		await waitFor(() => fixture.state.streamCount >= 1);
+		assert.equal(fixture.state.hubJoinCalls, 1, "initial connect must join exactly once");
+		fixture.state.write([hubFrame("evt_hub_1"), hubFrame("evt_hub_2")]);
+		await waitFor(() => sent.length >= 2);
+		await waitFor(() => fixture.state.hubAckBatches.some((batch) => batch.length >= 2));
+		// The hub loop reconnects after a fixed 1000ms backoff; fire that one timer at once.
+		const origSetTimeout = globalThis.setTimeout;
+		globalThis.setTimeout = (fn, ms, ...args) => origSetTimeout(fn, ms === 1000 ? 0 : ms, ...args);
+		try {
+			fixture.state.endStream(0);
+			await waitFor(() => fixture.state.streamCount >= 2, 8000);
+		} finally {
+			globalThis.setTimeout = origSetTimeout;
+		}
+		assert.equal(fixture.state.hubJoinCalls, 2, "reconnect must re-join exactly once");
+		fixture.state.write([hubFrame("evt_hub_3")]);
+		await waitFor(() => sent.length >= 3);
+		await waitFor(() => fixture.state.hubAckBatches.flat().includes("evt_hub_3"));
+		assert.equal(fixture.state.legacyInboxHits, 0, "hub mode must not poll /api/inbox");
+		assert.equal(fixture.state.legacyAckHits, 0, "hub mode must not ack /api/inbox");
+		assert.ok(fixture.state.hubJoinCalls >= 2, "reconnect must re-join the hub");
+		assert.equal(
+			fixture.state.events.filter((e) => ["join", "rejoin", "heartbeat", "leave"].includes(e.event_type)).length,
+			0,
+			"hub mode must not publish legacy presence join/heartbeat/leave events",
+		);
+		await pi.commands.get("nervebus").handler("leave", makeCtx(notes));
+		await waitFor(() => fixture.state.hubLeaveCalls >= 1);
+		assert.equal(fixture.state.events.filter((e) => e.event_type === "leave").length, 0);
+	} finally {
+		await fixture.close();
+	}
+	console.log("  ok  hub v2 stream, batched ack, reconnect, no polling");
+}
+
+async function testHubDedup() {
+	const fixture = await serveHubFixture();
+	try {
+		const sent1 = [];
+		const pi1 = makeMockPi(sent1);
+		ext(pi1);
+		await pi1.commands.get("nervebus").handler(`join team-h pi_h ws-h --url ${fixture.url}`, makeCtx([]));
+		await waitFor(() => fixture.state.streamCount >= 1);
+		fixture.state.write([hubFrame("evt_dur_1")]);
+		await waitFor(() => sent1.length >= 1);
+		await waitFor(() => fixture.state.hubAckBatches.flat().includes("evt_dur_1"));
+		await pi1.commands.get("nervebus").handler("leave", makeCtx([]));
+		await waitFor(() => fixture.state.hubLeaveCalls >= 1);
+
+		const sent2 = [];
+		const pi2 = makeMockPi(sent2);
+		ext(pi2);
+		await pi2.commands.get("nervebus").handler(`join team-h pi_h ws-h --url ${fixture.url}`, makeCtx([]));
+		await waitFor(() => fixture.state.streamCount >= 2);
+		fixture.state.write([hubFrame("evt_dur_1"), hubFrame("evt_dur_2")]);
+		await waitFor(() => sent2.length >= 1);
+		await waitFor(() => fixture.state.hubAckBatches.flat().filter((id) => id === "evt_dur_1").length >= 2);
+		await waitFor(() => fixture.state.hubAckBatches.flat().includes("evt_dur_2"));
+		assert.equal(sent2.filter((m) => m.msg.content.includes("evt_dur_1")).length, 0, "reloaded dedup ID must not trigger a turn");
+		assert.equal(sent2.filter((m) => m.msg.content.includes("evt_dur_2")).length, 1);
+		await pi2.commands.get("nervebus").handler("leave", makeCtx([]));
+	} finally {
+		await fixture.close();
+	}
+	console.log("  ok  hub v2 durable dedup reload");
+}
+
+async function testHubBlankLines() {
+	const fixture = await serveHubFixture();
+	const sent = [];
+	const notes = [];
+	const pi = makeMockPi(sent);
+	ext(pi);
+	try {
+		await pi.commands.get("nervebus").handler(`join team-h pi_h ws-h --url ${fixture.url}`, makeCtx(notes));
+		await waitFor(() => fixture.state.streamCount >= 1);
+		const f1 = hubFrame("evt_blank_1");
+		const f2 = hubFrame("evt_blank_2");
+		fixture.state.writeRaw(`${JSON.stringify(f1)}\n\n${JSON.stringify(f2)}\n`);
+		await waitFor(() => sent.length >= 2);
+		await waitFor(() => fixture.state.hubAckBatches.flat().includes("evt_blank_2"));
+		assert.equal(sent.length, 2, `bare newline between frames must yield exactly 2 frames, got ${sent.length}`);
+		assert.match(sent[0].msg.content, /evt_blank_1/);
+		assert.match(sent[1].msg.content, /evt_blank_2/);
+		assert.ok(!notes.some((n) => n.level === "error"), `blank-line keepalive must not cause a parse error: ${JSON.stringify(notes)}`);
+		await pi.commands.get("nervebus").handler("leave", makeCtx(notes));
+		await waitFor(() => fixture.state.hubLeaveCalls >= 1);
+	} finally {
+		await fixture.close();
+	}
+	console.log("  ok  hub stream ignores bare newline between frames");
 }
 
 async function testValidationAndProbe() {
@@ -142,7 +479,7 @@ async function testQueueDedupRetry() {
 			req.on("end", () => {
 				const parsed = JSON.parse(body);
 				postIds.push(parsed.id);
-				const shouldFailOnce = parsed.summary === "retry test" || parsed.event_type === "leave";
+				const shouldFailOnce = parsed.summary === "retry test";
 				if (shouldFailOnce && postIds.filter((x) => x === parsed.id).length === 1) {
 					res.writeHead(503);
 					return res.end("temporary");
@@ -207,7 +544,8 @@ async function testQueueDedupRetry() {
 		await pi.commands.get("nervebus").handler("status", makeCtx(stNotes));
 		assert.match(stNotes[0].msg, /team-a\/ws-a\/pi_a.*connected/);
 
-		await new Promise((r) => setTimeout(r, 200));
+		await waitFor(() => sent.length >= 2);
+		await new Promise((r) => setTimeout(r, 100)); // a duplicate, if any, would land here
 		assert.equal(sent.length, 2, `expected 2 unique wakeups, got ${sent.length}`);
 		assert.match(sent[0].msg.content, /id=evt_msg_1/);
 		assert.match(sent[0].msg.content, /Format: `STATUS: <TOKEN> - <headline>`/);
@@ -230,134 +568,10 @@ async function testQueueDedupRetry() {
 		assert.equal(postIds.filter((id) => id === okRetry.id).length, 2);
 
 		await pi.handlers.get("session_shutdown")({}, makeCtx(notes));
-		const leaveEvt = published.find((p) => p.event_type === "leave");
-		assert.ok(leaveEvt, "expected leave event to succeed on retry");
-		assert.equal(postIds.filter((id) => id === leaveEvt.id).length, 2, "expected leave to retry once with same id");
 		console.log("  ok  canonical url, dedup, FIFO replies & retry idempotency");
 	} finally {
 		good.server.closeAllConnections?.();
 		good.server.close();
-	}
-}
-
-async function testReconnectAndAuthTeardown() {
-	let down = false;
-	let pollMode = "ok";
-	let eventMode = "ok";
-	let healthCalls = 0;
-	let rejoinMs = -1;
-	let recoveredAt = 0;
-	const openReqs = new Set();
-
-	const srv = await serve((req, res) => {
-		if (req.url === "/healthz") {
-			healthCalls++;
-			if (down) {
-				res.writeHead(503);
-				return res.end("down");
-			}
-			res.writeHead(200);
-			return res.end(JSON.stringify({ ok: true }));
-		}
-		if (req.url === "/api/whoami") {
-			res.writeHead(200);
-			return res.end(JSON.stringify({ team: "team-a", default_ws: "ws-a", name: "pi_a", protocol_version: 99 }));
-		}
-		if (req.url === "/api/events") {
-			if (eventMode === "500") {
-				res.writeHead(500);
-				return res.end("evt boom");
-			}
-			let body = "";
-			req.on("data", (c) => (body += c));
-			req.on("end", () => {
-				const ev = JSON.parse(body);
-				if (ev.summary === "pi interactive session online") assert.equal(ev.event_type, "join");
-				if (ev.summary === "pi session left") assert.equal(ev.event_type, "leave");
-				if (ev.summary === "pi interactive session reconnected") {
-					assert.equal(ev.event_type, "rejoin");
-					rejoinMs = Date.now() - recoveredAt;
-				}
-				res.writeHead(200);
-				res.end(JSON.stringify({ id: "e1", seq: 1 }));
-			});
-			return;
-		}
-		if (req.url?.startsWith("/api/inbox")) {
-			if (down) {
-				res.writeHead(503);
-				return res.end("down");
-			}
-			if (pollMode === "401") {
-				res.writeHead(401);
-				return res.end("revoked");
-			}
-			openReqs.add(res);
-			const t = setTimeout(() => {
-				openReqs.delete(res);
-				res.writeHead(200);
-				res.end(JSON.stringify({ messages: [] }));
-			}, 25000);
-			res.on("close", () => {
-				clearTimeout(t);
-				openReqs.delete(res);
-			});
-			return;
-		}
-		res.writeHead(404);
-		res.end();
-	});
-
-	try {
-		const notes = [];
-		const pi = makeMockPi();
-		ext(pi);
-		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
-		const initialHealth = healthCalls;
-		await new Promise((r) => setTimeout(r, 80));
-		assert.equal(healthCalls, initialHealth, "steady state must make zero /healthz calls");
-
-		// Simulate emitState failure flipping healthy -> false (after 2 publish retries: ~750ms)
-		eventMode = "500";
-		pi.handlers.get("agent_start")({}, makeCtx(notes));
-		await new Promise((r) => setTimeout(r, 1050));
-		const st = [];
-		await pi.commands.get("nervebus").handler("status", makeCtx(st));
-		assert.match(st[0].msg, /reconnecting: HTTP 500/);
-		eventMode = "ok";
-
-		// Drop active long-polls and recover quickly despite 25s long-poll
-		down = true;
-		for (const r of openReqs) {
-			r.writeHead(503);
-			r.end("context canceled");
-		}
-		openReqs.clear();
-		await new Promise((r) => setTimeout(r, 150));
-		recoveredAt = Date.now();
-		down = false;
-		await new Promise((r) => setTimeout(r, 1500));
-		assert.ok(rejoinMs >= 0 && rejoinMs < 1500, `expected fast rejoin <1500ms, got ${rejoinMs}ms`);
-
-		// 401 triggers single guarded auth teardown with "Left Nervebus" notice
-		pollMode = "401";
-		for (const r of openReqs) {
-			r.writeHead(401);
-			r.end("revoked");
-		}
-		openReqs.clear();
-		await new Promise((r) => setTimeout(r, 200));
-		const authErrors = notes.filter((n) => n.level === "error" && /auth failed.*disconnecting/.test(n.msg));
-		assert.equal(authErrors.length, 1, `expected exactly 1 auth error, got ${authErrors.length}`);
-		assert.ok(notes.some((n) => /Left Nervebus/.test(n.msg)));
-		const after = [];
-		await pi.commands.get("nervebus").handler("status", makeCtx(after));
-		assert.match(after[0].msg, /disconnected/);
-
-		console.log(`  ok  fast rejoin (${rejoinMs}ms, steady /healthz=0) & single 401 teardown`);
-	} finally {
-		srv.server.closeAllConnections?.();
-		srv.server.close();
 	}
 }
 
@@ -369,48 +583,41 @@ async function testSharedContractFixtures() {
 		readFileSync(new URL("../../internal/api/testdata/api_contract.json", import.meta.url), "utf8"),
 	);
 	assert.ok(envContract.length >= 7);
-	assert.equal(apiContract.inbox_auto_ack.messages[0].ack_token, undefined);
-	assert.equal(apiContract.inbox_manual_ack.messages[0].envelope.received_at, undefined);
 	assert.equal(apiContract.sse_envelope.received_at, "2026-12-22T15:00:00.050Z");
 
-	let inboxPulls = 0;
+	let served = false;
 	let ackCalls = 0;
 	const posted = [];
-	const srv = await serve((req, res) => {
-		if (req.url === "/healthz") {
-			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(apiContract.health));
-		}
-		if (req.url === "/api/whoami") {
-			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(apiContract.whoami));
-		}
-		if (req.url.startsWith("/api/inbox/ack")) {
-			ackCalls++;
-			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(apiContract.inbox_ack));
-		}
-		if (req.url.startsWith("/api/inbox")) {
-			inboxPulls++;
-			const body =
-				inboxPulls === 1
-					? {
-							...apiContract.inbox_manual_ack,
-							messages: envContract
-								.filter((e) => e.kind !== "event" && e.state !== "pending_review")
-								.map((e, i) => ({ seq: i + 1, subject: "agents.inbox.team-a.request", num_delivered: 1, ack_token: `tok_${i}`, envelope: e })),
-						}
-					: inboxPulls === 2
-						? apiContract.inbox_auto_ack
-						: { consumer: "inb_contract", max_deliver: 5, messages: [] };
-			res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
-			return;
-		}
-		if (req.url === "/api/events" && req.method === "POST") {
-			let raw = "";
-			req.on("data", (c) => (raw += c));
-			req.on("end", () => {
-				posted.push(JSON.parse(raw));
-				res.writeHead(202, { "Content-Type": "application/json" }).end(JSON.stringify(apiContract.publish));
+	const srv = await serveRaw((req, res) => {
+		const path = new URL(req.url, "http://127.0.0.1").pathname;
+		if (path === "/healthz") return writeJSON(res, 200, apiContract.health);
+		if (path === "/api/whoami") return writeJSON(res, 200, { ...apiContract.whoami, capabilities: ["hub_v2"] });
+		if (path === "/hub/join") return writeJSON(res, 202, { joined: true });
+		if (path === "/hub/leave") return writeJSON(res, 200, { left: true });
+		if (path === "/hub/ack") {
+			return readJSONBody(req, (ids) => {
+				ackCalls += ids.length;
+				writeJSON(res, 200, ids);
 			});
+		}
+		if (path === "/hub/agent") {
+			res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+			res.flushHeaders?.();
+			if (!served) {
+				served = true;
+				envContract
+					.filter((e) => e.kind !== "event" && e.state !== "pending_review")
+					.forEach((e, i) => {
+						res.write(JSON.stringify({ seq: i + 1, kind: "q", id: `tok_${i}`, num_delivered: 1, env: e }) + "\n");
+					});
+			}
 			return;
+		}
+		if (path === "/api/events" && req.method === "POST") {
+			return readJSONBody(req, (body) => {
+				posted.push(body);
+				writeJSON(res, 202, apiContract.publish);
+			});
 		}
 		res.writeHead(404).end();
 	});
@@ -421,12 +628,11 @@ async function testSharedContractFixtures() {
 		const pi = makeMockPi(sent);
 		ext(pi);
 		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
-		await new Promise((r) => setTimeout(r, 150));
+		await waitFor(() => sent.length >= 4 && ackCalls >= 1);
 		assert.ok(sent.length >= 4, `expected contract envelopes woken (got ${sent.length})`);
 		assert.ok(sent.some((m) => m.msg.content.includes("refs: https://intranet.local/specs/orders-v2.yaml")));
 		assert.ok(ackCalls >= 1, "expected manual-ack fixture envelopes acked");
 		await pi.commands.get("nervebus").handler("leave", makeCtx(notes));
-		assert.ok(posted.some((p) => p.event_type === "leave"));
 		console.log("  ok  shared envelope & api contract fixtures");
 	} finally {
 		srv.server.closeAllConnections?.();
@@ -497,7 +703,7 @@ async function testReplyGuardrails() {
 		const pi = makeMockPi(sent);
 		ext(pi);
 		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
-		await new Promise((r) => setTimeout(r, 250));
+		await waitFor(() => sent.length >= 3);
 		assert.equal(sent.length, 3, `expected 3 guard messages, got ${sent.length}`);
 
 		const reply = pi.tools.get("nervebus_reply");
@@ -515,6 +721,7 @@ async function testReplyGuardrails() {
 		assert.ok(rollbackEvent, "retry after publish failure must succeed");
 		assert.equal(rollbackEvent.to_team, "team-z");
 		assert.equal(rollbackEvent.to, undefined);
+		assert.equal(rollbackEvent.to_ws, undefined, "manual cross-team override must not leak orig.ws");
 		assert.equal(rollbackEvent.corr_id, "corr-override");
 
 		await assert.rejects(
@@ -539,54 +746,70 @@ async function testReplyGuardrails() {
 	}
 }
 
-async function testConcurrentReplyGuard() {
+function readJSONBody(req, cb) {
+	let body = "";
+	req.on("data", (c) => (body += c));
+	req.on("end", () => cb(body ? JSON.parse(body) : null));
+}
+
+function writeJSON(res, status, data) {
+	return res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+}
+
+// takeFailure consumes a one-shot publish failure armed through ctl.failNext.
+function takeFailure(ctl) {
+	const armed = ctl?.failNext === true;
+	if (armed) ctl.failNext = false;
+	return armed;
+}
+
+async function serveInboxFixture({ team = "team-a", ws = "ws-a", agent = "pi_a", messages, once = false, subject = "agents.inbox.team-a.request", delayMs = 0, ctl }) {
 	const published = [];
-	let concurrentMessagesDelivered = false;
+	const acks = [];
+	let delivered = false;
+	const served = { n: 0 };
 	const srv = await serve((req, res) => {
-		if (req.url === "/healthz") {
-			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
-		}
-		if (req.url === "/api/whoami") {
-			return res
-				.writeHead(200, { "Content-Type": "application/json" })
-				.end(JSON.stringify({ team: "team-a", default_ws: "ws-a", name: "pi_a", protocol_version: 1 }));
-		}
+		if (req.url === "/healthz") return writeJSON(res, 200, { ok: true });
+		if (req.url === "/api/whoami") return writeJSON(res, 200, { team, default_ws: ws, name: agent, protocol_version: 1 });
 		if (req.url === "/api/inbox/ack") {
-			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+			return readJSONBody(req, (parsed) => {
+				if (parsed) acks.push(parsed);
+				writeJSON(res, 200, { ok: true });
+			});
 		}
-		if (req.url?.startsWith("/api/inbox?team=") && !concurrentMessagesDelivered) {
-			concurrentMessagesDelivered = true;
-			return res.writeHead(200, { "Content-Type": "application/json" }).end(
-				JSON.stringify({
-					messages: [{ seq: 1, ack_token: "cr1", envelope: { id: "evt_concurrent_1", team: "team-x", ws: "wx", from: "px", kind: "request", corr_id: "cr1", summary: "concurrent one" } }],
-				}),
-			);
+		if (req.url?.startsWith("/api/inbox?team=") && (!once || !delivered)) {
+			delivered = true;
+			served.n += 1;
+			return writeJSON(res, 200, { messages });
 		}
 		if (req.url?.startsWith("/api/inbox?")) {
 			const t = setTimeout(() => {
-				if (res.destroyed) return;
-				res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ messages: [] }));
+				if (!res.destroyed) writeJSON(res, 200, { messages: [] });
 			}, 100);
-			res.on("close", () => clearTimeout(t));
-			return;
+			return res.on("close", () => clearTimeout(t));
 		}
 		if (req.url === "/api/events" && req.method === "POST") {
-			let body = "";
-			req.on("data", (c) => (body += c));
-			req.on("end", () => {
-				const parsed = JSON.parse(body);
-				// Delay to keep the first call in-flight while the second races.
-				setTimeout(() => {
+			return readJSONBody(req, (parsed) => {
+				const finish = () => {
+					if (takeFailure(ctl)) return writeJSON(res, 400, { error: "rejected" });
 					published.push(parsed);
-					res.writeHead(202, { "Content-Type": "application/json" }).end(
-						JSON.stringify({ id: parsed.id, subject: "agents.inbox.team-a.request", seq: published.length }),
-					);
-				}, 200);
+					writeJSON(res, 202, { id: parsed.id, subject, seq: published.length });
+				};
+				return setTimeout(() => finish(), delayMs);
 			});
-			return;
 		}
 		res.writeHead(404).end();
 	});
+	return { ...srv, published, acks, served };
+}
+
+async function testConcurrentReplyGuard() {
+	const srv = await serveInboxFixture({
+		messages: [{ seq: 1, ack_token: "cr1", envelope: { id: "evt_concurrent_1", team: "team-x", ws: "wx", from: "px", kind: "request", corr_id: "cr1", summary: "concurrent one" } }],
+		once: true,
+		delayMs: 200,
+	});
+	const { published } = srv;
 
 	try {
 		const sent = [];
@@ -594,7 +817,7 @@ async function testConcurrentReplyGuard() {
 		const pi = makeMockPi(sent);
 		ext(pi);
 		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
-		await new Promise((r) => setTimeout(r, 250));
+		await waitFor(() => sent.length >= 1);
 		assert.equal(sent.length, 1, `expected 1 concurrent guard message, got ${sent.length}`);
 
 		const reply = pi.tools.get("nervebus_reply");
@@ -629,29 +852,190 @@ async function testConcurrentReplyGuard() {
 	}
 }
 
+async function withJoinedFixture(opts, fn) {
+	const srv = await serveInboxFixture(opts);
+	const pi = makeMockPi(opts.sent);
+	ext(pi);
+	let joined = false;
+	try {
+		const ctx = makeCtx(opts.notes ?? []);
+		const team = opts.team ?? "team-a";
+		const agent = opts.agent ?? "pi_a";
+		await pi.commands.get("nervebus").handler(`join ${team} ${agent} --url=${srv.url}`, ctx);
+		joined = true;
+		// The first batch has been served; give the extension a moment to handle it.
+		await waitFor(() => srv.served.n > 0);
+		await new Promise((r) => setTimeout(r, 40));
+		await fn(pi, srv.published, srv.acks);
+	} finally {
+		if (joined) await pi.commands.get("nervebus").handler("leave", makeCtx(opts.notes ?? []));
+		srv.server.closeAllConnections?.();
+		srv.server.close();
+	}
+}
+
 // optional payload passthrough on nervebus_send + nervebus_reply.
 async function testPayloadPassthrough() {
-	const published = [];
+	await withJoinedFixture(
+		{ messages: [{ seq: 1, ack_token: "p1", envelope: { id: "evt_payload_src", team: "team-b", ws: "wb", from: "pb", kind: "request", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", corr_id: "cp1", summary: "needs data" } }] },
+		async (pi, published) => {
+			await pi.tools.get("nervebus_send").execute("call-payload-send", {
+				to_team: "team-b",
+				summary: "with payload",
+				payload: { rows: [1, 2, 3], note: "structured" },
+			});
+			const sent = published.find((p) => p.summary === "with payload");
+			assert.ok(sent, "send with payload must publish");
+			assert.deepEqual(sent.payload, { rows: [1, 2, 3], note: "structured" });
+
+			await pi.tools.get("nervebus_send").execute("call-payload-none", {
+				to_team: "team-b",
+				summary: "no payload",
+			});
+			const noPayload = published.find((p) => p.summary === "no payload");
+			assert.ok(noPayload, "send without payload must publish");
+			assert.ok(!("payload" in noPayload), "payload key must be omitted when unset");
+
+			await pi.tools.get("nervebus_reply").execute("call-payload-reply", {
+				summary: "reply with payload",
+				payload: { verdict: "ok" },
+			});
+			const replied = published.find((p) => p.summary === "reply with payload");
+			assert.ok(replied, "reply with payload must publish");
+			assert.equal(replied.kind, "response");
+			assert.deepEqual(replied.payload, { verdict: "ok" });
+			// A direct request without reply_to is answered direct to its sender.
+			assert.deepEqual([replied.delivery, replied.to_team, replied.to_ws, replied.to], ["direct", "team-b", "wb", "pb"]);
+			// Delivery is passed through; only delivery=direct keeps agent addressing.
+			await pi.tools.get("nervebus_send").execute("call-direct", {
+				delivery: "direct", to_team: "team-c", to_ws: "wc", to: "pc", summary: "direct send",
+			});
+			const d = published.find((p) => p.summary === "direct send");
+			assert.deepEqual([d.delivery, d.to_team, d.to_ws, d.to], ["direct", "team-c", "wc", "pc"]);
+			await pi.tools.get("nervebus_send").execute("call-queue", {
+				delivery: "queue", to_team: "team-c", to: "ignored", summary: "queue send",
+			});
+			const q = published.find((p) => p.summary === "queue send");
+			assert.equal(q.delivery, "queue");
+			assert.equal(q.to, undefined, "a queue send names no agent");
+			await assert.rejects(
+				pi.tools.get("nervebus_send").execute("call-rt", { delivery: "queue", to_team: "team-c", reply_to_team: "team-b", summary: "x" }),
+				/reply_to_mode is required/,
+			);
+			console.log("  ok  payload passthrough (send + reply, omitted when unset)");
+		},
+	);
+}
+
+async function testSendHopPropagation() {
+	await withJoinedFixture(
+		{
+			team: "team-b",
+			ws: "ws-b",
+			agent: "pi_b",
+			subject: "agents.inbox.team-c.request",
+			messages: [{ seq: 1, ack_token: "h1", envelope: { id: "evt_hop_src", team: "team-a", ws: "wa", from: "pa", kind: "request", trace_id: "trc_hop_1", corr_id: "corr_hop_1", hop: 1, max_hops: 3, summary: "relay me" } }],
+		},
+		async (pi, published) => {
+			const send = (id, params) => pi.tools.get("nervebus_send").execute(id, { to_team: "team-c", ...params });
+			// Matching trace/corr never inherits: two sends on the incoming trace stay at hop 0.
+			await send("call-hop-a", { trace_id: "trc_hop_1", corr_id: "corr_hop_1", summary: "loop one" });
+			await send("call-hop-b", { trace_id: "trc_hop_1", summary: "loop two" });
+			for (const sum of ["loop one", "loop two"]) {
+				const m = published.find((p) => p.summary === sum);
+				assert.ok(m, `${sum} must publish`);
+				assert.equal(m.parent_id, undefined, "trace match must not attach parent_id");
+				assert.equal(m.hop, 0, "trace match must stay at hop 0");
+				assert.equal(m.max_hops, 8, "trace match must use the default max_hops");
+			}
+
+			// Explicit parent_id of a pending message: hop+1, max_hops clamped to the parent's.
+			await send("call-hop-relay", { trace_id: "trc_hop_1", parent_id: "evt_hop_src", max_hops: 10, summary: "forwarded" });
+			const relayed = published.find((p) => p.summary === "forwarded");
+			assert.ok(relayed, "relayed send must publish");
+			assert.equal(relayed.parent_id, "evt_hop_src");
+			assert.equal(relayed.hop, 2, "explicit relay must be parent hop+1");
+			assert.equal(relayed.max_hops, 3, "must not exceed parent max_hops");
+
+			// Preflight: an over-budget hop is refused locally, not published (the bridge also rejects it).
+			await assert.rejects(
+				() => send("call-hop-exhausted", { parent_id: "evt_hop_src", hop: 3, summary: "doomed" }),
+				/Hop budget exhausted/,
+			);
+			assert.ok(!published.some((p) => p.summary === "doomed"), "doomed message must not publish");
+
+			// Explicit unknown parent_id must not steal relay hop/max_hops from a different pending trace.
+			await pi.tools.get("nervebus_send").execute("call-hop-explicit", {
+				to_team: "team-c",
+				trace_id: "trc_hop_1",
+				parent_id: "evt_external_parent",
+				summary: "explicit parent",
+			});
+			const explicit = published.find((p) => p.summary === "explicit parent");
+			assert.ok(explicit, "explicit parent send must publish");
+			assert.equal(explicit.parent_id, "evt_external_parent");
+			assert.equal(explicit.hop, 0, "must not mix hop from unrelated pending trace");
+			assert.equal(explicit.max_hops, undefined, "must omit max_hops so bridge inherits parent budget");
+
+			await assert.rejects(
+				() => pi.tools.get("nervebus_send").execute("call-hop-neg", {
+					to_team: "team-c",
+					hop: -1,
+					summary: "bad hop",
+				}),
+				/Invalid hop/,
+			);
+			console.log("  ok  send hop propagation (explicit relay only, clamp, preflight, rejects negative)");
+		},
+	);
+}
+
+async function testExpiredMessageSkipped() {
+	const sent = [];
+	await withJoinedFixture(
+		{
+			team: "team-b",
+			ws: "ws-b",
+			agent: "pi_b",
+			subject: "agents.inbox.team-b.request",
+			sent,
+			messages: [
+				{
+					seq: 1,
+					ack_token: "exp1",
+					envelope: {
+						id: "evt_expired_1",
+						team: "team-a",
+						ws: "wa",
+						from: "pa",
+						kind: "request",
+						expires_at: "2020-01-01T00:00:00Z",
+						summary: "expired task",
+					},
+				},
+			],
+		},
+		async (_pi, _published, acks) => {
+			await waitFor(() => acks.some((a) => a.ack_token === "exp1"));
+			assert.equal(sent.length, 0, "expired message must not trigger a Pi turn");
+			assert.ok(acks.some((a) => a.ack_token === "exp1" && a.action === "ack"), "expired message must be acked");
+			console.log("  ok  expired message skipped and acked without triggering turn");
+		},
+	);
+}
+
+async function testStartupAutoJoinBackoff() {
+	let healthAttempts = 0;
 	const srv = await serve((req, res) => {
 		if (req.url === "/healthz") {
+			healthAttempts += 1;
+			if (healthAttempts <= 2) {
+				return res.writeHead(503, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: false }));
+			}
 			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
 		}
 		if (req.url === "/api/whoami") {
-			return res
-				.writeHead(200, { "Content-Type": "application/json" })
-				.end(JSON.stringify({ team: "team-a", default_ws: "ws-a", name: "pi_a", protocol_version: 1 }));
-		}
-		if (req.url === "/api/inbox/ack") {
-			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
-		}
-		if (req.url?.startsWith("/api/inbox?team=")) {
-			return res.writeHead(200, { "Content-Type": "application/json" }).end(
-				JSON.stringify({
-					messages: [
-						{ seq: 1, ack_token: "p1", envelope: { id: "evt_payload_src", team: "team-b", ws: "wb", from: "pb", kind: "request", corr_id: "cp1", summary: "needs data" } },
-					],
-				}),
-			);
+			return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ team: "team-b", default_ws: "ws-b", name: "pi_retry", protocol_version: 1 }));
 		}
 		if (req.url?.startsWith("/api/inbox?")) {
 			const t = setTimeout(() => {
@@ -661,71 +1045,491 @@ async function testPayloadPassthrough() {
 			res.on("close", () => clearTimeout(t));
 			return;
 		}
-		if (req.url === "/api/events" && req.method === "POST") {
-			let body = "";
-			req.on("data", (c) => (body += c));
-			req.on("end", () => {
-				published.push(JSON.parse(body));
-				res.writeHead(202, { "Content-Type": "application/json" }).end(
-					JSON.stringify({ id: "evt_x", subject: "agents.inbox.team-a.request", seq: published.length }),
-				);
-			});
-			return;
+		if (req.url === "/api/events") {
+			req.resume();
+			return req.on("end", () => res.writeHead(202, { "Content-Type": "application/json" }).end(JSON.stringify({ id: "evt_ok", subject: "s", seq: 1 })));
 		}
 		res.writeHead(404).end();
 	});
-
+	const origSetTimeout = globalThis.setTimeout;
+	const origEnv = { MSGBUS_URL: process.env.MSGBUS_URL, MSGBUS_TEAM: process.env.MSGBUS_TEAM, MSGBUS_AGENT: process.env.MSGBUS_AGENT };
+	const retryDelays = [];
+	const retryCallbacks = [];
+	globalThis.setTimeout = (fn, ms, ...args) => {
+		if (ms === 1000 || ms === 2000 || ms === 4000 || ms === 8000 || ms === 16000 || ms === 30000) {
+			retryDelays.push(ms);
+			retryCallbacks.push(() => fn(...args));
+			return { unref() {} };
+		}
+		return origSetTimeout(fn, ms, ...args);
+	};
+	process.env.MSGBUS_URL = srv.url;
+	process.env.MSGBUS_TEAM = "team-b";
+	process.env.MSGBUS_AGENT = "pi_retry";
+	const notes = [];
+	const pi = makeMockPi();
+	ext(pi);
 	try {
-		const pi = makeMockPi();
-		ext(pi);
-		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx([]));
-		await new Promise((r) => setTimeout(r, 250));
-
-		// send with payload -> published envelope carries it.
-		await pi.tools.get("nervebus_send").execute("call-payload-send", {
-			to_team: "team-b",
-			summary: "with payload",
-			payload: { rows: [1, 2, 3], note: "structured" },
-		});
-		const sent = published.find((p) => p.summary === "with payload");
-		assert.ok(sent, "send with payload must publish");
-		assert.deepEqual(sent.payload, { rows: [1, 2, 3], note: "structured" });
-
-		// send without payload -> key omitted (not null/undefined in JSON).
-		await pi.tools.get("nervebus_send").execute("call-payload-none", {
-			to_team: "team-b",
-			summary: "no payload",
-		});
-		const noPayload = published.find((p) => p.summary === "no payload");
-		assert.ok(noPayload, "send without payload must publish");
-		assert.ok(!("payload" in noPayload), "payload key must be omitted when unset");
-
-		// reply with payload -> published response carries it.
-		await pi.tools.get("nervebus_reply").execute("call-payload-reply", {
-			summary: "reply with payload",
-			payload: { verdict: "ok" },
-		});
-		const replied = published.find((p) => p.summary === "reply with payload");
-		assert.ok(replied, "reply with payload must publish");
-		assert.equal(replied.kind, "response");
-		assert.deepEqual(replied.payload, { verdict: "ok" });
-
-		// Stop the background long-poll so the process can exit (other tests do the same).
-		await pi.commands.get("nervebus").handler("leave", makeCtx([]));
-
-		console.log("  ok  payload passthrough (send + reply, omitted when unset)");
+		const ctx = makeCtx(notes);
+		await pi.handlers.get("session_start")({}, ctx);
+		assert.deepEqual(retryDelays, [1000], "first retry delay must be 1000ms");
+		retryCallbacks.shift()();
+		await new Promise((r) => origSetTimeout(r, 80));
+		assert.deepEqual(retryDelays, [1000, 2000], "second retry delay must double to 2000ms");
+		retryCallbacks.shift()();
+		await new Promise((r) => origSetTimeout(r, 120));
+		assert.ok(notes.some((n) => n.msg.includes("Joined Nervebus: team-b/ws-b/pi_retry")), `expected eventual join, got ${JSON.stringify(notes)}`);
+		await pi.commands.get("nervebus").handler("leave", ctx);
+		console.log("  ok  startup auto-join backoff escalates (1000ms -> 2000ms -> join)");
 	} finally {
+		globalThis.setTimeout = origSetTimeout;
+		for (const [k, v] of Object.entries(origEnv)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
 		srv.server.closeAllConnections?.();
 		srv.server.close();
 	}
 }
 
+async function testSelfTeamReply() {
+	await withJoinedFixture(
+		{
+			team: "team-b",
+			ws: "ws-b",
+			agent: "pi_b",
+			subject: "agents.inbox.team-b.request",
+			messages: [{
+				seq: 1,
+				ack_token: "st1",
+				envelope: {
+					id: "evt_self_rt_1",
+					team: "team-a",
+					ws: "ws-a",
+					from: "alice",
+					kind: "request",
+					delivery: "queue",
+					to_team: "team-b",
+					reply_to: { team: "team-b", corr_id: "c_self_rt", mode: "queue" },
+					summary: "reply local team",
+				},
+			}],
+		},
+		async (pi, published) => {
+			await pi.tools.get("nervebus_reply").execute("call-self-rt", { summary: "local queue" });
+			const rep = published.find((p) => p.summary === "local queue");
+			assert.ok(rep, "reply must publish");
+			assert.equal(rep.delivery, "queue", "reply_to.mode=queue must answer the team queue");
+			assert.equal(rep.to_team, "team-b");
+			assert.equal(rep.to, undefined, "a queue reply names no agent");
+			assert.equal(rep.corr_id, "c_self_rt");
+			console.log("  ok  reply_to.mode=queue answers the team work queue");
+		},
+	);
+}
+
+// commit-after-effect: a throwing pi.sendMessage must not lose the message or leak queue state.
+async function testDeliveryCommitAfterEffect() {
+	const env = { id: "evt_retry_1", team: "team-x", ws: "wx", from: "px", kind: "request", corr_id: "cr_retry", summary: "retry me" };
+	const sent = [];
+	let failures = 1;
+	const delivered = [];
+	sent.push = (item) => {
+		if (failures-- > 0) throw new Error("pi boom");
+		delivered.push(item);
+		return delivered.length;
+	};
+	const notes = [];
+	await withJoinedFixture(
+		{ sent, notes, messages: [{ seq: 1, ack_token: "rt1", envelope: env }] },
+		async (_pi, _published, acks) => {
+			await waitFor(() => delivered.length >= 1 && acks.length > 0);
+			await new Promise((r) => setTimeout(r, 120)); // a second delivery, if any, would land here
+			assert.equal(delivered.length, 1, "redelivery must reach Pi exactly once after one failure");
+			assert.ok(notes.some((n) => /delivery failed/.test(n.msg)), "failure must be surfaced as a warning");
+			assert.ok(acks.length > 0 && acks.every((a) => a.action === "ack"), "must ack (never nak) once delivered");
+		},
+	);
+
+	// At the pending cap, a failed delivery restores the evicted head.
+	const batch = Array.from({ length: 65 }, (_, i) => ({
+		seq: i + 1,
+		ack_token: `cap${i}`,
+		envelope: { id: `evt_cap_${i}`, team: "team-x", ws: "wx", from: "px", kind: "request", corr_id: `cc${i}`, summary: `m${i}` },
+	}));
+	const capSent = [];
+	capSent.push = (item) => {
+		if (item.msg?.details?.id === "evt_cap_64") throw new Error("pi boom");
+		return 1;
+	};
+	const capAcks = [];
+	await withJoinedFixture(
+		{ sent: capSent, messages: batch },
+		async (pi, published, acks) => {
+			await waitFor(() => acks.some((a) => a.ack_token === "cap63"));
+			await new Promise((r) => setTimeout(r, 120));
+			capAcks.push(...acks);
+			assert.ok(!acks.some((a) => a.ack_token === "cap64"), "failed item must stay unacked");
+			await pi.tools.get("nervebus_reply").execute("call-cap-head", { reply_to_id: "evt_cap_0", summary: "head still pending" });
+			assert.ok(published.some((p) => p.summary === "head still pending"), "evicted head must be restored on rollback");
+		},
+	);
+	assert.ok(capAcks.some((a) => a.ack_token === "cap63"), "earlier items are acked");
+	console.log("  ok  delivery commit-after-effect (retry once, cap-eviction rollback)");
+}
+
+// The reply tool tells agents to omit delivery so a direct request is answered direct.
+async function testReplyDeliveryGuidance() {
+	const pi = makeMockPi([]);
+	ext(pi);
+	const tool = pi.tools.get("nervebus_reply");
+	assert.match(tool.description, /OMIT delivery, to_team, to_ws and to/);
+	assert.match(tool.description, /direct request -> direct reply/);
+	assert.match(tool.parameters.properties.delivery.description, /^OMIT to mirror the request/);
+	console.log("  ok  reply tool says to omit delivery");
+}
+
+// pending-reply cap: an in-flight reply is never evicted (a failed publish stays retryable);
+// the oldest idle entry is evicted instead, with a warning.
+async function testPendingCap() {
+	const makePending = (i) => ({
+		seq: i + 1,
+		ack_token: `pc${i}`,
+		envelope: { id: `evt_pc_${i}`, team: "team-x", ws: "wx", from: "px", kind: "request", corr_id: `cpc${i}`, summary: `m${i}` },
+	});
+	const messages = [makePending(0)];
+	const ctl = { failNext: true };
+	const notes = [];
+	await withJoinedFixture({ messages, notes, delayMs: 500, ctl }, async (pi, published) => {
+		const reply = pi.tools.get("nervebus_reply");
+		const failing = reply.execute("call-pc-fail", { reply_to_id: "evt_pc_0", summary: "will fail" }).then(() => null, (err) => err);
+		for (let i = 1; i <= 64; i++) messages.push(makePending(i));
+		await waitFor(() => notes.some((n) => /queue full/.test(n.msg)));
+		assert.ok(await failing, "publish failure must reject the reply");
+		await reply.execute("call-pc-retry", { reply_to_id: "evt_pc_0", summary: "retry ok" });
+		assert.ok(published.some((p) => p.summary === "retry ok"), "in-flight entry must survive the cap and stay retryable");
+		await assert.rejects(() => reply.execute("call-pc-gone", { reply_to_id: "evt_pc_1", summary: "gone" }), /No pending Nervebus message/);
+		assert.ok(notes.some((n) => /queue full/.test(n.msg) && /evt_pc_1/.test(n.msg)), "evicting an unreplied entry must warn");
+	});
+	console.log("  ok  pending-reply cap (in-flight kept, eviction warned)");
+}
+
+// expired / hop-limit messages are remembered after local handling, so redelivery is a plain ack.
+async function testSeenAfterEarlyReturn() {
+	const base = { team: "team-a", ws: "wa", from: "pa", kind: "request" };
+	const notes = [];
+	await withJoinedFixture(
+		{ notes, messages: [{ seq: 1, ack_token: "ex1", envelope: { ...base, id: "evt_seen_exp", expires_at: "2020-01-01T00:00:00Z", summary: "old" } }] },
+		async () => {
+			await waitFor(() => notes.some((n) => /skipped expired/.test(n.msg)));
+			await new Promise((r) => setTimeout(r, 150)); // redeliveries land here
+			assert.equal(notes.filter((n) => /skipped expired/.test(n.msg)).length, 1, "expired handled once despite redelivery");
+		},
+	);
+	const hopNotes = [];
+	await withJoinedFixture(
+		{ notes: hopNotes, messages: [{ seq: 1, ack_token: "hp1", envelope: { ...base, id: "evt_seen_hop", hop: 8, max_hops: 8, summary: "deep" } }] },
+		async (_pi, published) => {
+			await waitFor(() => hopNotes.some((n) => /hop limit/.test(n.msg)));
+			await new Promise((r) => setTimeout(r, 150)); // redeliveries land here
+			assert.equal(hopNotes.filter((n) => /hop limit/.test(n.msg)).length, 1, "hop-limit handled once despite redelivery");
+			assert.equal(published.filter((p) => p.payload?.reason === "hop_limit_exceeded").length, 1);
+		},
+	);
+	console.log("  ok  expired/hop_limit recorded as seen after handling");
+}
+
+// no_reply removes the reply instruction and nervebus_reply refuses the message; a session never
+// receives its own broadcast or direct mail (queue work is kept) and never answers itself.
+async function testNoReply() {
+	const me = { team: "team-a", ws: "ws-a", from: "pi_a" };
+	const other = { team: "team-b", ws: "wb", from: "pb" };
+	const sent = [];
+	await withJoinedFixture(
+		{
+			sent,
+			messages: [
+				{ seq: 1, ack_token: "nr1", envelope: { ...other, id: "evt_nr_1", kind: "request", corr_id: "c_nr1", no_reply: true, summary: "fyi only" } },
+				{ seq: 2, ack_token: "nr2", envelope: { ...other, id: "evt_nr_2", kind: "request", corr_id: "c_nr2", summary: "real ask" } },
+				{ seq: 3, ack_token: "nr3", envelope: { ...me, id: "evt_own_direct", kind: "request", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", summary: "to myself" } },
+				{ seq: 4, ack_token: "nr4", envelope: { ...me, id: "evt_own_queue", kind: "request", delivery: "queue", to_team: "team-a", summary: "queue work" } },
+				{ seq: 5, ack_token: "nr5", envelope: { ...other, id: "evt_peer_direct", kind: "request", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", summary: "from a peer" } },
+				{ seq: 6, ack_token: "nr6", envelope: { ...other, id: "evt_loop_ask", kind: "request", delivery: "queue", to_team: "team-a", corr_id: "c_loop", reply_to: { mode: "direct", team: "team-a", ws: "ws-a", agent: "pi_a" }, summary: "answer me elsewhere" } },
+			],
+		},
+		async (pi, published, acks) => {
+			await waitFor(() => sent.some((m) => m.msg.content.includes("id=evt_loop_ask")));
+			const text = (id) => sent.find((m) => m.msg.content.includes(`id=${id}`))?.msg?.content;
+			assert.match(text("evt_nr_1"), /no_reply/);
+			assert.match(text("evt_nr_1"), /No reply expected/);
+			assert.doesNotMatch(text("evt_nr_1"), /Reply ONCE/, "no_reply must drop the reply instruction");
+			assert.match(text("evt_nr_2"), /Reply ONCE/);
+
+			assert.equal(text("evt_own_direct"), undefined, "own direct mail must not wake the session");
+			await waitFor(() => acks.some((a) => a.ack_token === "nr3" && a.action === "ack")); // acks are batched
+			assert.ok(text("evt_own_queue"), "queue work is never dropped");
+			assert.ok(text("evt_peer_direct"), "a peer's direct mail is delivered");
+
+			const reply = pi.tools.get("nervebus_reply");
+			await assert.rejects(() => reply.execute("nr-a", { summary: "oops", reply_to_id: "evt_nr_1" }), /marked no_reply/);
+			await assert.rejects(() => reply.execute("nr-b", { summary: "loop", reply_to_id: "evt_loop_ask" }), /reply to myself/);
+			assert.ok(!published.some((p) => p.summary === "oops" || p.summary === "loop"), "refused replies must not publish");
+			await reply.execute("nr-c", { summary: "ok", reply_to_id: "evt_nr_2" });
+			assert.ok(published.some((p) => p.summary === "ok"), "an ordinary message is still replyable");
+
+			const send = pi.tools.get("nervebus_send");
+			await send.execute("nr-d", { delivery: "queue", to_team: "team-b", summary: "no answer needed", no_reply: true });
+			await send.execute("nr-e", { delivery: "queue", to_team: "team-b", summary: "answer needed", reply_required: true });
+			assert.equal(published.find((p) => p.summary === "no answer needed").no_reply, true);
+			assert.equal(published.find((p) => p.summary === "answer needed").reply_required, true);
+			await assert.rejects(() => send.execute("nr-f", { delivery: "queue", to_team: "team-b", summary: "both", no_reply: true, reply_required: true }), /mutually exclusive/);
+		},
+	);
+	console.log("  ok  no_reply footer/reply guard, own direct skip, self-reply refused");
+}
+
+// A broadcast request is answered direct to its sender (no N*M echo); an explicit delivery wins.
+async function testBroadcastReplyDirect() {
+	const base = { team: "team-b", kind: "request", delivery: "broadcast", to_team: "team-a", corr_id: "c_bc" };
+	await withJoinedFixture(
+		{
+			messages: [
+				{ seq: 1, ack_token: "bc1", envelope: { ...base, id: "evt_bc_1", ws: "wb", from: "pb", summary: "bc one" } },
+				{ seq: 2, ack_token: "bc2", envelope: { ...base, id: "evt_bc_2", ws: "wb", from: "pb", summary: "bc two" } },
+				{ seq: 3, ack_token: "bc3", envelope: { ...base, id: "evt_bc_3", summary: "bc anon" } },
+			],
+		},
+		async (pi, published) => {
+			const reply = pi.tools.get("nervebus_reply");
+			await reply.execute("c1", { reply_to_id: "evt_bc_1", summary: "r1" });
+			await reply.execute("c2", { reply_to_id: "evt_bc_2", delivery: "broadcast", summary: "r2" });
+			await reply.execute("c3", { reply_to_id: "evt_bc_3", summary: "r3" });
+			const route = (summary) => {
+				const p = published.find((e) => e.summary === summary);
+				return [p.delivery, p.to_team, p.to_ws, p.to];
+			};
+			assert.deepEqual(route("r1"), ["direct", "team-b", "wb", "pb"], "broadcast request must be answered direct to the sender");
+			assert.deepEqual(route("r2"), ["broadcast", "team-b", undefined, undefined], "explicit delivery=broadcast must still work");
+			assert.deepEqual(route("r3"), ["queue", "team-b", undefined, undefined], "no sender ws/agent falls back to the queue");
+			console.log("  ok  broadcast reply defaults to direct (override and queue fallback kept)");
+		},
+	);
+}
+
+// -ref alone stays a request; artifact needs artifact_type, review or an explicit kind.
+async function testSendKindInference() {
+	await withJoinedFixture({ messages: [] }, async (pi, published) => {
+		const send = (id, params) => pi.tools.get("nervebus_send").execute(id, { to_team: "team-c", ...params });
+		await send("k1", { summary: "ref only", ref: "https://example.com/a" });
+		await send("k2", { summary: "typed", artifact_type: "spec", ref: "https://example.com/a" });
+		await send("k3", { summary: "explicit", kind: "artifact", ref: "https://example.com/a" });
+		const kind = (summary) => published.find((e) => e.summary === summary).kind;
+		assert.equal(kind("ref only"), "request", "ref alone must not promote to artifact");
+		assert.equal(published.find((e) => e.summary === "ref only").refs?.length, 1, "ref is still attached");
+		assert.equal(kind("typed"), "artifact");
+		assert.equal(kind("explicit"), "artifact");
+		console.log("  ok  send keeps kind=request for ref alone");
+	});
+}
+
+// Header shows delivery always and the hop budget once relayed or non-default; footer flags relays.
+async function testIncomingHeaderAndRelay() {
+	const base = { team: "team-x", ws: "wx", from: "px", kind: "request", delivery: "direct" };
+	const sent = [];
+	await withJoinedFixture(
+		{
+			sent,
+			messages: [
+				{ seq: 1, ack_token: "hd1", envelope: { ...base, id: "evt_hd_1", summary: "plain" } },
+				{ seq: 2, ack_token: "hd2", envelope: { ...base, id: "evt_hd_2", hop: 0, max_hops: 5, summary: "short budget" } },
+				{ seq: 3, ack_token: "hd3", envelope: { ...base, id: "evt_hd_3", hop: 1, max_hops: 8, summary: "relayed", reply_to: { team: "master", ws: "wm", agent: "agy", corr_id: "c", mode: "direct" } } },
+				{ seq: 4, ack_token: "hd4", envelope: { ...base, id: "evt_hd_4", summary: "self rt", reply_to: { team: "team-x", ws: "wx", agent: "px", corr_id: "c", mode: "direct" } } },
+			],
+		},
+		async () => {
+			const contentOf = (id) => sent.map((s) => s.msg.content).find((c) => c.includes(`id=${id}`));
+			assert.match(contentOf("evt_hd_1"), /\(id=evt_hd_1 kind=request .*delivery=direct\)/);
+			assert.doesNotMatch(contentOf("evt_hd_1"), /hop=/, "hop 0 with the default budget stays hidden");
+			assert.match(contentOf("evt_hd_2"), /delivery=direct hop=0\/5/);
+			assert.match(contentOf("evt_hd_3"), /hop=1\/8/);
+			assert.match(contentOf("evt_hd_3"), /reply_to is not the sender: nervebus_reply \(reply_to_id=<id>\) answers reply_to directly; to forward the work instead, call nervebus_send with parent_id=<id>/);
+			assert.doesNotMatch(contentOf("evt_hd_1"), /reply_to is not the sender/);
+			assert.doesNotMatch(contentOf("evt_hd_4"), /reply_to is not the sender/, "reply_to equal to the sender is not a relay");
+			console.log("  ok  incoming header shows delivery/hop; footer flags relayed reply_to");
+		},
+	);
+}
+
+// Footer guidance matches SKILL.md v1.10: receipts/events never print "Reply ONCE".
+async function testIncomingFooters() {
+	const cases = [
+		{ kind: "response", expectsReply: false, rt: { team: "master", corr_id: "corr_r15_review_done" }, want: "reply_to=master#corr_r15_review_done" },
+		{ kind: "event", expectsReply: false, rt: { team: "master", ws: "ws_m", agent: "agy", corr_id: "corr_1" }, want: "reply_to=master/ws_m/agy#corr_1" },
+		{ kind: "request", expectsReply: true, rt: { team: "master", corr_id: "corr_r15_review_done" }, want: "reply_to=master#corr_r15_review_done" },
+		{ kind: "artifact", expectsReply: true, rt: { team: "master", ws: "ws_m", agent: "agy", corr_id: "corr_1" }, want: "reply_to=master/ws_m/agy#corr_1" },
+	];
+	const sent = [];
+	await withJoinedFixture(
+		{
+			sent,
+			messages: cases.map(({ kind, rt }, i) => ({ seq: i + 1, ack_token: `ft_${kind}`, envelope: { id: `evt_ft_${kind}`, team: "team-x", ws: "wx", from: "px", kind, corr_id: `c_${kind}`, reply_to: rt, summary: "body a\\nb", payload: { verdict: "ok", n: 3 } } })),
+		},
+		async () => {
+			await waitFor(() => sent.length >= cases.length);
+			for (const { kind, expectsReply, rt, want } of cases) {
+				const content = sent.find((m) => m.msg.content.includes(`id=evt_ft_${kind}`))?.msg?.content ?? "";
+					assert.ok(content.includes(want), `${kind} must render full reply_to (want ${want})`);
+					if (expectsReply) {
+						assert.match(content, /Reply ONCE/, `${kind} must prompt a reply`);
+						assert.match(content, /If the body says no reply is needed \(or is a pure receipt, Rule 8\), do NOT reply/, `${kind} must include Rule 8 override`);
+						assert.match(content, /do NOT also call nervebus_reply/);
+						assert.match(content, /Pass reply_to_id=<the id= value above, evt_\.\.\.>/);
+						assert.match(content, /Put structured JSON in the tool's payload argument, never inside summary/);
+						assert.match(content, /\(the body wins over this footer\)/);
+						assert.match(content, /^Format: `STATUS: <TOKEN> - <headline>`/m);
+					} else {
+						assert.doesNotMatch(content, /Reply ONCE/, `${kind} must not print Reply ONCE`);
+						assert.match(content, /do not reply unless the body asks a question or requests work\/a reply \(Rule 8\)/);
+						assert.match(content, /^Format \(if replying\): `STATUS: <TOKEN> - <headline>`/m, `${kind} must prefix the Format line once`);
+						assert.doesNotMatch(content, /Format \(if replying\): Format:/);
+					}
+					assert.ok(content.includes("body a\\nb"), "literal backslash-n in summary must pass through verbatim");
+					const lines = content.split("\n");
+					const start = lines.indexOf("[received envelope.payload (structured data; do NOT paste it into your summary)]");
+					assert.ok(start >= 0 && lines[start + 1] === '{"verdict":"ok","n":3}' && lines[start + 2] === "[end envelope.payload]", `${kind} must label incoming payload as a separate block`);
+					assert.ok(!lines.some((l) => l.startsWith("payload: ")), "no bare payload: line");
+			}
+		},
+	);
+	console.log("  ok  incoming footers match Rule 8 per kind");
+}
+
+// A reply whose hop would reach max_hops fails before publish and releases in-flight state.
+async function testReplyPreflight() {
+	await withJoinedFixture(
+		{ messages: [{ seq: 1, ack_token: "rp1", envelope: { id: "evt_rp_1", team: "team-x", ws: "wx", from: "px", kind: "request", corr_id: "c_rp", hop: 2, max_hops: 3, summary: "last hop" } }] },
+		async (pi, published) => {
+			const reply = pi.tools.get("nervebus_reply");
+			for (let i = 0; i < 2; i++) {
+				await assert.rejects(() => reply.execute(`call-rp-${i}`, { summary: "doomed reply", reply_to_id: "evt_rp_1" }), /Hop budget exhausted/);
+			}
+			assert.ok(!published.some((p) => p.summary === "doomed reply"), "doomed reply must not publish");
+		},
+	);
+	console.log("  ok  reply preflight (rejected before publish, in-flight released)");
+}
+
+async function testNoAuthRejected() {
+	// A no-auth bridge (presence_v1 only, auth_enabled=false) is rejected with a clear
+	// auth-required error before any /hub/* call.
+	const hubPaths = [];
+	const noAuth = await serveRaw((req, res) => {
+		const path = new URL(req.url, "http://127.0.0.1").pathname;
+		if (path.startsWith("/hub/")) hubPaths.push(path);
+		if (path === "/healthz") return writeJSON(res, 200, { ok: true });
+		if (path === "/api/whoami") {
+			return writeJSON(res, 200, { auth_enabled: false, role: "operator", name: "human", team: "", default_ws: "", protocol_version: 1, capabilities: ["presence_v1"] });
+		}
+		writeJSON(res, 404, {});
+	});
+	try {
+		const notes = [];
+		const pi = makeMockPi();
+		ext(pi);
+		await pi.commands.get("nervebus").handler(`join t a w --url ${noAuth.url}`, makeCtx(notes));
+		assert.equal(notes[0].level, "error");
+		assert.match(notes[0].msg, /without token authentication/);
+		assert.match(notes[0].msg, /-auth-file/);
+		await new Promise((r) => setTimeout(r, 100));
+		assert.deepEqual(hubPaths, [], "no /hub/* call against a no-auth bridge");
+	} finally {
+		noAuth.server.close();
+	}
+	console.log("  ok  no-auth bridge rejected before /hub/join");
+}
+
+async function testHubOnly() {
+	// A bridge without hub_v2 is rejected; there is no legacy polling fallback.
+	let inboxHits = 0;
+	const legacy = await serveRaw((req, res) => {
+		const path = new URL(req.url, "http://127.0.0.1").pathname;
+		if (path === "/healthz") return writeJSON(res, 200, { ok: true });
+		if (path === "/api/whoami") return writeJSON(res, 200, { team: "t", default_ws: "w", name: "a", protocol_version: 1 });
+		if (path.startsWith("/api/inbox")) inboxHits += 1;
+		writeJSON(res, 404, {});
+	});
+	try {
+		const notes = [];
+		const pi = makeMockPi();
+		ext(pi);
+		await pi.commands.get("nervebus").handler(`join t a w --url ${legacy.url}`, makeCtx(notes));
+		assert.equal(notes[0].level, "error");
+		assert.match(notes[0].msg, /hub_v2/);
+		await new Promise((r) => setTimeout(r, 100));
+		assert.equal(inboxHits, 0, "no legacy inbox fallback");
+	} finally {
+		legacy.server.close();
+	}
+
+	// A revoked token on the hub stream tears the session down once.
+	let streamHits = 0;
+	const revoked = await serveRaw((req, res) => {
+		const path = new URL(req.url, "http://127.0.0.1").pathname;
+		if (path === "/healthz") return writeJSON(res, 200, { ok: true });
+		if (path === "/api/whoami") return writeJSON(res, 200, { team: "t", default_ws: "w", name: "a", protocol_version: 1, capabilities: ["hub_v2"] });
+		if (path === "/hub/join") return writeJSON(res, 202, { joined: true });
+		if (path === "/hub/leave") return writeJSON(res, 200, {});
+		if (path === "/hub/agent") {
+			streamHits += 1;
+			return writeJSON(res, 401, { error: "revoked" });
+		}
+		writeJSON(res, 404, {});
+	});
+	try {
+		const notes = [];
+		const pi = makeMockPi();
+		ext(pi);
+		await pi.commands.get("nervebus").handler(`join t a w --url ${revoked.url}`, makeCtx(notes));
+		await waitFor(() => notes.some((n) => /Left Nervebus/.test(n.msg)));
+		assert.equal(notes.filter((n) => n.level === "error" && /auth failed.*disconnecting/.test(n.msg)).length, 1);
+		assert.equal(streamHits, 1, "no retry after auth failure");
+	} finally {
+		revoked.server.closeAllConnections?.();
+		revoked.server.close();
+	}
+
+	const src = readFileSync(new URL("./nervebus.ts", import.meta.url), "utf8");
+	for (const gone of ["/api/inbox", "runPollLoop", "deliver_new", "MSGBUS_CONSUMER", "heartbeatIntervalMs", "nextEmptyFloor"]) {
+		assert.ok(!src.includes(gone), `legacy path ${gone} must be gone`);
+	}
+	console.log("  ok  hub-only: non-hub bridge rejected, auth teardown, no legacy code");
+}
+
 console.log("Running Pi Nervebus extension tests...");
 await testValidationAndProbe();
 await testQueueDedupRetry();
-await testReconnectAndAuthTeardown();
 await testSharedContractFixtures();
 await testReplyGuardrails();
 await testConcurrentReplyGuard();
 await testPayloadPassthrough();
+await testSendHopPropagation();
+await testExpiredMessageSkipped();
+await testStartupAutoJoinBackoff();
+await testSelfTeamReply();
+await testDeliveryCommitAfterEffect();
+await testPendingCap();
+await testReplyDeliveryGuidance();
+await testSeenAfterEarlyReturn();
+await testIncomingFooters();
+await testBroadcastReplyDirect();
+await testNoReply();
+await testSendKindInference();
+await testIncomingHeaderAndRelay();
+await testReplyPreflight();
+await testHubV2Stream();
+await testHubDedup();
+await testHubDedupTail();
+await testHubBlankLines();
+await testHubOnly();
+await testNoAuthRejected();
 console.log("PASS: integrations/pi/nervebus.test.mjs");

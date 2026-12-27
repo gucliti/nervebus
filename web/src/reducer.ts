@@ -2,9 +2,6 @@ import {
   AgentRecord,
   AgentState,
   BusState,
-  CrossTeamRecord,
-  CrossWsRecord,
-  EdgeRecord,
   Envelope,
   PresenceEntry,
   PresenceSnapshot,
@@ -13,7 +10,106 @@ import {
 
 export const PRESENCE_TTL_MS = 180_000;
 export const EDGE_ACTIVE_MS = 3_000;
-const MAX_EVENTS = 10_000;
+
+export interface BusBounds {
+  agents: number;
+  workspaces: number;
+  reviews: number;
+  edges: number;
+  crossWs: number;
+  crossTeam: number;
+}
+
+export const DEFAULT_BOUNDS: BusBounds = {
+  agents: 1000,
+  workspaces: 500,
+  reviews: 1000,
+  edges: 2000,
+  crossWs: 500,
+  crossTeam: 500,
+};
+
+// Mutates map down to cap, evicting entries matching isEvictableFirst in insertion
+// order, then the oldest remaining. Returns the evicted keys. Callers pass a copy.
+export function trimBoundedMap<K, V>(
+  map: Map<K, V>,
+  cap: number,
+  isEvictableFirst: (value: V, key: K) => boolean = () => false,
+): K[] {
+  const evicted: K[] = [];
+  let excess = map.size - Math.max(0, cap);
+  if (excess <= 0) return evicted;
+  for (const [k, v] of map) {
+    if (excess <= 0) break;
+    if (!isEvictableFirst(v, k)) continue;
+    map.delete(k);
+    evicted.push(k);
+    excess--;
+  }
+  for (const k of map.keys()) {
+    if (excess <= 0) break;
+    map.delete(k);
+    evicted.push(k);
+    excess--;
+  }
+  return evicted;
+}
+
+function trimmedCopy<K, V>(
+  map: Map<K, V>,
+  cap: number,
+  isEvictableFirst?: (value: V, key: K) => boolean,
+): { map: Map<K, V>; evicted: K[] } {
+  if (map.size <= cap) return { map, evicted: [] };
+  const copy = new Map(map);
+  return { map: copy, evicted: trimBoundedMap(copy, cap, isEvictableFirst) };
+}
+
+function referencedWorkspaces(agents: Map<string, AgentRecord>, events: Map<string, Envelope>): Set<string> {
+  const refs = new Set<string>();
+  for (const a of agents.values()) refs.add(a.ws);
+  for (const e of events.values()) {
+    if (e.ws) refs.add(e.ws);
+    if (e.to_ws) refs.add(e.to_ws);
+  }
+  return refs;
+}
+
+// Enforces every derived-map cap and drops edges/cross links left dangling by evictions.
+// Returns the same object when nothing exceeds a cap.
+export function enforceBounds(state: BusState, bounds: BusBounds = DEFAULT_BOUNDS): BusState {
+  const reviews = trimmedCopy(state.reviews, bounds.reviews, (r) => r.status !== 'pending');
+  const agents = trimmedCopy(state.agents, bounds.agents, (a) => a.state === 'offline');
+  let wsMap = state.workspaces;
+  let wsEvicted: string[] = [];
+  if (wsMap.size > bounds.workspaces) {
+    const refs = referencedWorkspaces(agents.map, state.events);
+    ({ map: wsMap, evicted: wsEvicted } = trimmedCopy(wsMap, bounds.workspaces, (_w, k) => !refs.has(k)));
+  }
+  let edgeSrc = state.edges;
+  if (agents.evicted.length > 0) {
+    const gone = new Set(agents.evicted);
+    edgeSrc = new Map([...edgeSrc].filter(([, e]) => !gone.has(e.srcKey) && !gone.has(e.dstKey)));
+  }
+  let crossSrc = state.crossWs;
+  if (wsEvicted.length > 0) {
+    const gone = new Set(wsEvicted);
+    crossSrc = new Map([...crossSrc].filter(([, c]) => !gone.has(c.fromWs) && !gone.has(c.toWs)));
+  }
+  const edges = trimmedCopy(edgeSrc, bounds.edges);
+  const crossWs = trimmedCopy(crossSrc, bounds.crossWs);
+  const crossTeam = trimmedCopy(state.crossTeam, bounds.crossTeam);
+  const next = {
+    reviews: reviews.map,
+    agents: agents.map,
+    workspaces: wsMap,
+    edges: edges.map,
+    crossWs: crossWs.map,
+    crossTeam: crossTeam.map,
+  };
+  const unchanged = (Object.keys(next) as (keyof typeof next)[]).every((k) => next[k] === state[k]);
+  return unchanged ? state : { ...state, ...next };
+}
 
 export function createInitialBusState(): BusState {
   return {
@@ -48,43 +144,6 @@ function isValidAgentState(s?: string): s is AgentState {
   );
 }
 
-function appendBoundedEvent(
-  prevEvents: Map<string, Envelope>,
-  prevOrder: string[],
-  env: Envelope,
-): { events: Map<string, Envelope>; eventOrder: string[] } {
-  const events = new Map(prevEvents);
-  const eventOrder = [...prevOrder, env.id];
-  events.set(env.id, env);
-  while (events.size > MAX_EVENTS) {
-    const oldest = events.keys().next().value;
-    if (!oldest) break;
-    events.delete(oldest);
-    if (eventOrder[0] === oldest) eventOrder.shift();
-  }
-  return { events, eventOrder };
-}
-
-function upsertWorkspaces(
-  prev: Map<string, { ws: string; team: string }>,
-  env: Envelope,
-  senderTeam: string,
-  isPendingReview: boolean,
-): Map<string, { ws: string; team: string }> {
-  const workspaces = new Map(prev);
-  if (env.ws) {
-    workspaces.set(env.ws, { ws: env.ws, team: senderTeam });
-  }
-  if (env.to_ws && !isPendingReview) {
-    const existing = workspaces.get(env.to_ws);
-    workspaces.set(env.to_ws, {
-      ws: env.to_ws,
-      team: env.to_team || existing?.team || env.to_ws,
-    });
-  }
-  return workspaces;
-}
-
 export function isHeartbeatEvent(env: Envelope): boolean {
   if (env.kind !== 'event') return false;
   if (env.event_type) return env.event_type === 'heartbeat';
@@ -114,7 +173,7 @@ function upsertSenderAgent(
     lastSeenServerAt: authorityTs || prevSrc?.lastSeenServerAt || null,
   };
   if (env.kind === 'event' && isValidAgentState(env.state)) {
-    // Heartbeats refresh liveness without clobbering blocked/error/done/offline state (ADR-0014 S1.3a).
+    // Heartbeats refresh liveness without clobbering blocked/error/done/offline state.
     const preserveState =
       isHeartbeatEvent(env) &&
       (nextSrc.state === 'blocked' ||
@@ -131,154 +190,34 @@ function upsertSenderAgent(
   return srcKey;
 }
 
-function recordP2PEdge(opts: {
-  agents: Map<string, AgentRecord>;
-  prevEdges: Map<string, EdgeRecord>;
-  env: Envelope;
-  srcKey: string;
-  senderTeam: string;
-  activeUntil: number;
-}): Map<string, EdgeRecord> {
-  const { agents, prevEdges, env, srcKey, senderTeam, activeUntil } = opts;
-  const isBroadcast = !env.to || env.to === '*' || env.to === 'broadcast';
-  if (isBroadcast || env.kind === 'event' || (env.kind === 'artifact' && env.state === 'pending_review')) {
-    return prevEdges;
-  }
-
-  const destWs = env.to_ws || env.ws;
-  const dstKey = `${destWs}/${env.to}`;
-  if (!agents.has(dstKey)) {
-    agents.set(dstKey, {
-      key: dstKey,
-      ws: destWs,
-      team: env.to_team || senderTeam,
-      id: env.to!,
-      state: 'unknown',
-      summary: '',
-      stateUpdatedAt: null,
-      lastSeenAt: null,
-    });
-  }
-
-  const edges = new Map(prevEdges);
-  const edgeKey = `${srcKey}->${dstKey}`;
-  const prevEdge = edges.get(edgeKey);
-  edges.set(edgeKey, {
-    key: edgeKey,
-    srcKey,
-    dstKey,
-    srcWs: env.ws,
-    dstWs: destWs,
-    lastKind: env.kind,
-    lastSummary: env.summary || '',
-    lastTs: env.ts,
-    activeUntil: Math.max(prevEdge?.activeUntil ?? 0, activeUntil),
-    count: (prevEdge?.count ?? 0) + 1,
-  });
-  return edges;
-}
-
-function upsertFlowLink<T extends { count: number; activeUntil: number }>(
-  prev: Map<string, T>,
-  key: string,
-  build: (prevRec: T | undefined) => T,
-): Map<string, T> {
-  const next = new Map(prev);
-  next.set(key, build(next.get(key)));
-  return next;
-}
-
-function updateCrossLinks(
-  prev: BusState,
+function isConsistentToWs(
+  workspaces: Map<string, { ws: string; team: string }>,
   env: Envelope,
-  senderTeam: string,
-  isPendingReview: boolean,
-  activeUntil: number,
-): { crossWs: Map<string, CrossWsRecord>; crossTeam: Map<string, CrossTeamRecord> } {
-  if (isPendingReview) {
-    return { crossWs: prev.crossWs, crossTeam: prev.crossTeam };
-  }
-  const crossWs =
-    env.to_ws && env.to_ws !== env.ws
-      ? upsertFlowLink(prev.crossWs, `${env.ws}->${env.to_ws}`, (rec) => ({
-          key: `${env.ws}->${env.to_ws}`,
-          fromWs: env.ws,
-          toWs: env.to_ws!,
-          count: (rec?.count ?? 0) + 1,
-          lastTs: env.ts,
-          lastSummary: env.summary || '',
-          activeUntil: Math.max(rec?.activeUntil ?? 0, activeUntil),
-        }))
-      : prev.crossWs;
-
-  const crossTeam =
-    env.to_team && env.to_team !== senderTeam
-      ? upsertFlowLink(prev.crossTeam, `${senderTeam}->${env.to_team}`, (rec) => ({
-          key: `${senderTeam}->${env.to_team}`,
-          fromTeam: senderTeam,
-          toTeam: env.to_team!,
-          count: (rec?.count ?? 0) + 1,
-          lastTs: env.ts,
-          lastSummary: env.summary || '',
-          activeUntil: Math.max(rec?.activeUntil ?? 0, activeUntil),
-        }))
-      : prev.crossTeam;
-
-  return { crossWs, crossTeam };
+): boolean {
+  if (!env.to_ws) return false;
+  const known = workspaces.get(env.to_ws);
+  if (!known || !env.to_team) return true;
+  return known.team === env.to_team;
 }
 
-function updateReviews(
-  prev: Map<string, ReviewRecord>,
-  env: Envelope,
-  isPendingReview: boolean,
-): Map<string, ReviewRecord> {
-  if (isPendingReview) {
-    const next = new Map(prev);
-    next.set(env.id, { draftId: env.id, draft: env, status: 'pending' });
-    return next;
+function auditEventReason(env: Envelope): unknown {
+  if (env.kind !== 'event' || typeof env.payload !== 'object' || env.payload === null) {
+    return undefined;
   }
-  const draftKey = env.draft_id || env.corr_id;
-  if (!draftKey || !prev.has(draftKey)) return prev;
-
-  const existing = prev.get(draftKey)!;
-  if (existing.status !== 'pending') return prev;
-  if (env.kind === 'artifact' && env.approved_by) {
-    const next = new Map(prev);
-    next.set(draftKey, { ...existing, status: 'approved', decisionEvent: env });
-    return next;
-  }
-  if (env.kind === 'response' && env.state === 'rejected' && env.rejected_by) {
-    const next = new Map(prev);
-    next.set(draftKey, { ...existing, status: 'rejected', decisionEvent: env });
-    return next;
-  }
-  return prev;
+  return (env.payload as { reason?: unknown }).reason;
 }
 
 export function isHopLimitEvent(env: Envelope): boolean {
-  if (env.kind !== 'event' || typeof env.payload !== 'object' || env.payload === null) {
-    return false;
-  }
-  return (env.payload as { reason?: unknown }).reason === 'hop_limit_exceeded';
+  return auditEventReason(env) === 'hop_limit_exceeded';
 }
 
-function updatePendingCorrs(
-  prev: Map<string, Envelope>,
-  env: Envelope,
-  isCrossTeam: boolean,
-  isPendingReview: boolean,
-): Map<string, Envelope> {
-  const key = env.reply_to?.corr_id || env.corr_id;
-  if (!key) return prev;
-  const next = new Map(prev);
-  if (env.kind === 'response' || isHopLimitEvent(env)) {
-    next.delete(key);
-    if (env.corr_id && env.corr_id !== key) next.delete(env.corr_id);
-  } else if (env.kind === 'request' || (env.kind === 'artifact' && isCrossTeam && !isPendingReview)) {
-    // Keep the origin request pending: a forwarded hop must not overwrite it.
-    if (!next.has(key)) next.set(key, env);
-  }
-  return next;
+export function isTerminalAuditEvent(env: Envelope): boolean {
+  const reason = auditEventReason(env);
+  return reason === 'hop_limit_exceeded' || reason === 'auto_reply_failed';
+}
+
+export function pendingCorrKey(env: Envelope): string | undefined {
+  return env.reply_to?.corr_id || env.corr_id || (env.kind === 'request' ? env.id : undefined);
 }
 
 function resolveAuthorityTs(env: Envelope): { authorityTs: string; msgMs: number } {
@@ -289,61 +228,214 @@ function resolveAuthorityTs(env: Envelope): { authorityTs: string; msgMs: number
   return { authorityTs: env.ts, msgMs: Date.parse(env.ts) };
 }
 
-export function applyEnvelope(
-  prev: BusState,
-  env: Envelope,
-  seq: number,
-  nowMs: number = Date.now(),
-): BusState {
-  if (!env.id || prev.events.has(env.id)) return prev;
+export interface MutableApplyOptions {
+  retainEvent?: boolean;
+  maxEvents?: number;
+  onReviewChange?: (draftId: string, record: ReviewRecord | null) => void;
+}
 
-  const { events, eventOrder } = appendBoundedEvent(prev.events, prev.eventOrder, env);
+// applyEnvelopeMutable is the BoardStore hot path. It updates the existing maps/arrays
+// in place and returns whether the event was new. History backfill uses retainEvent=false
+// so the event ring stays at 2k while graph-relevant derived maps still advance.
+function appendMutableEvent(state: BusState, env: Envelope, cap: number): Envelope[] {
+  const evicted: Envelope[] = [];
+  state.events.set(env.id, env);
+  state.eventOrder.push(env.id);
+  while (state.events.size > cap) {
+    const oldest = state.events.keys().next().value as string | undefined;
+    if (!oldest) break;
+    const oldEnv = state.events.get(oldest);
+    if (oldEnv) evicted.push(oldEnv);
+    state.events.delete(oldest);
+    if (state.eventOrder[0] === oldest) state.eventOrder.shift();
+  }
+  return evicted;
+}
+
+interface MutableDerived {
+  senderTeam: string;
+  isCrossTeam: boolean;
+  isPendingReview: boolean;
+}
+
+function applyMutableDerived(state: BusState, env: Envelope, nowMs: number): MutableDerived {
   const senderTeam = env.team || env.ws;
   const isCrossTeam = Boolean(env.to_team && env.to_team !== senderTeam);
   const isPendingReview = env.kind === 'artifact' && env.state === 'pending_review';
-
   const { authorityTs, msgMs } = resolveAuthorityTs(env);
   const activeUntil = !Number.isNaN(msgMs) && nowMs - msgMs < EDGE_ACTIVE_MS ? nowMs + EDGE_ACTIVE_MS : 0;
 
-  const agents = new Map(prev.agents);
-  const srcKey = upsertSenderAgent(agents, env, senderTeam, authorityTs);
-  const workspaces = upsertWorkspaces(prev.workspaces, env, senderTeam, isPendingReview);
-  const edges = recordP2PEdge({ agents, prevEdges: prev.edges, env, srcKey, senderTeam, activeUntil });
-  const { crossWs, crossTeam } = updateCrossLinks(prev, env, senderTeam, isPendingReview, activeUntil);
-  const reviews = updateReviews(prev.reviews, env, isPendingReview);
+  const srcKey = upsertSenderAgent(state.agents, env, senderTeam, authorityTs);
+  if (env.ws) state.workspaces.set(env.ws, { ws: env.ws, team: senderTeam });
+  if (env.to_ws && !isPendingReview && !state.workspaces.has(env.to_ws)) {
+    state.workspaces.set(env.to_ws, { ws: env.to_ws, team: env.to_team || env.to_ws });
+  }
 
-  const traces = env.trace_id
-    ? new Map(prev.traces).set(env.trace_id, [...(prev.traces.get(env.trace_id) ?? []), env.id])
-    : prev.traces;
-  const pendingCorrs = updatePendingCorrs(prev.pendingCorrs, env, isCrossTeam, isPendingReview);
+  const isBroadcast = !env.to || env.to === '*' || env.to === 'broadcast';
+  if (!isBroadcast && env.kind !== 'event' && !isPendingReview) {
+    const destWs = env.to_ws || env.ws;
+    const dstKey = `${destWs}/${env.to}`;
+    if (!state.agents.has(dstKey)) {
+      state.agents.set(dstKey, {
+        key: dstKey,
+        ws: destWs,
+        team: env.to_team || senderTeam,
+        id: env.to!,
+        state: 'unknown',
+        summary: '',
+        stateUpdatedAt: null,
+        lastSeenAt: null,
+      });
+    }
+    const edgeKey = `${srcKey}->${dstKey}`;
+    const prevEdge = state.edges.get(edgeKey);
+    state.edges.set(edgeKey, {
+      key: edgeKey,
+      srcKey,
+      dstKey,
+      srcWs: env.ws,
+      dstWs: destWs,
+      lastKind: env.kind,
+      lastSummary: env.summary || '',
+      lastTs: env.ts,
+      activeUntil: Math.max(prevEdge?.activeUntil ?? 0, activeUntil),
+      count: (prevEdge?.count ?? 0) + 1,
+    });
+  }
 
-  return {
-    events,
-    eventOrder,
-    agents,
-    workspaces,
-    edges,
-    crossWs,
-    crossTeam,
-    reviews,
-    traces,
-    pendingCorrs,
-    lastSeq: Math.max(prev.lastSeq, seq),
-  };
-}
-
-// Hydrate review queue from GET /api/reviews so pending drafts older than
-// the SSE last_n window remain visible across page reloads.
-export function mergeReviews(prev: BusState, items: ReviewRecord[]): BusState {
-  if (items.length === 0) return prev;
-  const reviews = new Map(prev.reviews);
-  for (const item of items) {
-    const existing = reviews.get(item.draftId);
-    if (!existing || (existing.status === 'pending' && item.status !== 'pending')) {
-      reviews.set(item.draftId, item);
+  if (!isPendingReview) {
+    if (env.to_ws && env.to_ws !== env.ws && isConsistentToWs(state.workspaces, env)) {
+      const key = `${env.ws}->${env.to_ws}`;
+      const rec = state.crossWs.get(key);
+      state.crossWs.set(key, {
+        key,
+        fromWs: env.ws,
+        toWs: env.to_ws,
+        count: (rec?.count ?? 0) + 1,
+        lastTs: env.ts,
+        lastSummary: env.summary || '',
+        activeUntil: Math.max(rec?.activeUntil ?? 0, activeUntil),
+      });
+    }
+    if (env.to_team && env.to_team !== senderTeam) {
+      const key = `${senderTeam}->${env.to_team}`;
+      const rec = state.crossTeam.get(key);
+      state.crossTeam.set(key, {
+        key,
+        fromTeam: senderTeam,
+        toTeam: env.to_team,
+        count: (rec?.count ?? 0) + 1,
+        lastTs: env.ts,
+        lastSummary: env.summary || '',
+        activeUntil: Math.max(rec?.activeUntil ?? 0, activeUntil),
+      });
     }
   }
-  return { ...prev, reviews };
+  return { senderTeam, isCrossTeam, isPendingReview };
+}
+
+function updateMutableReview(
+  state: BusState,
+  env: Envelope,
+  isPendingReview: boolean,
+  opts: MutableApplyOptions,
+): void {
+  if (isPendingReview) {
+    const rec: ReviewRecord = { draftId: env.id, draft: env, status: 'pending' };
+    state.reviews.set(env.id, rec);
+    opts.onReviewChange?.(env.id, rec);
+    return;
+  }
+  const draftKey = env.draft_id || env.corr_id;
+  const existing = draftKey ? state.reviews.get(draftKey) : undefined;
+  if (!existing || existing.status !== 'pending') return;
+  if (env.kind === 'artifact' && env.approved_by) {
+    const rec: ReviewRecord = { ...existing, status: 'approved', decisionEvent: env };
+    state.reviews.set(draftKey!, rec);
+    opts.onReviewChange?.(draftKey!, rec);
+  } else if (env.kind === 'response' && env.state === 'rejected' && env.rejected_by) {
+    const rec: ReviewRecord = { ...existing, status: 'rejected', decisionEvent: env };
+    state.reviews.set(draftKey!, rec);
+    opts.onReviewChange?.(draftKey!, rec);
+  }
+}
+
+function applyMutableRetained(
+  state: BusState,
+  env: Envelope,
+  evicted: Envelope[],
+  derived: MutableDerived,
+  opts: MutableApplyOptions,
+): void {
+  for (const old of evicted) {
+    if (!old.trace_id) continue;
+    const list = state.traces.get(old.trace_id);
+    if (!list) continue;
+    const filtered = list.filter((id) => id !== old.id);
+    if (filtered.length > 0) state.traces.set(old.trace_id, filtered);
+    else state.traces.delete(old.trace_id);
+  }
+  if (env.trace_id) {
+    const list = state.traces.get(env.trace_id);
+    if (list) list.push(env.id);
+    else state.traces.set(env.trace_id, [env.id]);
+  }
+  for (const old of evicted) {
+    const k = pendingCorrKey(old);
+    if (k && state.pendingCorrs.get(k)?.id === old.id) state.pendingCorrs.delete(k);
+  }
+  const key = pendingCorrKey(env);
+  if (key) {
+    if (env.kind === 'response' || isTerminalAuditEvent(env)) {
+      state.pendingCorrs.delete(key);
+      if (env.corr_id && env.corr_id !== key) state.pendingCorrs.delete(env.corr_id);
+    } else if (env.kind === 'request' || (env.kind === 'artifact' && derived.isCrossTeam && !derived.isPendingReview)) {
+      if (!state.pendingCorrs.has(key)) state.pendingCorrs.set(key, env);
+    }
+  }
+  updateMutableReview(state, env, derived.isPendingReview, opts);
+}
+
+// applyEnvelopeMutable is the BoardStore hot path. It updates the existing maps/arrays
+// in place and returns whether the event was new. History backfill uses retainEvent=false
+// so the event ring stays at 2k while graph-relevant derived maps still advance.
+export function applyEnvelopeMutable(
+  state: BusState,
+  env: Envelope,
+  seq: number,
+  nowMs: number,
+  opts: MutableApplyOptions = {},
+): boolean {
+  if (!env.id) return false;
+  const retain = opts.retainEvent !== false;
+  if (retain && state.events.has(env.id)) return false;
+  const evicted = retain ? appendMutableEvent(state, env, Math.max(1, opts.maxEvents ?? 2000)) : [];
+  const derived = applyMutableDerived(state, env, nowMs);
+  if (retain) applyMutableRetained(state, env, evicted, derived, opts);
+  state.lastSeq = Math.max(state.lastSeq, seq);
+  return true;
+}
+
+export interface ReviewOverlayEntry {
+  draftId: string;
+  record: ReviewRecord | null;
+}
+
+// replaceReviews makes the server list authoritative: drafts absent from items are pruned,
+// except for SSE review updates recorded after the fetch started (overlay, in order).
+export function replaceReviews(
+  prev: BusState,
+  items: ReviewRecord[],
+  overlay: ReviewOverlayEntry[] = [],
+  bounds: BusBounds = DEFAULT_BOUNDS,
+): BusState {
+  const reviews = new Map<string, ReviewRecord>();
+  for (const item of items) reviews.set(item.draftId, item);
+  for (const entry of overlay) {
+    if (entry.record === null) reviews.delete(entry.draftId);
+    else reviews.set(entry.draftId, entry.record);
+  }
+  return enforceBounds({ ...prev, reviews }, bounds);
 }
 
 export interface PresenceEvaluation {
@@ -432,7 +524,7 @@ export function applyPresenceEntry(
   });
 }
 
-// Overlay ephemeral liveness from GET /api/presence (ADR-0014 S1.3b).
+// Overlay ephemeral liveness from GET /api/presence.
 // Never wipes absent agents (empty-after-NATS-restart holds last-known until TTL),
 // never clobbers blocked/error/done/offline, and guards against stale pre-leave snapshots.
 export function mergePresence(
@@ -463,5 +555,5 @@ export function mergePresence(
     applyPresenceEntry(agents, workspaces, entry, evald);
   }
 
-  return changed ? { ...prev, agents, workspaces } : prev;
+  return changed ? enforceBounds({ ...prev, agents, workspaces }) : prev;
 }

@@ -2,11 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   buildTraceHighlight,
   EventFilterState,
+  isExpiredAt,
   isHeartbeatEvent,
   matchesEdgeFilter,
   matchesEventFilter,
 } from './filters';
-import { applyEnvelope, createInitialBusState } from './reducer';
+import { applyEnvelopeMutable, createInitialBusState } from './reducer';
 import { Envelope } from './types';
 
 const NOW = Date.parse('2026-12-22T12:00:00.000Z');
@@ -76,9 +77,9 @@ describe('filters', () => {
   });
 
   it('builds trace highlight sets across multi-hop nodes and edges', () => {
-    let s = createInitialBusState();
-    s = applyEnvelope(s, makeEnv({ id: 'e1', trace_id: 't1', to_team: 'team-b', to_ws: 'ws_b' }), 1, NOW);
-    s = applyEnvelope(
+    const s = createInitialBusState();
+    applyEnvelopeMutable(s, makeEnv({ id: 'e1', trace_id: 't1', to_team: 'team-b', to_ws: 'ws_b' }), 1, NOW);
+    applyEnvelopeMutable(
       s,
       makeEnv({ id: 'e2', trace_id: 't1', team: 'team-b', ws: 'ws_b', to_team: 'team-c', to_ws: 'ws_c', from: 'agent_b' }),
       2,
@@ -88,5 +89,30 @@ describe('filters', () => {
     expect(Array.from(hl.globalNodes).sort()).toEqual(['ws_a', 'ws_b', 'ws_c']);
     expect(hl.globalEdges.has('xws-ws_a->ws_b')).toBe(true);
     expect(hl.globalEdges.has('xws-ws_b->ws_c')).toBe(true);
+
+    // pending_review draft must not highlight P2P edges or match inbox/<to_team> filter.
+    const s2 = createInitialBusState();
+    const draft = makeEnv({ id: 'e_pr', trace_id: 't_pr', kind: 'artifact', state: 'pending_review', to_team: 'team-b', to: 'agent_b' });
+    applyEnvelopeMutable(s2, draft, 1, NOW);
+    const hlPr = buildTraceHighlight(s2, 't_pr')!;
+    expect(hlPr.agentEdges.size).toBe(0);
+    expect(matchesEventFilter(draft, baseFilter({ agentFilter: 'inbox/team-b' }), s2.pendingCorrs)).toBe(false);
+  });
+});
+
+
+describe('isExpiredAt', () => {
+  it('flags an expires_at in the past relative to the supplied clock', () => {
+    expect(isExpiredAt('2026-12-22T11:59:59.000Z', NOW)).toBe(true);
+  });
+
+  it('does not flag an expires_at in the future relative to the supplied clock', () => {
+    expect(isExpiredAt('2026-12-22T12:00:01.000Z', NOW)).toBe(false);
+  });
+
+  it('treats missing or unparseable expires_at as not expired', () => {
+    expect(isExpiredAt(undefined, NOW)).toBe(false);
+    expect(isExpiredAt('', NOW)).toBe(false);
+    expect(isExpiredAt('not-a-date', NOW)).toBe(false);
   });
 });

@@ -2,6 +2,7 @@ package bus
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"time"
@@ -14,10 +15,10 @@ const (
 	StreamName       = "AGENTS_STREAM"
 	StreamSubject    = "agents.>"
 	MaxAge           = 24 * time.Hour
-	MaxMsgs          = 10000
-	MaxBytes         = 64 * 1024 * 1024 // 64 MiB
-	MaxMsgSize       = 64 * 1024        // 64 KiB
-	MaxConsumers     = 256              // Includes durable inbox + ephemeral SSE/review consumers
+	MaxMsgs          = 1_000_000
+	MaxBytes         = 1024 * 1024 * 1024 // 1 GiB
+	MaxMsgSize       = 64 * 1024          // 64 KiB
+	MaxConsumers     = 256                // Includes durable inbox + ephemeral SSE/review consumers
 	DuplicatesWindow = 5 * time.Minute
 
 	ReviewBucketName = "MSGBUS_REVIEWS"
@@ -25,7 +26,7 @@ const (
 	ReviewMaxAge     = 7 * 24 * time.Hour
 )
 
-// StreamConfig returns the canonical AGENTS_STREAM JetStream configuration (ADR-0001).
+// StreamConfig returns the canonical AGENTS_STREAM JetStream configuration.
 func StreamConfig() jetstream.StreamConfig {
 	return jetstream.StreamConfig{
 		Name:         StreamName,
@@ -64,7 +65,7 @@ func RedactURL(raw string) string {
 }
 
 // ConnectAndEnsureStream connects to NATS with retry/backoff and idempotently
-// creates or updates AGENTS_STREAM (ADR-0001, ADR-0006).
+// creates or updates AGENTS_STREAM.
 func ConnectAndEnsureStream(ctx context.Context, natsURL, clientName string) (*nats.Conn, jetstream.JetStream, jetstream.Stream, error) {
 	var (
 		nc      *nats.Conn
@@ -84,7 +85,7 @@ func ConnectAndEnsureStream(ctx context.Context, natsURL, clientName string) (*n
 		}
 		select {
 		case <-ctx.Done():
-			return nil, nil, nil, fmt.Errorf("nats connect cancelled: %w (last err: %v)", ctx.Err(), err)
+			return nil, nil, nil, fmt.Errorf("nats connect cancelled: %w (last err: %w)", ctx.Err(), err)
 		case <-time.After(backoff):
 			if backoff < 2*time.Second {
 				backoff *= 2
@@ -107,7 +108,7 @@ func ConnectAndEnsureStream(ctx context.Context, natsURL, clientName string) (*n
 		select {
 		case <-ctx.Done():
 			nc.Close()
-			return nil, nil, nil, fmt.Errorf("ensure stream cancelled: %w (last err: %v)", ctx.Err(), err)
+			return nil, nil, nil, fmt.Errorf("ensure stream cancelled: %w (last err: %w)", ctx.Err(), err)
 		case <-time.After(backoff):
 			if backoff < 2*time.Second {
 				backoff *= 2
@@ -117,7 +118,7 @@ func ConnectAndEnsureStream(ctx context.Context, natsURL, clientName string) (*n
 }
 
 // EnsureReviewKV idempotently creates or updates the JetStream Key-Value bucket
-// used for durable L2 review drafts and atomic approve/reject CAS decisions (ADR-0008).
+// used for durable L2 review drafts and atomic approve/reject CAS decisions.
 func EnsureReviewKV(ctx context.Context, js jetstream.JetStream) (jetstream.KeyValue, error) {
 	return js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
 		Bucket:      ReviewBucketName,
@@ -130,7 +131,27 @@ func EnsureReviewKV(ctx context.Context, js jetstream.JetStream) (jetstream.KeyV
 }
 
 // PublishEnvelope validates, fills defaults, routes, and publishes an envelope
-// to JetStream with Nats-Msg-Id for server-side deduplication (ADR-0004).
+// to JetStream with Nats-Msg-Id for server-side deduplication.
 func PublishEnvelope(ctx context.Context, js jetstream.JetStream, env *Envelope) (string, *jetstream.PubAck, error) {
 	return publishWithSubject(ctx, js, env, env.Subject)
+}
+
+func publishWithSubject(ctx context.Context, js jetstream.JetStream, env *Envelope, resolve func() (string, error)) (string, *jetstream.PubAck, error) {
+	env.FillDefaults(time.Now())
+	subj, err := resolve()
+	if err != nil {
+		return "", nil, err
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return "", nil, fmt.Errorf("marshal envelope: %w", err)
+	}
+	if len(data) > MaxMsgSize {
+		return "", nil, fmt.Errorf("envelope exceeds max size of %d bytes", MaxMsgSize)
+	}
+	ack, err := js.Publish(ctx, subj, data, jetstream.WithMsgID(env.ID))
+	if err != nil {
+		return "", nil, fmt.Errorf("jetstream publish: %w", err)
+	}
+	return subj, ack, nil
 }

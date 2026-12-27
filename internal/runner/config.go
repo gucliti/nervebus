@@ -2,9 +2,8 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -14,8 +13,6 @@ import (
 )
 
 const (
-	DefaultPollWait              = 25 * time.Second
-	maxServerPollWait            = 30 * time.Second
 	DefaultHTTPTimeout           = 45 * time.Second
 	DefaultRunTimeout            = 15 * time.Minute
 	DefaultHeartbeatInterval     = 25 * time.Second
@@ -27,13 +24,12 @@ const (
 	DefaultDedupLimit            = 2048
 )
 
-// Config holds all runtime settings for the pull-based agent wakeup runner (ADR-0010).
+// Config holds runtime settings for the hub v2 stream runner.
 type Config struct {
 	BridgeURL             string
 	Token                 string
 	TokenFile             string
 	Team                  string
-	Consumer              string
 	WS                    string
 	Agent                 string
 	Command               []string
@@ -43,7 +39,6 @@ type Config struct {
 	MaxRunsPerMinute      int
 	MaxRetries            int
 	DeterministicExitCode int
-	PollWait              time.Duration
 	HTTPTimeout           time.Duration
 	RunTimeout            time.Duration
 	HeartbeatInterval     time.Duration
@@ -56,8 +51,8 @@ type Config struct {
 	PresenceInterval      time.Duration // Interval for idle presence heartbeats (default 60s, below 180s Board TTL).
 	DisablePresence       bool          // Opt-out: skip start idle, heartbeat, and graceful offline events.
 	DefaultWS             string        // Hint populated by ResolveIdentity when -ws is omitted.
-	DefaultTeam           string // Hint populated by ResolveIdentity when -team is omitted.
-	IdentityName          string // Hint populated by ResolveIdentity from /api/whoami.
+	DefaultTeam           string        // Hint populated by ResolveIdentity when -team is omitted.
+	IdentityName          string        // Hint populated by ResolveIdentity from /api/whoami.
 }
 
 func (c *Config) applyDefaults() {
@@ -77,12 +72,6 @@ func (c *Config) applyDefaults() {
 	if c.DeterministicExitCode == 0 {
 		c.DeterministicExitCode = DefaultDeterministicExitCode
 	}
-	if c.PollWait <= 0 {
-		c.PollWait = DefaultPollWait
-	}
-	if c.PollWait > maxServerPollWait {
-		c.PollWait = maxServerPollWait
-	}
 	if c.HTTPTimeout <= 0 {
 		c.HTTPTimeout = DefaultHTTPTimeout
 	}
@@ -101,33 +90,6 @@ func (c *Config) applyDefaults() {
 	if c.DedupLimit <= 0 {
 		c.DedupLimit = DefaultDedupLimit
 	}
-}
-
-var invalidTokenCharRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
-
-func sanitizeConsumerToken(raw string) string {
-	s := invalidTokenCharRe.ReplaceAllString(strings.TrimSpace(raw), "-")
-	s = strings.Trim(s, "-_")
-	if s == "" {
-		s = "local"
-	}
-	const prefix = "runner-"
-	maxHost := 64 - len(prefix)
-	if len(s) > maxHost {
-		s = strings.TrimRight(s[:maxHost], "-_")
-		if s == "" {
-			s = "local"
-		}
-	}
-	return prefix + s
-}
-
-func defaultConsumerName() string {
-	host, err := os.Hostname()
-	if err != nil {
-		return "runner-local"
-	}
-	return sanitizeConsumerToken(host)
 }
 
 func applyWhoAmIHints(cfg *Config, info client.WhoAmIResponse) {
@@ -171,91 +133,53 @@ func fetchWhoAmI(ctx context.Context, cli *client.Client, cfg *Config, required 
 	return info, nil
 }
 
-func applyIdentityTarget(cfg *Config, info client.WhoAmIResponse) error {
-	if cfg.Team != "" {
-		if cfg.Agent != "" && cfg.WS == "" && info.DefaultWS != "" {
-			cfg.WS = info.DefaultWS
-		}
-		return nil
+// errHubAuthRequired is returned when the bridge runs without token authentication.
+// Hub streams bind to a token identity, so there is nothing to join and retrying cannot help.
+var errHubAuthRequired = errors.New("hub v2 requires token authentication: the bridge runs without auth; restart bus-bridge with -auth-file and use an agent token")
+
+func applyHubIdentity(cfg *Config, info client.WhoAmIResponse) error {
+	if !info.AuthEnabled {
+		return errHubAuthRequired
 	}
-	if cfg.WS == "" && cfg.Agent == "" {
-		if info.Team != "" {
-			cfg.Team = info.Team
-			return nil
-		}
-		if info.DefaultWS != "" && info.Name != "" {
-			cfg.WS, cfg.Agent = info.DefaultWS, info.Name
-			return nil
-		}
-		return fmt.Errorf("token has no team or default workspace; specify -team or -ws + -agent")
+	if info.Role != "agent" {
+		return fmt.Errorf("hub v2 requires an agent token (got role %q)", info.Role)
 	}
-	if cfg.WS == "" && cfg.Agent != "" {
-		if info.DefaultWS == "" {
-			return fmt.Errorf("token has no single default workspace; specify -ws")
-		}
-		cfg.WS = info.DefaultWS
+	if info.DefaultWS == "" || info.Name == "" || info.Team == "" {
+		return fmt.Errorf("hub v2 requires an agent token with one team and one workspace")
 	}
+	if cfg.Team != "" && cfg.Team != info.Team {
+		return fmt.Errorf("hub v2 identity comes from the token (team %q), not configured team %q", info.Team, cfg.Team)
+	}
+	if cfg.WS != "" && cfg.WS != info.DefaultWS {
+		return fmt.Errorf("hub v2 identity comes from the token (ws %q), not configured ws %q", info.DefaultWS, cfg.WS)
+	}
+	if cfg.Agent != "" && cfg.Agent != info.Name {
+		return fmt.Errorf("hub v2 identity comes from the token (agent %q), not configured agent %q", info.Name, cfg.Agent)
+	}
+	cfg.Team, cfg.WS, cfg.Agent = info.Team, info.DefaultWS, info.Name
 	return nil
 }
 
-// ResolveIdentity fills missing target fields (-team, -ws, -consumer) using GET /api/whoami
-// and a hostname-derived consumer name so runners can start with just -bridge, -token, and -- <cmd>.
-// Returns (info, autoConsumer, err).
-func ResolveIdentity(ctx context.Context, cli *client.Client, cfg *Config) (client.WhoAmIResponse, bool, error) {
+// ResolveIdentity populates the hub v2 target identity from GET /api/whoami.
+func ResolveIdentity(ctx context.Context, cli *client.Client, cfg *Config) (client.WhoAmIResponse, error) {
 	cfg.applyDefaults()
-	needWhoAmI := (cfg.Team == "" && cfg.WS == "") || (cfg.Team != "" && cfg.Agent != "" && cfg.WS == "")
-	wantHints := cfg.WS == "" || cfg.IdentityName == "" || (cfg.Team == "" && cfg.DefaultTeam == "")
-
 	var info client.WhoAmIResponse
-	if needWhoAmI || wantHints {
-		var err error
-		info, err = fetchWhoAmI(ctx, cli, cfg, needWhoAmI)
-		if err != nil {
-			return info, false, err
-		}
+	info, err := fetchWhoAmI(ctx, cli, cfg, true)
+	if err != nil {
+		return info, err
 	}
-	if err := applyIdentityTarget(cfg, info); err != nil {
-		return info, false, err
+	if err := applyHubIdentity(cfg, info); err != nil {
+		return info, err
 	}
-	autoConsumer := cfg.Team != "" && cfg.Consumer == ""
-	if autoConsumer {
-		cfg.Consumer = defaultConsumerName()
-	}
-	return info, autoConsumer, nil
-}
-
-func validateTeamTarget(team, consumer string) error {
-	if !bus.IsValidToken(team) {
-		return fmt.Errorf("invalid team token %q", team)
-	}
-	if consumer == "" || consumer == "default" {
-		return fmt.Errorf("team runner requires a dedicated -consumer name (never \"default\")")
-	}
-	if !bus.IsValidToken(consumer) {
-		return fmt.Errorf("invalid consumer token %q", consumer)
-	}
-	return nil
+	return info, nil
 }
 
 func (c *Config) validateTarget() error {
-	hasTeam := c.Team != ""
-	hasAgentInbox := c.WS != "" && c.Agent != ""
-	if !hasTeam && !hasAgentInbox {
-		return fmt.Errorf("specify -team (team inbox), -ws + -agent (per-agent inbox), or both")
+	if c.Team == "" || c.WS == "" || c.Agent == "" {
+		return fmt.Errorf("hub v2 requires an agent token with team, workspace and agent identity")
 	}
-	if hasTeam {
-		if err := validateTeamTarget(c.Team, c.Consumer); err != nil {
-			return err
-		}
-	}
-	if c.Agent != "" && !hasAgentInbox {
-		return fmt.Errorf("per-agent inbox requires valid -ws and -agent tokens")
-	}
-	if c.WS != "" && (!bus.IsValidToken(c.WS) || c.WS == bus.ReservedInboxToken) {
-		return fmt.Errorf("invalid ws token %q", c.WS)
-	}
-	if c.Agent != "" && !bus.IsValidToken(c.Agent) {
-		return fmt.Errorf("invalid agent token %q", c.Agent)
+	if !bus.IsValidToken(c.Team) || !bus.IsValidToken(c.WS) || !bus.IsValidToken(c.Agent) {
+		return fmt.Errorf("invalid hub v2 target tokens")
 	}
 	return nil
 }
@@ -268,9 +192,6 @@ func (c *Config) Validate() error {
 	if len(c.Command) == 0 || c.Command[0] == "" {
 		return fmt.Errorf("agent command is required (pass after --)")
 	}
-	if c.HTTPTimeout <= c.PollWait {
-		return fmt.Errorf("http timeout (%s) must exceed poll wait (%s)", c.HTTPTimeout, c.PollWait)
-	}
 	if c.DeterministicExitCode < 1 || c.DeterministicExitCode > 255 {
 		return fmt.Errorf("deterministic exit code must be in 1..255, got %d", c.DeterministicExitCode)
 	}
@@ -278,7 +199,7 @@ func (c *Config) Validate() error {
 }
 
 // MatchesFilter reports whether an envelope should wake the child agent.
-// Non-matching messages are explicitly acked and logged as skipped (ADR-0010 §2).
+// Non-matching messages are explicitly acked and logged as skipped.
 func (c *Config) MatchesFilter(env *bus.Envelope) bool {
 	if !slices.Contains(c.WakeKinds, env.Kind) {
 		return false

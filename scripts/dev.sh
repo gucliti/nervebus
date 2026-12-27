@@ -3,6 +3,10 @@
 #   - Supports ~/.config/nervebus/hub.env (or --config <path>) and --port-offset N
 #   - Precedence: CLI flags > process env > hub.env > defaults (4222/8081/5173)
 #   - Cleans up child processes on Ctrl+C / SIGTERM or unexpected child exit
+#   - Token auth is the default (./auth.example.json); --no-auth is an explicit,
+#     loopback-only, non-production Board/producer mode with no hub (Pi/DSH/runner) access
+#   - Admit agents into a running stack without a restart: "reload" and "add-agent" subcommands
+#     (the bridge also polls its auth sources every 2s and reloads on SIGHUP)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,6 +32,8 @@ CLI_STORE_DIR=""
 CLI_AUTH_FILE=""
 CLI_WEB_DIR=""
 
+NO_AUTH=0
+AUTH_ARGS=()
 CONFIG_PATH=""
 EXPLICIT_CONFIG=0
 PORT_OFFSET=""
@@ -37,17 +43,23 @@ CLEAN_DATA=0
 VERBOSE=1
 QUIET_NATS=0
 BRIDGE_EXTRA_ARGS=()
+SUBCMD=""
+SUBARGS=()
 
 NATS_PID=""
 TAIL_PID=""
 BRIDGE_PID=""
 WEB_PID=""
 NATS_LOG=""
+BRIDGE_PIDFILE=""
+WAIT_RC=0
 CLEANED=0
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/dev.sh [options] [-- <extra bus-bridge flags>]
+       ./scripts/dev.sh [options] reload
+       ./scripts/dev.sh [options] add-agent <team> <ws> <name> [out-env-file]
 
 Start local NATS JetStream + bus-bridge (and optionally the Vite dev Board)
 with per-user config support (~/.config/nervebus/hub.env) and clean shutdown.
@@ -56,8 +68,11 @@ Options:
   -c, --config <path>       Load KEY=VALUE hub config (default: ~/.config/nervebus/hub.env if present)
       --port-offset <N>     Shift default ports by N (4222+N, 8081+N, 5173+N)
   -w, --web                 Also start the Vite dev Board (source checkout only)
-  -a, --auth                Enable token auth with ./auth.example.json
-      --auth-file <path>    Enable token auth with a custom auth JSON file
+  -a, --auth                Token auth with ./auth.example.json (the default when no auth file is configured)
+      --auth-file <path>    Token auth with a custom auth JSON file
+      --no-auth             Local Board/producer mode without tokens. Non-production, loopback bridge
+                            address only, and hub clients (Pi, DSH, runner) are refused with 403.
+                            Conflicts with any auth file (--auth-file, BRIDGE_AUTH_FILE, hub.env).
   -b, --build               Rebuild bin/bus-bridge before starting (source checkout only)
       --clean               Delete JetStream store directory before starting
       --nats-addr <h:p>     NATS listen address (default: 127.0.0.1:4222)
@@ -68,6 +83,21 @@ Options:
   -q, --quiet-nats          Hide nats-server logs (still dumped on startup failure)
   -v, --verbose             Stream nats-server logs to stdout (default)
   -h, --help                Show this help
+
+Switch to the KV auth source (see docs/USER_GUIDE.md "Switching from file to kv"):
+  nervebus auth add -file auth.json -role admin -name ops_admin -out admin.env
+  ./scripts/dev.sh --auth-file auth.json -- -auth-source=kv     (add --clean to reseed from scratch)
+
+Subcommands (act on a running stack; pass the same --auth-file / --store-dir / --config):
+  reload                    Send SIGHUP to the running bus-bridge so it re-reads its auth sources now
+  add-agent <team> <ws> <name> [out-env-file]  (file auth mode only; with -auth-source=kv use "nervebus admin")
+                            Append a new agent token to the auth file (never the shared auth.example.json)
+                            with 'nervebus auth add'. The token goes to out-env-file (0600) when given,
+                            else is printed once. The bridge admits it within ~2s with no restart and
+                            without disturbing other agents' streams.
+
+Extra bridge flags go after "--", e.g. "-- -auth-dir ./auth.d" to also merge every *.json in that
+directory (all-or-nothing). Under Docker, mount the directory, not single files, so edits show up.
 
 Config precedence: CLI flags > process env > hub.env > defaults.
 EOF
@@ -87,22 +117,24 @@ is_uint() {
   esac
 }
 
-validate_config_perm() {
-  local cfg="$1" perm uid
-  [ -f "$cfg" ] || { echo "ERROR: config file not found: $cfg" >&2; exit 2; }
+validate_file_perm() {
+  local cfg="$1" label="$2" perm uid
+  [ -f "$cfg" ] || { echo "ERROR: $label not found: $cfg" >&2; exit 2; }
   if command -v stat >/dev/null 2>&1; then
     uid="$(stat -c '%u' "$cfg")"
     perm="$(stat -c '%a' "$cfg")"
   else
-    echo "ERROR: 'stat' not found; cannot verify config permissions for $cfg" >&2
+    echo "ERROR: 'stat' not found; cannot verify $label permissions for $cfg" >&2
     exit 2
   fi
-  [ "$uid" = "$(id -u)" ] || { echo "ERROR: config file must be owned by current user: $cfg" >&2; exit 2; }
+  [ "$uid" = "$(id -u)" ] || { echo "ERROR: $label must be owned by current user: $cfg" >&2; exit 2; }
   if [ "$(( 8#$perm & 8#022 ))" -ne 0 ]; then
-    echo "ERROR: config file must not be group/world-writable (run: chmod go-w $cfg)" >&2
+    echo "ERROR: $label must not be group/world-writable (run: chmod go-w $cfg)" >&2
     exit 2
   fi
 }
+
+validate_config_perm() { validate_file_perm "$1" "config file"; }
 
 assign_config_key() {
   local key="$1" val="$2" cfg="$3" lineno="$4"
@@ -126,6 +158,7 @@ assign_config_key() {
 
 load_hub_config() {
   local cfg="$1" lineno=0 line key val
+  local label="$cfg" # reported in messages; the loop below reads "$cfg"
   validate_config_perm "$cfg"
   while IFS= read -r line || [ -n "$line" ]; do
     lineno=$((lineno + 1))
@@ -135,7 +168,7 @@ load_hub_config() {
     case "$line" in \#*) continue ;; esac
     case "$line" in
       *=*) ;;
-      *) echo "ERROR: $cfg:$lineno: expected KEY=VALUE" >&2; exit 2 ;;
+      *) echo "ERROR: $label:$lineno: expected KEY=VALUE" >&2; exit 2 ;;
     esac
     key="$(trim_ws "${line%%=*}")"
     val="$(trim_ws "${line#*=}")"
@@ -144,12 +177,12 @@ load_hub_config() {
       \'*\') val="${val#\'}"; val="${val%\'}" ;;
     esac
     case "$val" in
-      *'$'*|*'\'*|*'`'*|*';'*|*'|'*|*'&'*|*'>'*|*'<'*|*[[:cntrl:]]*)
-        echo "ERROR: $cfg:$lineno: disallowed shell metacharacter or control char in value for $key" >&2
+      *'$'*|*\\*|*'`'*|*';'*|*'|'*|*'&'*|*'>'*|*'<'*|*[[:cntrl:]]*)
+        echo "ERROR: $label:$lineno: disallowed shell metacharacter or control char in value for $key" >&2
         exit 2
         ;;
     esac
-    assign_config_key "$key" "$val" "$cfg" "$lineno"
+    assign_config_key "$key" "$val" "$label" "$lineno"
   done <"$cfg"
 }
 
@@ -217,6 +250,7 @@ health_ok() {
   return 1
 }
 
+# shellcheck disable=SC2329 # reached through the EXIT/INT/TERM/HUP traps
 stop_pid() {
   local pid="$1"
   [ -n "$pid" ] || return 0
@@ -236,10 +270,12 @@ stop_pid() {
   wait "$pid" 2>/dev/null || true
 }
 
+# shellcheck disable=SC2329 # reached through the EXIT/INT/TERM/HUP traps
 stop_stack() {
   [ "$CLEANED" -eq 0 ] || return 1
   CLEANED=1
   trap - EXIT INT TERM
+  [ -z "$BRIDGE_PIDFILE" ] || rm -f "$BRIDGE_PIDFILE"
   stop_pid "$WEB_PID"
   stop_pid "$BRIDGE_PID"
   stop_pid "$TAIL_PID"
@@ -247,12 +283,24 @@ stop_stack() {
   [ -z "$NATS_LOG" ] || rm -f "$NATS_LOG"
 }
 
+# shellcheck disable=SC2329 # reached through the EXIT/INT/TERM/HUP traps
 cleanup() {
   local rc=$?
   stop_stack || return 0
   exit "$rc"
 }
 
+# A stray SIGHUP (terminal hang-up, "kill -HUP" aimed at the wrong pid) must not take the
+# stack down: it is forwarded to the bridge, which answers it by re-reading its auth sources.
+# shellcheck disable=SC2329 # reached through the EXIT/INT/TERM/HUP traps
+on_hup() {
+  if [ -n "$BRIDGE_PID" ] && kill -0 "$BRIDGE_PID" 2>/dev/null; then
+    kill -HUP "$BRIDGE_PID" 2>/dev/null || true
+    echo "==> SIGHUP forwarded to bus-bridge (auth reload)"
+  fi
+}
+
+# shellcheck disable=SC2329 # reached through the EXIT/INT/TERM/HUP traps
 on_signal() {
   echo
   echo "==> Stopping Nervebus stack..."
@@ -271,6 +319,7 @@ parse_cli() {
         PORT_OFFSET="$2"; shift 2 ;;
       -w|--web) WITH_WEB=1; shift ;;
       -a|--auth) CLI_AUTH_FILE="$ROOT/auth.example.json"; shift ;;
+      --no-auth) NO_AUTH=1; shift ;;
       --auth-file)
         [ "$#" -ge 2 ] || { echo "ERROR: --auth-file requires a path" >&2; exit 2; }
         CLI_AUTH_FILE="$2"; shift 2 ;;
@@ -295,6 +344,7 @@ parse_cli() {
       -v|--verbose) VERBOSE=1; QUIET_NATS=0; shift ;;
       -h|--help) usage; exit 0 ;;
       --) shift; BRIDGE_EXTRA_ARGS=("$@"); break ;;
+      reload|add-agent) SUBCMD="$1"; shift; SUBARGS=("$@"); break ;;
       *) echo "ERROR: unknown option: $1 (run with --help)" >&2; exit 2 ;;
     esac
   done
@@ -335,7 +385,28 @@ resolve_settings() {
   [ -f "$ROOT/go.mod" ] || default_store="${XDG_DATA_HOME:-$HOME/.local/share}/nervebus/jetstream"
   STORE_DIR="${CLI_STORE_DIR:-${ENV_STORE_DIR:-${CFG_STORE_DIR:-$default_store}}}"
   AUTH_FILE="${CLI_AUTH_FILE:-${ENV_AUTH_FILE:-${CFG_AUTH_FILE:-}}}"
+  if [ "$NO_AUTH" -eq 1 ]; then
+    [ -z "$AUTH_FILE" ] || { echo "ERROR: --no-auth conflicts with the configured auth file ($AUTH_FILE); use one or the other" >&2; exit 2; }
+    AUTH_ARGS=(-no-auth)
+  else
+    [ -n "$AUTH_FILE" ] || AUTH_FILE="$ROOT/auth.example.json"
+    AUTH_ARGS=(-auth-file "$AUTH_FILE")
+  fi
   WEB_DIR="${CLI_WEB_DIR:-${ENV_WEB_DIR:-${CFG_WEB_DIR:-}}}"
+}
+
+# --no-auth has no tokens to protect the bridge, so it may only listen on loopback.
+check_no_auth_bind() {
+  [ "$NO_AUTH" -eq 1 ] || return 0
+  case "$BRIDGE_HOST" in
+    127.*|localhost|::1) ;;
+    *) echo "ERROR: --no-auth is loopback-only; --bridge-addr host '${BRIDGE_HOST}' is not a loopback address" >&2; exit 2 ;;
+  esac
+}
+
+print_no_auth_warning() {
+  [ "$NO_AUTH" -eq 1 ] || return 0
+  echo "  WARN:   --no-auth is NON-PRODUCTION: Board/producer only; /hub/* (Pi, DSH, runner) answers 403"
 }
 
 check_distinct_ports() {
@@ -369,6 +440,7 @@ fail_port_conflict() {
     [ "$EXPLICIT_CONFIG" -eq 0 ] || rerun+=" --config $(printf '%q' "$CONFIG_PATH")"
     [ "$WITH_WEB" -eq 0 ] || rerun+=" --web"
     [ -z "$CLI_AUTH_FILE" ] || rerun+=" --auth-file $(printf '%q' "$CLI_AUTH_FILE")"
+    [ "$NO_AUTH" -eq 0 ] || rerun+=" --no-auth"
     [ "$CLEAN_DATA" -eq 0 ] || rerun+=" --clean"
     [ -z "$CLI_STORE_DIR" ] || rerun+=" --store-dir $(printf '%q' "$CLI_STORE_DIR")"
     local np=$((4222 + sug)) bp=$((8081 + sug)) wp=$((5173 + sug))
@@ -428,6 +500,80 @@ check_prereqs_and_ports() {
   return 0
 }
 
+# running_bridge_pid prints the pid of the bus-bridge this launcher started (pid file in the
+# store dir), after checking that the pid still belongs to a bus-bridge.
+running_bridge_pid() {
+  local pidfile="$STORE_DIR/bus-bridge.pid" pid
+  [ -f "$pidfile" ] || { echo "ERROR: no running stack found (missing $pidfile); same --store-dir/--config as the stack?" >&2; return 1; }
+  pid="$(tr -cd '0-9' <"$pidfile")"
+  if [ -z "$pid" ] || [ "$(ps -p "$pid" -o comm= 2>/dev/null | tr -d ' ')" != "bus-bridge" ]; then
+    echo "ERROR: pid $pid from $pidfile is not a running bus-bridge" >&2
+    return 1
+  fi
+  echo "$pid"
+}
+
+do_reload() {
+  local pid
+  pid="$(running_bridge_pid)" || exit 1
+  kill -HUP "$pid"
+  echo "==> SIGHUP sent to bus-bridge (pid $pid); see its log for the 'auth reloaded' line"
+}
+
+do_add_agent() {
+  [ "${#SUBARGS[@]}" -ge 3 ] && [ "${#SUBARGS[@]}" -le 4 ] || { echo "Usage: dev.sh add-agent <team> <ws> <name> [out-env-file]" >&2; exit 2; }
+  [ -n "$AUTH_FILE" ] || { echo "ERROR: add-agent needs an auth file; pass --auth-file <private auth.json>" >&2; exit 2; }
+  if [ "$AUTH_FILE" -ef "$ROOT/auth.example.json" ]; then
+    echo "ERROR: refusing to add tokens to the shared demo file auth.example.json; copy it to a private file and pass --auth-file" >&2
+    exit 2
+  fi
+  validate_file_perm "$AUTH_FILE" "auth file"
+  local cli="$ROOT/bin/nervebus"
+  [ -x "$cli" ] || { echo "ERROR: $cli not found (run: make build-go)" >&2; exit 1; }
+  local args=(auth add -file "$AUTH_FILE" -team "${SUBARGS[0]}" -ws "${SUBARGS[1]}" -name "${SUBARGS[2]}" -url "$BRIDGE_URL")
+  [ -z "${SUBARGS[3]:-}" ] || args+=(-out "${SUBARGS[3]}")
+  "$cli" "${args[@]}"
+  local pid
+  if pid="$(running_bridge_pid 2>/dev/null)"; then
+    kill -HUP "$pid" && echo "==> bus-bridge (pid $pid) told to reload; it also polls every 2s" >&2
+  else
+    echo "==> no running stack found; start it, or it reloads on its next poll" >&2
+  fi
+}
+
+# run_subcommand handles "reload" and "add-agent" against a running stack, then exits.
+run_subcommand() {
+  case "$SUBCMD" in
+    reload) do_reload; exit 0 ;;
+    add-agent) do_add_agent; exit 0 ;;
+  esac
+}
+
+check_auth_file_perm() {
+  [ "$NO_AUTH" -eq 1 ] || [ -z "$AUTH_FILE" ] || validate_file_perm "$AUTH_FILE" "auth file"
+}
+
+record_bridge_pid() {
+  BRIDGE_PIDFILE="$STORE_DIR/bus-bridge.pid"
+  printf '%s\n' "$BRIDGE_PID" >"$BRIDGE_PIDFILE"
+  echo "==> bus-bridge pid ${BRIDGE_PID} (reload auth: ./scripts/dev.sh reload, or kill -HUP ${BRIDGE_PID})"
+}
+
+# wait_for_service_exit blocks until a service pid exits. A trapped signal (SIGHUP) also
+# wakes "wait", so it only returns once a pid is really gone; the status is left in WAIT_RC.
+wait_for_service_exit() {
+  local p all_alive
+  while :; do
+    set +e
+    wait -n "$@"
+    WAIT_RC=$?
+    set -e
+    all_alive=1
+    for p in "$@"; do kill -0 "$p" 2>/dev/null || all_alive=0; done
+    [ "$all_alive" -eq 1 ] || return 0
+  done
+}
+
 has_extra_flag() {
   local needle="$1" arg
   for arg in "${BRIDGE_EXTRA_ARGS[@]+"${BRIDGE_EXTRA_ARGS[@]}"}"; do
@@ -447,6 +593,9 @@ main() {
   BRIDGE_HOST="${BRIDGE_HP[0]}"; BRIDGE_PORT="${BRIDGE_HP[1]}"; BRIDGE_PROBE="$(probe_host "$BRIDGE_HOST")"
   BRIDGE_URL="http://${BRIDGE_PROBE}:${BRIDGE_PORT}"
 
+  run_subcommand
+  check_no_auth_bind
+  check_auth_file_perm
   check_distinct_ports
   check_prereqs_and_ports
 
@@ -462,6 +611,7 @@ main() {
   NATS_LOG="$(mktemp -t nervebus-nats-XXXXXX.log)"
   trap cleanup EXIT
   trap on_signal INT TERM
+  trap on_hup HUP
 
   echo "==> Starting nats-server (${NATS_HOST}:${NATS_PORT}, store=${STORE_DIR})..."
   "$NATS_BIN" -a "$NATS_HOST" -p "$NATS_PORT" -js -sd "$STORE_DIR" >"$NATS_LOG" 2>&1 &
@@ -487,16 +637,18 @@ main() {
   fi
 
   local bridge_args=(-addr "$BRIDGE_ADDR" -nats "nats://${NATS_PROBE}:${NATS_PORT}")
-  [ -z "$AUTH_FILE" ] || bridge_args+=(-auth-file "$AUTH_FILE")
+  bridge_args+=("${AUTH_ARGS[@]}")
   [ -z "$WEB_DIR" ] || [ "$WITH_WEB" -eq 1 ] || bridge_args+=(-web-dir "$WEB_DIR")
   if [ "$WITH_WEB" -eq 1 ] && [ "$WEB_PORT" -ne 5173 ] && ! has_extra_flag "-cors-origins"; then
     bridge_args+=(-cors-origins "http://127.0.0.1:${WEB_PORT},http://localhost:${WEB_PORT}")
   fi
+  has_extra_flag "-hub-ledger" || bridge_args+=(-hub-ledger "$STORE_DIR/hub-ledger.log")
   [ "${#BRIDGE_EXTRA_ARGS[@]}" -eq 0 ] || bridge_args+=("${BRIDGE_EXTRA_ARGS[@]}")
 
   echo "==> Starting bus-bridge (${BRIDGE_ADDR})..."
   "$BRIDGE_BIN" "${bridge_args[@]}" &
   BRIDGE_PID=$!
+  record_bridge_pid
 
   ready=0
   for _ in $(seq 1 50); do
@@ -526,10 +678,7 @@ main() {
   [ -z "$CONFIG_PATH" ] || echo "  Config: ${CONFIG_PATH}"
   echo "  NATS:   nats://${NATS_PROBE}:${NATS_PORT}  (store: ${STORE_DIR} [${STORE_MODE}])"
   echo "  Bridge: ${BRIDGE_URL}  (mode: ${auth_desc})"
-  case "$BRIDGE_HOST" in
-    127.*|localhost|"::1") ;;
-    *) [ -n "$AUTH_FILE" ] || echo "  WARN: non-loopback --bridge-addr (${BRIDGE_ADDR}) without --auth/--auth-file!" ;;
-  esac
+  print_no_auth_warning
   if [ "$BRIDGE_URL" != "http://127.0.0.1:8081" ]; then
     echo "  Agent:  export MSGBUS_URL=\"${BRIDGE_URL}\""
   fi
@@ -544,10 +693,8 @@ main() {
 
   local pids=("$NATS_PID" "$BRIDGE_PID")
   [ -z "$WEB_PID" ] || pids+=("$WEB_PID")
-  set +e
-  wait -n "${pids[@]}"
-  local rc=$?
-  set -e
+  wait_for_service_exit "${pids[@]}"
+  local rc=$WAIT_RC
   echo "ERROR: a Nervebus service exited unexpectedly (status=$rc)" >&2
   if ! kill -0 "$NATS_PID" 2>/dev/null; then
     echo "--- nats-server log ---" >&2

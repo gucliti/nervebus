@@ -74,12 +74,14 @@ export function rejectReview(
 
 export interface WhoAmI {
   auth_enabled: boolean;
-  role: 'agent' | 'operator';
+  role: 'agent' | 'operator' | 'observer' | 'admin';
   name: string;
   team: string;
   allowed_teams?: string[];
   allowed_workspaces: string[];
   default_ws?: string;
+  auth_source?: 'file' | 'kv' | 'none';
+  capabilities?: string[];
 }
 
 /** Resolves the identity of the current Bearer token (or the no-auth default). */
@@ -102,8 +104,11 @@ export async function fetchReviews(token?: string): Promise<ReviewRecord[]> {
     reviews?: Array<{
       draft_id: string;
       draft: Envelope;
-      status: 'pending' | 'approved' | 'rejected';
+      status: 'pending' | 'approved' | 'rejected' | 'withdrawn';
       decision_event?: Envelope;
+      withdrawn_by?: string;
+      withdrawn_at?: string;
+      expired?: boolean;
     }>;
   };
   return (body.reviews ?? []).map((r) => ({
@@ -111,6 +116,9 @@ export async function fetchReviews(token?: string): Promise<ReviewRecord[]> {
     draft: r.draft,
     status: r.status,
     decisionEvent: r.decision_event,
+    withdrawnBy: r.withdrawn_by,
+    withdrawnAt: r.withdrawn_at,
+    expired: r.expired,
   }));
 }
 
@@ -138,19 +146,25 @@ function isStreamResetInfo(v: unknown): v is StreamResetInfo {
   );
 }
 
-export function parseSSEFrame(frame: string): ParsedSSEFrame {
+function extractSSEFields(frame: string): { id: string; event: string; data: string } {
   let id = '';
   let event = '';
-  let data = '';
-  for (const line of frame.split('\n')) {
-    if (line.startsWith('id:')) {
-      id = line.slice(3).trim();
-    } else if (line.startsWith('event:')) {
-      event = line.slice(6).trim();
-    } else if (line.startsWith('data:')) {
-      data += line.slice(5).trim();
+  const dataLines: string[] = [];
+  for (const rawLine of frame.replace(/\r\n?/g, '\n').split('\n')) {
+    if (rawLine.startsWith('id:')) {
+      id = rawLine.slice(3).trim();
+    } else if (rawLine.startsWith('event:')) {
+      event = rawLine.slice(6).trim();
+    } else if (rawLine.startsWith('data:')) {
+      const val = rawLine.slice(5);
+      dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
     }
   }
+  return { id, event, data: dataLines.join('\n').trim() };
+}
+
+export function parseSSEFrame(frame: string): ParsedSSEFrame {
+  const { id, event, data } = extractSSEFields(frame);
   if (!data) return { id, env: null };
   if (event === 'reset') {
     try {
@@ -181,42 +195,13 @@ async function consumeSSEBody(
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split('\n\n');
+    const normalized = buffer.replace(/\r\n/g, '\n');
+    const frames = normalized.split('\n\n');
     buffer = frames.pop() ?? '';
     for (const frame of frames) {
       onFrame(parseSSEFrame(frame));
     }
   }
-}
-
-function subscribeEventSource(
-  onMessage: (env: Envelope, seq: number) => void,
-  onStatus: (status: StreamStatus) => void,
-  onReset?: (info: StreamResetInfo) => void,
-): () => void {
-  onStatus('connecting');
-  const es = new EventSource('/api/stream?last_n=200');
-  es.onopen = () => onStatus('open');
-  es.onerror = () => onStatus('reconnecting');
-  es.addEventListener('msg', (ev) => {
-    const me = ev as MessageEvent<string>;
-    try {
-      const env = JSON.parse(me.data) as Envelope;
-      onMessage(env, Number(me.lastEventId || 0));
-    } catch (err) {
-      console.warn('msgbus: skipped malformed SSE frame', err);
-    }
-  });
-  es.addEventListener('reset', (ev) => {
-    const me = ev as MessageEvent<string>;
-    try {
-      const parsed: unknown = JSON.parse(me.data);
-      if (isStreamResetInfo(parsed)) onReset?.(parsed);
-    } catch (err) {
-      console.warn('msgbus: skipped malformed SSE reset frame', err);
-    }
-  });
-  return () => es.close();
 }
 
 class SSEAuthError extends Error {
@@ -225,24 +210,42 @@ class SSEAuthError extends Error {
   }
 }
 
-async function openAuthedSSE(
-  token: string,
+export const SSE_RETRY_FIRST_MS = 1500;
+export const SSE_RETRY_CAP_MS = 15000;
+export const SSE_STABLE_MS = 5000;
+
+// nextReconnect returns the delay to wait now and the backoff to carry forward. A connection
+// that stayed open for SSE_STABLE_MS resets the delay to the minimum; otherwise it keeps doubling.
+export function nextReconnect(prev: number, connectedMs: number): { delay: number; next: number } {
+  const delay = connectedMs >= SSE_STABLE_MS ? SSE_RETRY_FIRST_MS : prev;
+  return { delay, next: Math.min(delay * 2, SSE_RETRY_CAP_MS) };
+}
+
+// isSSEAuthStatus reports whether an HTTP status means credentials are wrong (stop retrying).
+export function isSSEAuthStatus(status: number): boolean {
+  return status === 401 || status === 403;
+}
+
+// openSSE streams /api/stream with fetch for both auth and no-auth Boards: Authorization is
+// sent only when a token is set, and Last-Event-ID resumes after a reconnect.
+async function openSSE(
+  token: string | undefined,
   lastEventId: string,
   signal: AbortSignal,
   onStatus: (status: StreamStatus) => void,
+  onOpen: () => void,
   onFrame: (parsed: ParsedSSEFrame) => void,
   isClosed: () => boolean,
 ): Promise<void> {
   onStatus(lastEventId ? 'reconnecting' : 'connecting');
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
-    Accept: 'text/event-stream',
-  };
+  const headers: Record<string, string> = { Accept: 'text/event-stream' };
+  if (token) headers.Authorization = `Bearer ${token}`;
   if (lastEventId) headers['Last-Event-ID'] = lastEventId;
   const url = lastEventId ? '/api/stream' : '/api/stream?last_n=200';
   const res = await fetch(url, { headers, signal });
-  if (res.status === 401 || res.status === 403) throw new SSEAuthError(res.status);
+  if (isSSEAuthStatus(res.status)) throw new SSEAuthError(res.status);
   if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
+  onOpen();
   onStatus('open');
   await consumeSSEBody(res.body, isClosed, onFrame);
 }
@@ -254,6 +257,7 @@ export function dispatchSSEFrame(
   onReset?: (info: StreamResetInfo) => void,
 ): void {
   if (parsed.reset) {
+    setLastId('');
     onReset?.(parsed.reset);
     return;
   }
@@ -261,51 +265,58 @@ export function dispatchSSEFrame(
   if (parsed.env) onMessage(parsed.env, Number(parsed.id || 0));
 }
 
-export function subscribeStream(opts: {
-  token?: string;
+interface StreamHandlers {
   onMessage: (env: Envelope, seq: number) => void;
   onStatus: (status: StreamStatus) => void;
   onReset?: (info: StreamResetInfo) => void;
-}): () => void {
-  const { token, onMessage, onStatus, onReset } = opts;
-  if (!token) {
-    return subscribeEventSource(onMessage, onStatus, onReset);
-  }
+}
 
-  let closed = false;
+interface StreamState {
+  closed: boolean;
+  controller: AbortController | null;
+}
+
+// runStreamLoop reconnects until closed or the server rejects the credentials.
+async function runStreamLoop(token: string | undefined, st: StreamState, h: StreamHandlers): Promise<void> {
   let lastEventId = '';
-  let controller: AbortController | null = null;
-
-  const loop = async () => {
-    let backoff = 1500;
-    while (!closed) {
-      controller = new AbortController();
-      try {
-        await openAuthedSSE(
-          token,
-          lastEventId,
-          controller.signal,
-          onStatus,
-          (parsed) => dispatchSSEFrame(parsed, (id) => { lastEventId = id; }, onMessage, onReset),
-          () => closed,
-        );
-        backoff = 1500;
-      } catch (err) {
-        if (closed) return;
-        if (err instanceof SSEAuthError) {
-          onStatus('auth_error');
-          return;
-        }
-        onStatus('reconnecting');
-        await new Promise((r) => setTimeout(r, backoff));
-        backoff = Math.min(backoff * 2, 15000);
+  let backoff = SSE_RETRY_FIRST_MS;
+  while (!st.closed) {
+    st.controller = new AbortController();
+    let openedAt = 0;
+    try {
+      await openSSE(
+        token,
+        lastEventId,
+        st.controller.signal,
+        h.onStatus,
+        () => { openedAt = Date.now(); },
+        (parsed) => dispatchSSEFrame(parsed, (id) => { lastEventId = id; }, h.onMessage, h.onReset),
+        () => st.closed,
+      );
+    } catch (err) {
+      if (err instanceof SSEAuthError) {
+        h.onStatus('auth_error');
+        return;
       }
     }
-  };
+    if (st.closed) return;
+    h.onStatus('reconnecting');
+    const step = nextReconnect(backoff, openedAt ? Date.now() - openedAt : 0);
+    backoff = step.next;
+    await new Promise((r) => setTimeout(r, step.delay));
+  }
+}
 
-  void loop();
+export function subscribeStream(opts: StreamHandlers & { token?: string }): () => void {
+  const st: StreamState = { closed: false, controller: null };
+  void runStreamLoop(opts.token, st, opts);
   return () => {
-    closed = true;
-    controller?.abort();
+    st.closed = true;
+    st.controller?.abort();
   };
 }
+
+// History paging lives in historyClient; re-exported here for callers that already
+// import Board transport helpers from api.ts.
+export { fetchHistory, historyQueryString, beforeCursor, sinceCursor } from './historyClient';
+export type { HistoryPage, HistoryQuery } from './historyClient';

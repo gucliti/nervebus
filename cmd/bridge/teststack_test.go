@@ -2,20 +2,20 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/gucliti/nervebus/internal/bus"
 	"github.com/gucliti/nervebus/internal/testutil"
 )
 
 type testBridgeOpts struct {
-	natsURL              string
-	connName             string
-	maxConsumersPerOwner int
-	consumerInactiveTTL  time.Duration
+	natsURL  string
+	connName string
+	// hubConfig overrides the default always-on hub settings for the test server.
+	hubConfig *hubConfig
 }
 
 func startBridgeTestServer(t *testing.T, opts testBridgeOpts) (*httptest.Server, *Server) {
@@ -55,12 +55,42 @@ func startBridgeTestServer(t *testing.T, opts testBridgeOpts) (*httptest.Server,
 		reviewKV:    reviewKV,
 		auth:        auth,
 		shutdownCtx: ctx,
-		inbox: inboxState{
-			maxConsumersPerOwner: opts.maxConsumersPerOwner,
-			consumerInactiveTTL:  opts.consumerInactiveTTL,
-		},
+		metrics:     newBridgeMetrics(),
 	}
+	hubCfg := hubConfig{}
+	if opts.hubConfig != nil {
+		hubCfg = *opts.hubConfig
+	}
+	if hubCfg.ledgerPath == "" {
+		dir := t.TempDir()
+		hubCfg.ledgerPath = filepath.Join(dir, "ledger.log")
+		hubCfg.checkpointPath = filepath.Join(dir, "checkpoint.json")
+	}
+	h, err := newHub(srv, hubCfg)
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	srv.hub = h
 	ts := httptest.NewServer(srv.newHandler([]string{"http://127.0.0.1:5173"}))
 	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Logf("hub close: %v", err)
+		}
+	})
 	return ts, srv
+}
+
+func expectJSON(t *testing.T, method, url, token string, want int) []byte {
+	t.Helper()
+	resp := doJSONReq(t, method, url, token, "")
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != want {
+		t.Fatalf("%s %s = %d (want %d): %s", method, url, resp.StatusCode, want, body)
+	}
+	return body
 }

@@ -36,7 +36,8 @@ func stateEnv(traceID, team, ws, from, state, summary string) bus.Envelope {
 func p2pEnv(traceID, corrID, team, ws, from, to, kind, summary string, payload any) bus.Envelope {
 	env := bus.Envelope{
 		TraceID: traceID, CorrID: corrID, Team: team, WS: ws,
-		From: from, To: to, Kind: kind, Summary: summary,
+		From: from, Kind: kind, Summary: summary,
+		Delivery: bus.DeliveryDirect, ToTeam: team, ToWS: ws, To: to,
 	}
 	if payload != nil {
 		env.Payload = mustJSON(payload)
@@ -63,18 +64,19 @@ func webUISteps(cycle int, traceID, xTeamCorr, draftID string) []bus.Envelope {
 		p2pEnv(traceID, qaRevCorr, team, ws, "pi_qa", "pi_reviewer", bus.KindResponse, "Regression suite green (0 flaky tests)", nil),
 		stateEnv(traceID, team, ws, "pi_qa", bus.StateDone, "Contract & E2E verification complete"),
 		{
-			ID: draftID, TraceID: traceID, Team: team, ToTeam: "platform-team", WS: ws, ToWS: "core_api",
+			ID: draftID, TraceID: traceID, Team: team, ToTeam: "platform-team", WS: ws,
 			From: "pi_frontend", Kind: bus.KindArtifact, ArtifactType: "openapi_spec", State: bus.StatePendingReview,
-			Summary: fmt.Sprintf("[Review] Checkout OpenAPI v2.%d spec for platform-team", cycle),
-			Payload: mustJSON(map[string]any{"openapi": "3.1.0", "breaking_changes": false, "paths": []string{"/v2/orders", "/v2/orders/{id}"}}),
+			Delivery: bus.DeliveryQueue,
+			Summary:  fmt.Sprintf("[Review] Checkout OpenAPI v2.%d spec for platform-team", cycle),
+			Payload:  mustJSON(map[string]any{"openapi": "3.1.0", "breaking_changes": false, "paths": []string{"/v2/orders", "/v2/orders/{id}"}}),
 			Refs: []bus.Ref{{
 				URI: fmt.Sprintf("https://intranet.local/artifacts/checkout-openapi-v2.%d.yaml", cycle), ContentType: "application/yaml",
 				SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", Title: fmt.Sprintf("checkout-openapi-v2.%d.yaml", cycle),
 			}},
 		},
 		{
-			TraceID: traceID, CorrID: xTeamCorr, Team: team, ToTeam: "platform-team", WS: ws, ToWS: "core_api",
-			From: "pi_frontend", Kind: bus.KindRequest,
+			TraceID: traceID, CorrID: xTeamCorr, Team: team, ToTeam: "platform-team", WS: ws,
+			From: "pi_frontend", Kind: bus.KindRequest, Delivery: bus.DeliveryQueue,
 			Summary: fmt.Sprintf("Request backend compatibility check #%d for Checkout v2", cycle),
 			Payload: mustJSON(map[string]any{"coverage_pct": 96.4, "warnings": 0}),
 			Refs: []bus.Ref{{
@@ -101,8 +103,8 @@ func coreAPISteps(cycle int, traceID, xTeamCorr string) []bus.Envelope {
 		p2pEnv(traceID, secCorr, team, ws, "pi_sec", "pi_api", bus.KindResponse, "Security checks passed; rate limit policy verified", nil),
 		stateEnv(traceID, team, ws, "pi_sec", bus.StateDone, "Security audit signed off"),
 		{
-			TraceID: traceID, CorrID: xTeamCorr, Team: team, ToTeam: "frontend-squad", WS: ws, ToWS: "web_ui",
-			From: "pi_api", Kind: bus.KindResponse,
+			TraceID: traceID, CorrID: xTeamCorr, Team: team, ToTeam: "frontend-squad", WS: ws,
+			From: "pi_api", Kind: bus.KindResponse, Delivery: bus.DeliveryQueue,
 			Summary: "Receipt: compatibility check complete; DB & security verified",
 			Payload: mustJSON(map[string]any{"status": "verified", "commit": fmt.Sprintf("a1b2c%02d", cycle)}),
 		},
@@ -115,7 +117,8 @@ func closingSteps(cycle int, traceID string) []bus.Envelope {
 	return []bus.Envelope{
 		stateEnv(traceID, team, ws, "pi_qa", bus.StateBlocked, "Need operator confirmation: keep staging rate-limit at 120 req/min?"),
 		{
-			TraceID: traceID, Team: team, WS: ws, From: "pi_frontend", To: "*", Kind: bus.KindArtifact,
+			TraceID: traceID, Team: team, WS: ws, From: "pi_frontend", Kind: bus.KindArtifact,
+			Delivery: bus.DeliveryBroadcast, ToTeam: team,
 			Summary: fmt.Sprintf("UI preview build #%d published to workspace", cycle),
 			Refs:    []bus.Ref{{URI: fmt.Sprintf("https://intranet.local/previews/web-ui-%03d", cycle), Title: "Preview Build"}},
 		},

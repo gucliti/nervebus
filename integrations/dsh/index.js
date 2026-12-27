@@ -2,12 +2,17 @@
  * Nervebus integration for DeepSeek Harness.
  *
  * Host-only bundle: registers the Nervebus tools and `/nervebus` command for
- * every live session, long-polls a team inbox and the session's P2P inbox, and
+ * every live session, holds one persistent hub stream, and
  * wakes idle sessions with `agent.followup()` when work arrives.
  *
  * `MSGBUS_*` environment variables mirror the Pi integration:
  *   MSGBUS_URL (default http://127.0.0.1:8081), MSGBUS_TOKEN,
- *   MSGBUS_TEAM, MSGBUS_WS, MSGBUS_AGENT, MSGBUS_CONSUMER
+ *   MSGBUS_TEAM, MSGBUS_WS, MSGBUS_AGENT
+ *   MSGBUS_DEDUP_FILE (explicit durable dedup path), MSGBUS_DEDUP_DIR (test/override dir)
+ *
+ * Durable dedup files are single-owner per bridge URL + identity; do not share one file
+ * between two live processes. This bundle talks to the bridge hub only: /hub/join, the
+ * persistent /hub/agent stream, batched /hub/ack and /hub/leave. A bridge without hub_v2 is rejected.
  *
  * Set `MSGBUS_DSH_AUTOJOIN=0` to disable automatic joining from those
  * variables. Without an invitation, join explicitly:
@@ -15,16 +20,21 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { hostname } from 'node:os'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs'
+import { hostname, tmpdir } from 'node:os'
+import { dirname, join as pathJoin } from 'node:path'
 
 const DEFAULT_URL = 'http://127.0.0.1:8081'
-const POLL_WAIT_SECS = 25
 const PROBE_TIMEOUT_MS = 3_000
 const PUBLISH_TIMEOUT_MS = 10_000
 const PUBLISH_MAX_RETRIES = 2
 const SEEN_ID_LIMIT = 2_048
 const PENDING_REPLY_LIMIT = 64
-const HEARTBEAT_MS = 60_000
+const DEDUP_FLUSH_MS = 1_000
+const DEDUP_BATCH_SIZE = 256
+const HUB_ACK_FLUSH_MS = 100
+const HUB_ACK_BATCH_SIZE = 64
+
 const DEFAULT_MAX_HOPS = 8
 const EXPECTED_PROTOCOL_VERSION = 1
 
@@ -68,6 +78,142 @@ function authHeaders(token, json = false) {
   return headers
 }
 
+// DurableDedup mirrors the runner's store: loaded IDs are the in-memory fast path,
+// MarkDone appends to a pending batch, and a background flush writes the batch with one
+// fsync. A crash can lose an unflushed batch and re-execute those IDs (at-least-once).
+class DurableDedup {
+  constructor(file, onError) {
+    this.file = file
+    this.onError = onError
+    this.order = []
+    this.set = new Set()
+    this.pending = []
+    this.compactNeeded = false
+    this.timer = undefined
+    const loaded = this.load()
+    this.loaded = loaded
+    this.order = [...loaded]
+    this.set = new Set(loaded)
+    this.timer = setInterval(() => this.flush(), DEDUP_FLUSH_MS)
+    this.timer.unref?.()
+  }
+
+  report(message) {
+    if (this.onError) this.onError(message)
+  }
+
+  load() {
+    let raw
+    try {
+      if (!existsSync(this.file)) return []
+      raw = readFileSync(this.file, 'utf8')
+    } catch (err) {
+      this.report(`load ${this.file} failed: ${errMessage(err)}`)
+      return []
+    }
+    const seen = new Set()
+    const order = []
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const parsed = JSON.parse(line)
+        if (!parsed.id || seen.has(parsed.id)) continue
+        seen.add(parsed.id)
+        order.push(parsed.id)
+      } catch {
+        // Ignore a partial or corrupt tail line.
+      }
+    }
+    if (order.length > SEEN_ID_LIMIT) {
+      this.compactNeeded = true
+      return order.slice(-SEEN_ID_LIMIT)
+    }
+    return order
+  }
+
+  writeIDs(file, ids, flags) {
+    const dir = dirname(file)
+    if (dir) mkdirSync(dir, { recursive: true })
+    const fd = openSync(file, flags, 0o600)
+    try {
+      const ts = new Date().toISOString()
+      // Prefix every record with a newline, matching the runner: a crash-truncated
+      // tail then cannot swallow the next batch when it is appended.
+      writeSync(fd, ids.map((id) => '\n' + JSON.stringify({ id, ts }) + '\n').join(''))
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+  }
+
+  append(ids) {
+    if (ids.length === 0) return
+    this.writeIDs(this.file, ids, 'a')
+  }
+
+  compact() {
+    const tmp = `${this.file}.${process.pid}.tmp`
+    try {
+      this.writeIDs(tmp, this.order, 'w')
+      renameSync(tmp, this.file)
+    } catch (err) {
+      try {
+        unlinkSync(tmp)
+      } catch {
+        // Ignore cleanup failure.
+      }
+      throw err
+    }
+  }
+
+  mark(id) {
+    if (!id || this.set.has(id)) return
+    this.set.add(id)
+    this.order.push(id)
+    this.pending.push(id)
+    while (this.order.length > SEEN_ID_LIMIT) {
+      const oldest = this.order.shift()
+      if (oldest) this.set.delete(oldest)
+      this.compactNeeded = true
+    }
+    if (this.pending.length >= DEDUP_BATCH_SIZE) this.flush()
+  }
+
+  flush() {
+    if (this.pending.length === 0 && !this.compactNeeded) return
+    const pending = this.pending
+    this.pending = []
+    const compact = this.compactNeeded
+    this.compactNeeded = false
+    try {
+      if (compact) this.compact()
+      else this.append(pending)
+    } catch (err) {
+      this.pending = pending.concat(this.pending)
+      if (compact) this.compactNeeded = true
+      this.report(`flush ${this.file} failed: ${errMessage(err)}`)
+    }
+  }
+
+  close() {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = undefined
+    this.flush()
+  }
+}
+
+// The default dedup file is single-owner per (bridge URL, team, workspace, agent).
+// Two live processes using the same identity against the same bridge must not share it;
+// give each a distinct MSGBUS_DEDUP_FILE (or identity). No cross-process lock is taken.
+function dedupFilePath(url, team, ws, agent) {
+  const explicit = process.env.MSGBUS_DEDUP_FILE
+  if (explicit) return explicit
+  const urlKey = sanitizeToken(new URL(url).host, 'bridge')
+  const base = `${urlKey}-${sanitizeToken(team, 'team')}-${sanitizeToken(ws, 'ws')}-${sanitizeToken(agent, 'agent')}`
+  const dir = process.env.MSGBUS_DEDUP_DIR
+  return dir ? pathJoin(dir, `nervebus-dedup-${base}.jsonl`) : pathJoin(tmpdir(), `nervebus-dedup-${base}.jsonl`)
+}
+
 class HttpError extends Error {
   constructor(status, body) {
     super(`HTTP ${status}${body ? `: ${body}` : ''}`)
@@ -105,6 +251,39 @@ function sleep(ms, signal) {
   })
 }
 
+// formatReplyTo renders reply_to as team[/ws][/agent][#corr_id], skipping empty segments.
+function formatReplyTo(rt) {
+  if (!rt?.team) return ''
+  const path = [rt.team, rt.ws, rt.agent].filter(Boolean).join('/')
+  return rt.corr_id ? `${path}#${rt.corr_id}` : path
+}
+
+// Incoming payload is data the sender attached, not text to repeat: it gets its own labeled
+// block so a reply does not paste it into the summary.
+function formatPayloadBlock(payload) {
+  return ['[received envelope.payload (structured data; do NOT paste it into your summary)]', JSON.stringify(payload), '[end envelope.payload]']
+}
+
+const REPLY_GUIDANCE =
+  "Reply ONCE via the nervebus_reply tool (auto-routes reply_to). Pass reply_to_id=<the id= value above, evt_...> when several messages are pending. Put structured JSON in the tool's payload argument, never inside summary. If the body says no reply is needed (or is a pure receipt, Rule 8), do NOT reply (the body wins over this footer). If forwarding/delegating a relay via nervebus_send, pass parent_id=<this id> and do NOT also call nervebus_reply — let the final agent reply."
+
+const FORWARD_NOTE =
+  'reply_to is not the sender: nervebus_reply (reply_to_id=<id>) answers reply_to directly; to forward the work instead, call nervebus_send with parent_id=<id> and send no reply.'
+
+// formatHop shows the hop budget once a relay has started (hop > 0) or when it is not the default.
+function formatHop(env) {
+  const hop = env.hop ?? 0
+  if (hop === 0 && (env.max_hops === undefined || env.max_hops === DEFAULT_MAX_HOPS)) return ''
+  return `hop=${hop}/${env.max_hops ?? DEFAULT_MAX_HOPS}`
+}
+
+// replyToElsewhere reports a reply_to that targets someone other than the sender (a relayed request).
+function replyToElsewhere(env) {
+  const rt = env.reply_to
+  if (!rt) return false
+  return rt.team !== env.team || (!!rt.ws && rt.ws !== env.ws) || (!!rt.agent && rt.agent !== env.from)
+}
+
 function formatIncoming(env) {
   const src = [env.team, env.ws, env.from].filter(Boolean).join('/')
   const meta = [
@@ -112,17 +291,28 @@ function formatIncoming(env) {
     `kind=${env.kind}`,
     env.trace_id ? `trace=${env.trace_id}` : '',
     env.corr_id ? `corr=${env.corr_id}` : '',
-    env.hop !== undefined ? `hop=${env.hop}/${env.max_hops ?? DEFAULT_MAX_HOPS}` : '',
-    env.reply_to?.team ? `reply_to=${env.reply_to.team}` : '',
+    env.delivery ? `delivery=${env.delivery}` : '',
+    formatHop(env),
+    formatReplyTo(env.reply_to) ? `reply_to=${formatReplyTo(env.reply_to)}` : '',
+    env.no_reply ? 'no_reply' : '',
   ].filter(Boolean).join(' ')
   const lines = [
     `[Nervebus] ${src} (${meta})`,
     env.summary || '(no summary)',
   ]
   if (env.refs?.length) lines.push(`refs: ${env.refs.map((ref) => ref.uri).join(', ')}`)
-  if (env.payload !== undefined) lines.push(`payload: ${JSON.stringify(env.payload)}`)
-  lines.push('Reply ONCE via the nervebus_reply tool (it auto-routes reply_to; pass reply_to_id if queued). If delegating, let the final agent reply.')
-  lines.push('Format: `STATUS: <TOKEN> - <headline>` (review:APPROVE|REQUEST_CHANGES test:PASS|FAIL task:DONE|BLOCKED info:INFO); <=12 lines; short bullets ok; no JSON/fences/logs; omit empty sections.')
+  if (env.payload !== undefined) lines.push(...formatPayloadBlock(env.payload))
+  const formatBody = '`STATUS: <TOKEN> - <headline>` (review:APPROVE|REQUEST_CHANGES test:PASS|FAIL task:DONE|BLOCKED info:INFO); <=12 logical lines; <=1200 chars; details in flat payload (<=64 KiB).'
+  if (env.no_reply) {
+    lines.push('No reply expected (no_reply): do not call nervebus_reply for this message.')
+  } else if (env.kind === 'response' || env.kind === 'event') {
+    lines.push('Receipt/event — do not reply unless the body asks a question or requests work/a reply (Rule 8).')
+    lines.push(`Format (if replying): ${formatBody}`)
+  } else {
+    lines.push(REPLY_GUIDANCE)
+    if (replyToElsewhere(env)) lines.push(FORWARD_NOTE)
+    lines.push(`Format: ${formatBody}`)
+  }
   return lines.join('\n')
 }
 
@@ -148,9 +338,10 @@ function createConnection(agent, config) {
     team: config.team,
     ws: config.ws,
     agentName: config.agent,
-    consumer: config.consumer,
+    hubAckPending: [],
+    hubAckTimer: undefined,
+    dedup: undefined,
     abort: new AbortController(),
-    heartbeat: undefined,
     busy: agent.status === 'running',
     healthy: true,
     lastError: '',
@@ -160,6 +351,8 @@ function createConnection(agent, config) {
     seenOrder: [],
     repliedIds: new Set(),
     repliedOrder: [],
+    noReplyIds: new Set(),
+    noReplyOrder: [],
     inFlightReplyIds: new Set(),
     alive: true,
   }
@@ -203,12 +396,6 @@ function markConnHealthy(ctx, conn) {
     conn.healthy = true
     conn.lastError = ''
     log(ctx, 'info', `reconnected to ${conn.url}`)
-    void publishEvent(conn, {
-      kind: 'event',
-      event_type: 'rejoin',
-      state: conn.busy ? 'working' : 'idle',
-      summary: 'dsh session reconnected',
-    }).catch(() => {})
   }
 }
 
@@ -221,16 +408,18 @@ function markConnError(ctx, conn, err) {
 }
 
 function emitState(ctx, conn, state, summary, extra) {
-  void publishEvent(conn, { kind: 'event', state, summary, ...extra }).then(
+  // Fire-and-forget: callers may chain on the returned promise, but an unobserved failure
+  // must never become an unhandled rejection.
+  const p = publishEvent(conn, { kind: 'event', state, summary, ...extra })
+  void p.then(
     () => {
-      if (conn.abort.signal.aborted) return
-      markConnHealthy(ctx, conn)
+      if (!conn.abort.signal.aborted) markConnHealthy(ctx, conn)
     },
     (err) => {
-      if (conn.abort.signal.aborted) return
-      markConnError(ctx, conn, err)
+      if (!conn.abort.signal.aborted) markConnError(ctx, conn, err)
     },
   )
+  return p
 }
 
 function rememberBoundedId(ids, order, id) {
@@ -246,23 +435,53 @@ function rememberBoundedId(ids, order, id) {
 }
 
 function recordSeenId(conn, id) {
-  return rememberBoundedId(conn.seenIds, conn.seenOrder, id)
+  const duplicate = rememberBoundedId(conn.seenIds, conn.seenOrder, id)
+  if (!duplicate) conn.dedup?.mark(id)
+  return duplicate
+}
+
+function recordNoReplyId(conn, id) {
+  rememberBoundedId(conn.noReplyIds, conn.noReplyOrder, id)
 }
 
 function recordRepliedId(conn, id) {
   rememberBoundedId(conn.repliedIds, conn.repliedOrder, id)
 }
 
+// enqueueIncoming queues env for reply. Past PENDING_REPLY_LIMIT the oldest entry that is not
+// mid-reply is evicted (an in-flight reply stays retryable if its publish fails); evicted entries
+// are returned so the caller can warn. The rollback restores the queue and lastIncoming.
 function enqueueIncoming(conn, env) {
+  const previousLastIncoming = conn.lastIncoming
+  const previousQueue = conn.pendingReplies.slice()
+  const evicted = []
   conn.lastIncoming = env
   conn.pendingReplies.push(env)
   while (conn.pendingReplies.length > PENDING_REPLY_LIMIT) {
-    conn.pendingReplies.shift()
+    const index = conn.pendingReplies.findIndex((entry) => entry !== env && (!entry.id || !conn.inFlightReplyIds.has(entry.id)))
+    if (index < 0) break
+    evicted.push(...conn.pendingReplies.splice(index, 1))
   }
+  const rollback = () => {
+    conn.pendingReplies.splice(0, conn.pendingReplies.length, ...previousQueue)
+    conn.lastIncoming = previousLastIncoming
+  }
+  return { rollback, evicted }
+}
+
+// queueForReply makes env replyable. A no_reply message never enters the pending-reply queue,
+// so nervebus_reply cannot pick it; its id is remembered to give a precise refusal.
+function queueForReply(conn, env) {
+  if (!env.no_reply) return enqueueIncoming(conn, env)
+  recordNoReplyId(conn, env.id)
+  return { rollback: () => {}, evicted: [] }
 }
 
 function selectReplyTarget(conn, replyToId) {
   if (replyToId) {
+    if (conn.noReplyIds.has(replyToId)) {
+      throw new Error(`Nervebus message ${replyToId} is marked no_reply; do not reply to it`)
+    }
     if (conn.inFlightReplyIds.has(replyToId)) {
       throw new Error(`Reply already in progress for Nervebus message ${replyToId}`)
     }
@@ -293,18 +512,14 @@ function commitReplyTarget(conn, original) {
   }
 }
 
-function eventSignals(conn, externalSignal, timeoutMs, ignoreAbort = false) {
-  const signals = []
-  if (!ignoreAbort) {
-    signals.push(conn.abort.signal)
-    if (externalSignal) signals.push(externalSignal)
-  }
+function eventSignals(conn, externalSignal, timeoutMs) {
+  const signals = [conn.abort.signal]
+  if (externalSignal) signals.push(externalSignal)
   signals.push(AbortSignal.timeout(timeoutMs))
   return combinedSignal(signals)
 }
 
 async function publishEvent(conn, env, externalSignal) {
-  const isLeave = env.event_type === 'leave'
   const body = {
     id: env.id || generateEventId(),
     team: conn.team,
@@ -314,24 +529,20 @@ async function publishEvent(conn, env, externalSignal) {
   }
   let lastErr
   for (let attempt = 0; attempt <= PUBLISH_MAX_RETRIES; attempt++) {
-    if (!isLeave) {
-      if (conn.abort.signal.aborted) throw new Error('Nervebus session closed')
-      if (externalSignal?.aborted) throw new Error('Nervebus operation aborted')
-    }
+    if (conn.abort.signal.aborted) throw new Error('Nervebus session closed')
+    if (externalSignal?.aborted) throw new Error('Nervebus operation aborted')
     try {
       return await fetchJson(`${conn.url}/api/events`, {
         method: 'POST',
         headers: authHeaders(conn.token, true),
         body: JSON.stringify(body),
-        signal: eventSignals(conn, externalSignal, isLeave ? 1_000 : PUBLISH_TIMEOUT_MS, isLeave),
+        signal: eventSignals(conn, externalSignal, PUBLISH_TIMEOUT_MS),
       })
     } catch (err) {
       lastErr = err
       if (err instanceof HttpError && err.status >= 400 && err.status < 500) throw err
       if (attempt < PUBLISH_MAX_RETRIES) {
-        const retrySignal = isLeave
-          ? AbortSignal.timeout(1_000)
-          : combinedSignal([conn.abort.signal, externalSignal])
+        const retrySignal = combinedSignal([conn.abort.signal, externalSignal])
         await sleep(250 * 2 ** attempt, retrySignal)
       }
     }
@@ -341,23 +552,141 @@ async function publishEvent(conn, env, externalSignal) {
 
 async function ackMessage(conn, token, action) {
   if (!token) return
+  // The hub redelivers an unacked message, so a nak is simply "do not ack".
+  if (action === 'ack') queueHubAck(conn, token)
+}
+
+function isExpiredEnvelope(env, nowMs = Date.now()) {
+  if (!env?.expires_at || typeof env.expires_at !== 'string') return false
+  const ts = Date.parse(env.expires_at)
+  return Number.isFinite(ts) && ts <= nowMs
+}
+
+function queueHubAck(conn, id) {
+  if (!id) return
+  conn.hubAckPending.push(id)
+  if (conn.hubAckPending.length >= HUB_ACK_BATCH_SIZE) void flushHubAcks(conn)
+}
+
+async function flushHubAcks(conn) {
+  if (conn.hubAckPending.length === 0) return
+  const ids = conn.hubAckPending
+  conn.hubAckPending = []
   try {
-    await fetchJson(`${conn.url}/api/inbox/ack`, {
+    await fetchJson(`${conn.url}/hub/ack`, {
       method: 'POST',
       headers: authHeaders(conn.token, true),
-      body: JSON.stringify({ ack_token: token, action }),
-      signal: combinedSignal([conn.abort.signal, AbortSignal.timeout(5_000)]),
+      body: JSON.stringify(ids),
+      signal: AbortSignal.timeout(5_000),
     })
   } catch (err) {
+    conn.hubAckPending = ids.concat(conn.hubAckPending)
     if (!conn.abort.signal.aborted) {
-      log(conn.ctx, 'warn', `inbox ${action} failed: ${errMessage(err)}`)
+      log(conn.ctx, 'warn', `hub ack failed: ${errMessage(err)}`)
     }
   }
+}
+
+async function hubJoin(conn) {
+  try {
+    await fetchJson(`${conn.url}/hub/join`, {
+      method: 'POST',
+      headers: authHeaders(conn.token, true),
+      body: '{}',
+      signal: combinedSignal([conn.abort.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]),
+    })
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
+      const error = new Error(`Authentication failed at ${conn.url} (${err.message}). Set MSGBUS_TOKEN and retry.`)
+      error.retryable = false
+      throw error
+    }
+    throw err
+  }
+}
+
+async function consumeHubStream(res, onFrame) {
+  if (!res.body) throw new Error('hub stream has no body')
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    for (;;) {
+      const nl = buffer.indexOf('\n')
+      if (nl < 0) break
+      const line = buffer.slice(0, nl).trim()
+      buffer = buffer.slice(nl + 1)
+      if (line) await onFrame(JSON.parse(line))
+    }
+  }
+  buffer += decoder.decode()
+  const tail = buffer.trim()
+  if (tail) await onFrame(JSON.parse(tail))
+}
+
+async function runHubLoop(ctx, conn) {
+  let backoff = 1_000
+  let needJoin = false // connect already opened the initial lease
+  const signal = conn.abort.signal
+  while (!signal.aborted) {
+    try {
+      if (needJoin) await hubJoin(conn)
+      needJoin = true
+      const res = await fetch(`${conn.url}/hub/agent`, {
+        method: 'GET',
+        headers: authHeaders(conn.token),
+        signal,
+      })
+      if (!res.ok) {
+        const text = await res.text()
+        throw new HttpError(res.status, text.slice(0, 200).replace(/\s+/g, ' ').trim())
+      }
+      markConnHealthy(ctx, conn)
+      backoff = 1_000
+      await consumeHubStream(res, async (frame) => {
+        if (signal.aborted) return
+        await handleIncomingMessage(ctx, conn, {
+          seq: frame.seq,
+          subject: frame.kind,
+          num_delivered: frame.num_delivered ?? 1,
+          ack_token: frame.id,
+          envelope: frame.env,
+        })
+      })
+      throw new Error('hub stream ended')
+    } catch (err) {
+      const next = await handlePollError(ctx, conn, err, backoff)
+      if (next === null) return
+      backoff = next
+    }
+  }
+}
+
+// isOwnMail reports a broadcast or direct message this session itself sent. An agent's
+// identity is team+ws+name and the bridge forces from to the token name, so a match is always us.
+function isOwnMail(conn, env) {
+  return (env.delivery === 'broadcast' || env.delivery === 'direct') && env.from === conn.agentName && env.ws === conn.ws && (env.team ?? conn.team) === conn.team
 }
 
 async function handleIncomingMessage(ctx, conn, item) {
   const env = item.envelope
   if (env.id && conn.seenIds.has(env.id)) {
+    await ackMessage(conn, item.ack_token, 'ack')
+    return
+  }
+  if (isExpiredEnvelope(env)) {
+    if (env.id) recordSeenId(conn, env.id)
+    await ackMessage(conn, item.ack_token, 'ack')
+    log(ctx, 'warn', `skipped expired message ${env.id || 'unnamed'} (expires_at=${env.expires_at})`)
+    return
+  }
+  if (isOwnMail(conn, env)) {
+    // A broadcast reaches its sender too, and a direct message can only name its own sender
+    // by mistake; the sender needs no copy of its own message. Queue work is never dropped here.
+    if (env.id) recordSeenId(conn, env.id)
     await ackMessage(conn, item.ack_token, 'ack')
     return
   }
@@ -383,17 +712,17 @@ async function handleIncomingMessage(ctx, conn, item) {
     content: [{ type: 'text', text: formatIncoming(env) }],
     source: { kind: 'nervebus' },
   }
-  const previousLastIncoming = conn.lastIncoming
-  enqueueIncoming(conn, env)
+  const { rollback, evicted } = queueForReply(conn, env)
   try {
     if (!conn.alive || !conn.target) throw new Error('session is no longer live')
     conn.target.followup(message)
   } catch (err) {
-    const index = conn.pendingReplies.lastIndexOf(env)
-    if (index >= 0) conn.pendingReplies.splice(index, 1)
-    if (conn.lastIncoming === env) conn.lastIncoming = previousLastIncoming
+    rollback()
     log(ctx, 'warn', `wake failed for ${env.id || 'unnamed event'}: ${errMessage(err)}; leaving it unacked for redelivery`)
     return
+  }
+  for (const dropped of evicted) {
+    log(ctx, 'warn', `pending-reply queue full (${PENDING_REPLY_LIMIT}): ${dropped.id || 'unnamed event'} can no longer be replied to by id`)
   }
   if (env.id) recordSeenId(conn, env.id)
   await ackMessage(conn, item.ack_token, 'ack')
@@ -402,6 +731,11 @@ async function handleIncomingMessage(ctx, conn, item) {
 async function handlePollError(ctx, conn, err, backoff) {
   const signal = conn.abort.signal
   if (signal.aborted) return null
+  if (err?.retryable === false) {
+    log(ctx, 'error', `hub authentication failed (${errMessage(err)}); disconnecting`)
+    await leaveSession(ctx, conn, { quiet: false })
+    return null
+  }
   if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
     log(ctx, 'error', `auth failed (${err.message}); disconnecting`)
     await leaveSession(ctx, conn, { quiet: false })
@@ -412,57 +746,21 @@ async function handlePollError(ctx, conn, err, backoff) {
   return Math.min(backoff * 2, 15_000)
 }
 
-async function probeReconnect(ctx, conn, signal) {
-  const health = await fetchJson(`${conn.url}/healthz`, {
-    signal: combinedSignal([signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]),
-  })
-  if (health?.ok !== true) throw new Error('/healthz did not return ok=true')
-  markConnHealthy(ctx, conn)
-}
-
-async function runPollLoop(ctx, conn, query) {
-  let backoff = 1_000
-  const signal = conn.abort.signal
-  const reqTimeoutMs = (POLL_WAIT_SECS + 15) * 1_000
-  while (!signal.aborted) {
-    try {
-      if (!conn.healthy) {
-        await probeReconnect(ctx, conn, signal)
-        backoff = 1_000
-      }
-      const url = `${conn.url}/api/inbox?${query}&max=5&wait=${POLL_WAIT_SECS}s&auto_ack=false&deliver_new=true`
-      const res = await fetchJson(url, {
-        method: 'GET',
-        headers: authHeaders(conn.token),
-        signal: combinedSignal([signal, AbortSignal.timeout(reqTimeoutMs)]),
-      })
-      markConnHealthy(ctx, conn)
-      backoff = 1_000
-      for (const item of res.messages ?? []) {
-        if (signal.aborted) return
-        await handleIncomingMessage(ctx, conn, item)
-      }
-    } catch (err) {
-      const next = await handlePollError(ctx, conn, err, backoff)
-      if (next === null) return
-      backoff = next
-    }
-  }
-}
-
 async function leaveSession(ctx, conn, options = {}) {
   if (!conn || !conn.alive) return
   conn.alive = false
   const connections = options.connections ?? conn.connections
   if (connections?.get(conn.id) === conn) connections.delete(conn.id)
   conn.abort.abort()
-  if (conn.heartbeat) clearInterval(conn.heartbeat)
+  if (conn.hubAckTimer) clearInterval(conn.hubAckTimer)
+  await flushHubAcks(conn)
+  conn.dedup?.close()
   try {
-    await publishEvent(conn, {
-      kind: 'event',
-      event_type: 'leave',
-      state: 'offline',
-      summary: 'dsh session left',
+    await fetchJson(`${conn.url}/hub/leave`, {
+      method: 'POST',
+      headers: authHeaders(conn.token, true),
+      body: '{}',
+      signal: AbortSignal.timeout(2_000),
     })
   } catch {
     // Ignore shutdown network errors.
@@ -508,40 +806,72 @@ async function probeConnection(url, token) {
   }
 }
 
+// Join generation: only the newest join/leave/autoJoin attempt may install a connection.
+// A stale attempt aborts after each await without touching `connections`.
+function beginJoin(autoJoin) {
+  const gen = ++autoJoin.gen
+  return { isCurrent: () => autoJoin.gen === gen }
+}
+
+function assertCurrentJoin(options) {
+  if (options.isCurrent && !options.isCurrent()) {
+    throw Object.assign(new Error('join superseded by a newer join or leave'), { stale: true, retryable: false })
+  }
+}
+
 async function joinSession(ctx, connections, agent, options = {}) {
   const url = normalizeUrl(options.url || process.env.MSGBUS_URL || DEFAULT_URL)
   const token = process.env.MSGBUS_TOKEN || ''
   const who = await probeConnection(url, token)
+  assertCurrentJoin(options)
+  if (!Array.isArray(who.capabilities) || !who.capabilities.includes('hub_v2')) {
+    if (who.auth_enabled === false) {
+      throw Object.assign(
+        new Error(`Bridge at ${url} runs without token authentication; hub v2 requires auth. Restart bus-bridge with -auth-file and set MSGBUS_TOKEN.`),
+        { retryable: false },
+      )
+    }
+    throw Object.assign(new Error(`Bridge at ${url} does not advertise hub_v2; upgrade bus-bridge.`), { retryable: false })
+  }
   if (ctx.agents.get(agent.id) !== agent) {
     const error = new Error('session is no longer live')
     error.retryable = false
     throw error
   }
-
-  const team = sanitizeToken(options.team || process.env.MSGBUS_TEAM || who.team || '', 'dsh-team')
-  const ws = sanitizeToken(options.ws || process.env.MSGBUS_WS || who.default_ws || team, team)
-  const agentName = sanitizeToken(options.agent || process.env.MSGBUS_AGENT || who.name || `dsh-${hostname()}`, 'dsh_agent')
-  const consumer = sanitizeToken(options.consumer || process.env.MSGBUS_CONSUMER || `dsh-${agentName}`, `dsh-${agentName}`)
+  // The hub binds the stream to the token identity, so whoami wins over options.
+  const team = sanitizeToken(who.team || options.team || process.env.MSGBUS_TEAM || '', 'dsh-team')
+  const ws = sanitizeToken(who.default_ws || options.ws || process.env.MSGBUS_WS || team, team)
+  const agentName = sanitizeToken(who.name || options.agent || process.env.MSGBUS_AGENT || `dsh-${hostname()}`, 'dsh_agent')
 
   await leaveSession(ctx, connections.get(agent.id), { connections, quiet: true })
-  const conn = createConnection(agent, { url, token, team, ws, agent: agentName, consumer })
+  assertCurrentJoin(options)
+  const conn = createConnection(agent, { url, token, team, ws, agent: agentName })
   conn.ctx = ctx
   conn.connections = connections
-  connections.set(agent.id, conn)
+  const dedup = new DurableDedup(dedupFilePath(url, team, ws, agentName), (message) => log(ctx, 'warn', message))
+  for (const id of dedup.loaded) rememberBoundedId(conn.seenIds, conn.seenOrder, id)
+  conn.dedup = dedup
 
-  conn.heartbeat = setInterval(() => {
-    if (!conn.alive) return
-    const kind = conn.busy ? 'working' : 'idle'
-    emitState(ctx, conn, kind, `dsh session ${kind} heartbeat`, { event_type: 'heartbeat' })
-  }, HEARTBEAT_MS)
+  try {
+    await hubJoin(conn)
+    assertCurrentJoin(options)
+  } catch (err) {
+    conn.alive = false
+    conn.abort.abort()
+    dedup.close()
+    throw err
+  }
+  connections.set(agent.id, conn)
 
   const protocolVersion = who.protocol_version && who.protocol_version > 0 ? who.protocol_version : 1
   if (protocolVersion !== EXPECTED_PROTOCOL_VERSION) {
     log(ctx, 'warn', `protocol_version mismatch: bridge=${protocolVersion} extension=${EXPECTED_PROTOCOL_VERSION} (consider updating)`)
   }
-  emitState(ctx, conn, conn.busy ? 'working' : 'idle', 'dsh session online', { event_type: 'join' })
-  void runPollLoop(ctx, conn, `team=${encodeURIComponent(team)}&consumer=${encodeURIComponent(consumer)}`)
-  void runPollLoop(ctx, conn, `ws=${encodeURIComponent(ws)}&agent=${encodeURIComponent(agentName)}`)
+  conn.hubAckTimer = setInterval(() => {
+    void flushHubAcks(conn)
+  }, HUB_ACK_FLUSH_MS)
+  conn.hubAckTimer.unref?.()
+  void runHubLoop(ctx, conn)
   return conn
 }
 
@@ -579,8 +909,11 @@ async function attemptAutoJoin(ctx, connections, autoJoin, agent) {
     cancelAutoJoin(autoJoin)
     return
   }
+  const { isCurrent } = beginJoin(autoJoin)
+  const myGen = autoJoin.gen
+  autoJoin.lastGen = myGen
   try {
-    await joinSession(ctx, connections, agent, {})
+    await joinSession(ctx, connections, agent, { isCurrent })
     if (autoJoin.agentId === agent.id) {
       autoJoin.pending = false
       autoJoin.agentId = null
@@ -588,45 +921,51 @@ async function attemptAutoJoin(ctx, connections, autoJoin, agent) {
       autoJoin.lastError = ''
     }
   } catch (err) {
-    if (autoJoin.agentId !== agent.id) return
-    autoJoin.lastError = errMessage(err)
-    autoJoin.attempts += 1
-    if (err?.retryable === false) {
-      autoJoin.pending = false
-      log(ctx, 'error', `auto-join failed for ${agent.id}: ${autoJoin.lastError}`)
-      return
-    }
-    const delay = Math.min(1_000 * 2 ** Math.min(autoJoin.attempts - 1, 5), 30_000)
-    log(ctx, 'warn', `auto-join failed for ${agent.id} (attempt ${autoJoin.attempts}): ${autoJoin.lastError}; retrying in ${delay}ms`)
-    autoJoin.timer = setTimeout(() => {
-      autoJoin.timer = null
-      if (autoJoin.pending && autoJoin.agentId === agent.id) {
-        void attemptAutoJoin(ctx, connections, autoJoin, agent)
-      }
-    }, delay)
-    autoJoin.timer.unref?.()
+    handleAutoJoinFailure(ctx, connections, autoJoin, agent, err, myGen)
   }
+}
+
+function handleAutoJoinFailure(ctx, connections, autoJoin, agent, err, myGen) {
+  if (err?.stale) {
+    // Superseded: release the pending slot unless a newer auto-join attempt owns it.
+    if (autoJoin.agentId === agent.id && autoJoin.lastGen === myGen) cancelAutoJoin(autoJoin)
+    return
+  }
+  if (autoJoin.agentId !== agent.id) return
+  autoJoin.lastError = errMessage(err)
+  autoJoin.attempts += 1
+  if (err?.retryable === false) {
+    autoJoin.pending = false
+    log(ctx, 'error', `auto-join failed for ${agent.id}: ${autoJoin.lastError}`)
+    return
+  }
+  const delay = Math.min(1_000 * 2 ** Math.min(autoJoin.attempts - 1, 5), 30_000)
+  log(ctx, 'warn', `auto-join failed for ${agent.id} (attempt ${autoJoin.attempts}): ${autoJoin.lastError}; retrying in ${delay}ms`)
+  autoJoin.timer = setTimeout(() => {
+    autoJoin.timer = null
+    if (autoJoin.pending && autoJoin.agentId === agent.id) {
+      void attemptAutoJoin(ctx, connections, autoJoin, agent)
+    }
+  }, delay)
+  autoJoin.timer.unref?.()
 }
 
 function parseJoinArgs(parts) {
   const positional = []
   let url
-  let consumer
   for (let index = 0; index < parts.length; index++) {
     const part = parts[index]
-    const assignment = /^--(url|consumer)=(.*)$/.exec(part)
-    if (part === '--url' || part === '--consumer') {
+    const assignment = /^--(url)=(.*)$/.exec(part)
+    if (part === '--url') {
       const value = parts[index + 1]
       if (!value || value.startsWith('-')) throw new Error(`Missing value after ${part}`)
       index += 1
-      if (part === '--url') url = value
-      else consumer = value
+      url = value
     } else if (assignment) {
       if (!assignment[2]) throw new Error(`Missing value after --${assignment[1]}=`)
-      if (assignment[1] === 'url') url = assignment[2]
-      else consumer = assignment[2]
+      url = assignment[2]
     } else if (part.startsWith('-')) {
-      throw new Error(`Unknown flag "${part}" (supported: --url <url>, --consumer <name>)`)
+      throw new Error(`Unknown flag "${part}" (supported: --url <url>)`)
     } else {
       positional.push(part)
     }
@@ -634,7 +973,7 @@ function parseJoinArgs(parts) {
   if (positional.length > 3) {
     throw new Error('Too many positional arguments (expected <team> [agent] [ws])')
   }
-  return { team: positional[0], agent: positional[1], ws: positional[2], url, consumer }
+  return { team: positional[0], agent: positional[1], ws: positional[2], url }
 }
 
 const publishResultSchema = {
@@ -657,6 +996,78 @@ const output = {
   render: (_args, value) => publishResult(value).content,
 }
 
+function findPendingById(conn, id) {
+  const found = conn.pendingReplies.find((e) => e.id === id)
+  if (found) return found
+  return conn.lastIncoming?.id === id ? conn.lastIncoming : null
+}
+
+// assertHopBudget refuses to publish an over-budget message (hop >= max_hops) locally; the
+// bridge applies the same gate on ingest and answers 400 before persistence.
+function assertHopBudget(hop, maxHops) {
+  const max = maxHops > 0 ? maxHops : DEFAULT_MAX_HOPS
+  if (hop >= max) {
+    throw new Error(`Hop budget exhausted (hop ${hop} >= max_hops ${max}); the bridge would reject this relay with 400`)
+  }
+}
+
+// Hops advance only on an explicit relay (parent_id) or nervebus_reply; a matching trace_id
+// or corr_id never inherits hop, max_hops or parent_id.
+function resolveSendHops(conn, args) {
+  if (args.hop !== undefined && (!Number.isInteger(args.hop) || args.hop < 0)) {
+    throw new Error(`Invalid hop ${args.hop}: must be a non-negative integer`)
+  }
+  const relay = args.parent_id ? findPendingById(conn, args.parent_id) : null
+  const hop = args.hop ?? (relay ? (relay.hop ?? 0) + 1 : 0)
+  const relayMax = relay?.max_hops && relay.max_hops > 0 ? relay.max_hops : undefined
+  let maxHops = args.max_hops ?? relayMax ?? (args.parent_id ? undefined : DEFAULT_MAX_HOPS)
+  if (relayMax !== undefined && maxHops !== undefined && maxHops > relayMax) maxHops = relayMax
+  assertHopBudget(hop, maxHops)
+  return { hop, max_hops: maxHops, parent_id: args.parent_id }
+}
+
+// originRoute answers a request that carries no reply_to: direct and broadcast requests are
+// answered direct to the sender, a queue request to the sender's team queue. A broadcast is
+// never echoed back (it fans out N*M); without a sender ws or agent it falls back to the queue.
+function originRoute(original) {
+  if (original.delivery === 'broadcast') {
+    return original.ws && original.from
+      ? { delivery: 'direct', to_team: original.team, to_ws: original.ws, to: original.from }
+      : { delivery: 'queue', to_team: original.team }
+  }
+  return original.delivery === 'direct'
+    ? { delivery: 'direct', to_team: original.team, to_ws: original.ws, to: original.from }
+    : { delivery: original.delivery, to_team: original.team }
+}
+
+// assertNotSelfTarget rejects a direct reply addressed to this session: the hub would hand it
+// straight back and the answer would loop until the hop budget ran out.
+function assertNotSelfTarget(conn, route) {
+  if (route.delivery === 'direct' && route.to === conn.agentName && route.to_ws === conn.ws && (route.to_team ?? conn.team) === conn.team) {
+    throw new Error('Refusing to reply to myself: the reply would be delivered back to this session')
+  }
+}
+
+// replyRoute picks the reply route: reply_to.mode when the request carries reply_to, else
+// originRoute. Explicit args override it; only delivery=direct keeps agent addressing.
+function replyRoute(original, args) {
+  const rt = original?.reply_to
+  let route = {}
+  if (rt?.mode) {
+    route = rt.mode === 'direct' ? { delivery: 'direct', to_team: rt.team, to_ws: rt.ws, to: rt.agent } : { delivery: 'queue', to_team: rt.team }
+  } else if (original) {
+    route = originRoute(original)
+  }
+  route = {
+    delivery: args.delivery ?? route.delivery,
+    to_team: args.to_team ?? route.to_team,
+    to_ws: args.to_ws ?? route.to_ws,
+    to: args.to ?? route.to,
+  }
+  if (route.delivery !== 'direct') route = { delivery: route.delivery, to_team: route.to_team }
+  return route
+}
+
 function makeTools(ctx, connections) {
   return [
     {
@@ -665,52 +1076,76 @@ function makeTools(ctx, connections) {
       parameters: {
         type: 'object',
         additionalProperties: false,
-        required: ['summary'],
+        required: ['summary', 'delivery', 'to_team'],
         properties: {
           summary: { type: 'string', description: 'Concise message summary or task instructions' },
-          to_team: { type: 'string', description: 'Target team for cross-team inbox delivery' },
-          to: { type: 'string', description: 'Target agent for intra-team P2P' },
-          to_ws: { type: 'string', description: 'Optional target workspace hint' },
-          kind: { type: 'string', enum: ['request', 'artifact'], description: 'Message kind; defaults to artifact when artifact_type, review, or ref is set' },
+          delivery: {
+            type: 'string',
+            enum: ['queue', 'broadcast', 'direct'],
+            description: 'queue: one agent of to_team handles it; broadcast: every agent of to_team; direct: exactly to_team/to_ws/to',
+          },
+          to_team: { type: 'string', description: 'Target team (your own team for intra-team messages)' },
+          to: { type: 'string', description: 'Target agent (delivery=direct only)' },
+          to_ws: { type: 'string', description: 'Target workspace (delivery=direct only)' },
+          kind: { type: 'string', enum: ['request', 'artifact'], description: 'Message kind; defaults to artifact when artifact_type or review is set, else request (ref alone stays request)' },
           artifact_type: { type: 'string', description: 'Sub-topic for kind=artifact' },
           review: { type: 'boolean', description: 'Set true to send a cross-team artifact to the L2 review gate' },
           ref: { type: 'string', description: 'External artifact URI (for payloads >64 KiB)' },
           payload: { description: 'Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit.' },
           trace_id: { type: 'string' },
           corr_id: { type: 'string' },
-          reply_to_team: { type: 'string', description: 'Origin team for multi-hop direct reply' },
-          reply_to_corr: { type: 'string', description: 'Origin corr_id for multi-hop direct reply' },
-          max_hops: { type: 'number', description: 'Max relay hops (default 8)' },
+          reply_to_team: { type: 'string', description: 'Where the final reply goes: team' },
+          reply_to_ws: { type: 'string', description: 'Where the final reply goes: workspace (reply_to_mode=direct)' },
+          reply_to_agent: { type: 'string', description: 'Where the final reply goes: agent (reply_to_mode=direct)' },
+          reply_to_corr: { type: 'string', description: 'Origin corr_id for the final reply' },
+          reply_to_mode: { type: 'string', enum: ['queue', 'direct'], description: 'Required with reply_to_team: queue (any agent of that team) or direct (team/ws/agent)' },
+          parent_id: { type: 'string', description: 'Triggering event id for an explicit relay (hop = parent hop+1, max_hops clamped to the parent\'s). Omit for a fresh thread at hop 0; trace_id/corr_id never imply a parent' },
+          hop: { type: 'number', description: 'Relay hop (default: parent hop+1 when parent_id is a pending message, else 0)' },
+          max_hops: { type: 'number', description: 'Max relay hops (default 8; clamped to the parent\'s budget when parent_id is set)' },
+          no_reply: { type: 'boolean', description: 'Mark the message as needing no reply: receivers omit the reply instruction and nervebus_reply to it is rejected. Excludes reply_required' },
+          reply_required: { type: 'boolean', description: 'Ask a receiving nervebus run to answer (it sends a terminal response if its child writes none). Excludes no_reply' },
         },
       },
       output,
       host: 'independent',
       async execute(args, exec) {
         const conn = requireConnection(ctx, connections, exec?.agent)
-        const kind = args.kind ?? (args.artifact_type || args.review || args.ref ? 'artifact' : 'request')
+        const kind = args.kind ?? (args.artifact_type || args.review ? 'artifact' : 'request')
+        if (args.no_reply && args.reply_required) {
+          throw new Error('no_reply and reply_required are mutually exclusive')
+        }
+        if (args.reply_to_team && !args.reply_to_mode) {
+          throw new Error('reply_to_mode is required with reply_to_team (queue|direct)')
+        }
         const replyTo = args.reply_to_team
-          ? { team: args.reply_to_team, corr_id: args.reply_to_corr }
+          ? { team: args.reply_to_team, ws: args.reply_to_ws, agent: args.reply_to_agent, corr_id: args.reply_to_corr, mode: args.reply_to_mode }
           : undefined
+        const { hop, max_hops, parent_id } = resolveSendHops(conn, args)
         return publishEvent(conn, {
           kind,
+          delivery: args.delivery,
           to_team: args.to_team,
-          to: args.to,
-          to_ws: args.to_ws,
+          to: args.delivery === 'direct' ? args.to : undefined,
+          to_ws: args.delivery === 'direct' ? args.to_ws : undefined,
           artifact_type: args.artifact_type,
           state: args.review ? 'pending_review' : undefined,
           refs: args.ref ? [{ uri: args.ref }] : undefined,
           payload: args.payload,
           trace_id: args.trace_id,
           corr_id: args.corr_id,
+          parent_id,
           reply_to: replyTo,
-          max_hops: args.max_hops ?? DEFAULT_MAX_HOPS,
+          hop,
+          max_hops,
           summary: args.summary,
+          no_reply: args.no_reply || undefined,
+          reply_required: args.reply_required || undefined,
         }, exec?.signal)
       },
     },
     {
       name: 'nervebus_reply',
-      description: 'Reply once to an incoming Nervebus message. It prefers the oldest pending message or the one named by reply_to_id, preserves trace_id/corr_id and hop accounting, and routes to reply_to when one is set. Do not also call nervebus_send to the same target. A subagent using its parent session\'s connection must pass reply_to_id.',
+      description: 'Reply once to an incoming Nervebus message. It prefers the oldest pending message or the one named by reply_to_id, preserves trace_id/corr_id and hop accounting, and routes to reply_to when one is set. OMIT delivery, to_team, to_ws and to: the reply then mirrors the request (direct request -> direct reply; a broadcast request is also answered direct to its sender). Pass them only to override the route on purpose. Do not also call nervebus_send to the same target. A subagent using its parent session\'s connection must pass reply_to_id.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -718,8 +1153,10 @@ function makeTools(ctx, connections) {
         properties: {
           summary: { type: 'string', description: 'Concise reply text' },
           reply_to_id: { type: 'string', description: 'Specific incoming message id=... to reply to' },
+          delivery: { type: 'string', enum: ['queue', 'broadcast', 'direct'], description: 'OMIT to mirror the request (reply_to.mode when set, else the request\'s delivery: direct -> direct, broadcast -> direct to the sender). Pass only to override the route on purpose.' },
           to_team: { type: 'string', description: 'Override target team' },
-          to: { type: 'string', description: 'Override target agent' },
+          to_ws: { type: 'string', description: 'Override target workspace (delivery=direct)' },
+          to: { type: 'string', description: 'Override target agent (delivery=direct)' },
           payload: { description: 'Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit.' },
           trace_id: { type: 'string' },
           corr_id: { type: 'string' },
@@ -735,23 +1172,23 @@ function makeTools(ctx, connections) {
           throw new Error('reply_to_id is required when replying through a parent session connection')
         }
         const original = selectReplyTarget(conn, args.reply_to_id)
-        if (!original && !args.to_team && !args.to) {
-          throw new Error('No pending Nervebus message to reply to; pass reply_to_id or explicit to_team/to')
+        if (!original && !(args.delivery && args.to_team)) {
+          throw new Error('No pending Nervebus message to reply to; pass reply_to_id or explicit delivery + to_team')
         }
         const replyTo = original?.reply_to
-        const replyTeam = replyTo?.team || original?.team
-        const toTeam = args.to_team ?? (replyTeam && replyTeam !== conn.team ? replyTeam : undefined)
-        const to = args.to ?? (toTeam ? undefined : replyTo?.agent || original?.from)
         if (original?.id) conn.inFlightReplyIds.add(original.id)
         try {
+          const replyHop = original ? (original.hop ?? 0) + 1 : 0
+          assertHopBudget(replyHop, original?.max_hops)
+          const route = replyRoute(original, args)
+          assertNotSelfTarget(conn, route)
           const result = await publishEvent(conn, {
             kind: 'response',
-            to_team: toTeam,
-            to,
-            to_ws: replyTo?.ws || original?.ws,
+            ...route,
             trace_id: args.trace_id ?? original?.trace_id,
             corr_id: args.corr_id ?? replyTo?.corr_id ?? original?.corr_id ?? original?.id,
-            hop: original ? (original.hop ?? 0) + 1 : 0,
+            parent_id: original?.id,
+            hop: replyHop,
             max_hops: original?.max_hops,
             summary: args.summary,
             payload: args.payload,
@@ -810,20 +1247,23 @@ function makeCommand(ctx, connections, autoJoin) {
         try {
           options = parseJoinArgs(parts.slice(1))
         } catch (err) {
-          return { kind: 'error', text: `${errMessage(err)}. Usage: /nervebus join <team> [agent] [ws] [--url <url>] [--consumer <name>]` }
+          return { kind: 'error', text: `${errMessage(err)}. Usage: /nervebus join <team> [agent] [ws] [--url <url>]` }
         }
         try {
-          const conn = await joinSession(ctx, connections, agent, options)
           cancelAutoJoin(autoJoin)
+          const conn = await joinSession(ctx, connections, agent, { ...options, ...beginJoin(autoJoin) })
           return {
             kind: 'success',
             text: `Joined Nervebus: ${conn.team}/${conn.ws}/${conn.agentName} @ ${conn.url}`,
           }
         } catch (err) {
+          if (err?.stale) return { kind: 'success', text: 'Nervebus: join superseded by a newer join or leave' }
           return { kind: 'error', text: `Nervebus join failed: ${errMessage(err)}` }
         }
       }
       if (sub === 'leave') {
+        autoJoin.gen += 1
+        cancelAutoJoin(autoJoin)
         const conn = connections.get(agent.id)
         if (!conn?.alive) return { kind: 'success', text: 'Nervebus: not connected' }
         await leaveSession(ctx, conn, { connections })
@@ -835,11 +1275,12 @@ function makeCommand(ctx, connections, autoJoin) {
         }
         const conn = connections.get(agent.id)
         if (!conn?.alive) {
-          return { kind: 'error', text: 'Not connected. Run /nervebus join <team> [agent] [ws] [--url <url>] [--consumer <name>]' }
+          return { kind: 'error', text: 'Not connected. Run /nervebus join <team> [agent] [ws] [--url <url>]' }
         }
         try {
           const res = await publishEvent(conn, {
             kind: 'request',
+            delivery: 'queue',
             to_team: parts[1],
             summary: parts.slice(2).join(' '),
             max_hops: DEFAULT_MAX_HOPS,
@@ -861,7 +1302,7 @@ function makeCommand(ctx, connections, autoJoin) {
         if (autoJoin.agentId === agent.id && autoJoin.lastError) {
           return { kind: 'success', text: `Nervebus: disconnected; auto-join failed: ${autoJoin.lastError}` }
         }
-        return { kind: 'success', text: 'Nervebus: disconnected. Use /nervebus join <team> [agent] [ws] [--url <url>] [--consumer <name>]' }
+        return { kind: 'success', text: 'Nervebus: disconnected. Use /nervebus join <team> [agent] [ws] [--url <url>]' }
       }
       const health = conn.healthy ? 'connected' : `reconnecting: ${conn.lastError}`
       return {
@@ -874,7 +1315,7 @@ function makeCommand(ctx, connections, autoJoin) {
 
 export function apply(ctx) {
   const connections = new Map()
-  const autoJoin = { pending: false, agentId: null, attempts: 0, timer: null, lastError: '' }
+  const autoJoin = { gen: 0, lastGen: 0, pending: false, agentId: null, attempts: 0, timer: null, lastError: '' }
 
   for (const tool of makeTools(ctx, connections)) {
     ctx.effect(() => ctx.tools.register(tool), `nervebus: ${tool.name}`)
@@ -885,6 +1326,7 @@ export function apply(ctx) {
     maybeAutoJoin(ctx, connections, autoJoin, agent)
   })
   ctx.on('agent/disposed', ({ agent }) => {
+    autoJoin.gen += 1
     if (autoJoin.agentId === agent.id) cancelAutoJoin(autoJoin)
     const conn = connections.get(agent.id)
     if (conn) void leaveSession(ctx, conn, { connections, quiet: true })
@@ -899,6 +1341,7 @@ export function apply(ctx) {
   ctx.effect(() => {
     for (const agent of ctx.agents.list()) maybeAutoJoin(ctx, connections, autoJoin, agent)
     return () => {
+      autoJoin.gen += 1
       cancelAutoJoin(autoJoin)
       for (const conn of connections.values()) {
         void leaveSession(ctx, conn, { connections, quiet: true })

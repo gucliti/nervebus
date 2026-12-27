@@ -34,7 +34,7 @@ func captureStdout(t *testing.T, fn func() error) string {
 	return string(out)
 }
 
-// TestRawPassthroughAck verifies health/whoami/send/inbox/ack preserve future bridge fields via json.Indent.
+// TestRawPassthroughAck verifies health/whoami/send preserve future bridge fields via json.Indent.
 func TestRawPassthroughAck(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -43,13 +43,15 @@ func TestRawPassthroughAck(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"protocol_version":1,"last_seq":42,"future_health_ext":"v2"}`))
 		case "/api/whoami":
 			_, _ = w.Write([]byte(`{"auth_enabled":true,"protocol_version":1,"capabilities":["presence_v1"],"role":"agent","name":"pi_a","team":"team-a","allowed_workspaces":["ws_a"],"default_ws":"ws_a","future_whoami_ext":99}`))
+		case "/api/presence":
+			if r.Header.Get("Authorization") != "Bearer tok" {
+				http.Error(w, "no token", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"server_ts":"2026-01-01T00:00:00Z","ttl_seconds":180,"agents":[{"team":"team-a","ws":"ws_a","agent":"pi_a","state":"idle","ts":"2026-01-01T00:00:00Z"}],"future_presence_ext":1}`))
 		case "/api/events":
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = w.Write([]byte(`{"id":"evt_1","subject":"s","seq":7,"duplicate":false,"future_pub_ext":true}`))
-		case "/api/inbox":
-			_, _ = w.Write([]byte(`{"consumer":"inb_6_team-a_default","max_deliver":5,"messages":[],"future_inbox_ext":"keep"}`))
-		case "/api/inbox/ack":
-			_, _ = w.Write([]byte(`{"ok":true,"action":"ack","consumer":"inb_6_team-a_default","future_ack_ext":"preserved"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -62,10 +64,6 @@ func TestRawPassthroughAck(t *testing.T) {
 	if err != nil || len(who.Capabilities) != 1 || who.Capabilities[0] != "presence_v1" {
 		t.Fatalf("unexpected whoami decode: %+v err=%v", who, err)
 	}
-	ackRes, err := cli.Ack(ctx, "tok_1", "ack")
-	if err != nil || !ackRes.OK || ackRes.Consumer != "inb_6_team-a_default" {
-		t.Fatalf("unexpected ack decode: %+v err=%v", ackRes, err)
-	}
 
 	for _, tc := range []struct {
 		name string
@@ -74,15 +72,10 @@ func TestRawPassthroughAck(t *testing.T) {
 	}{
 		{"health", func() error { return cmdHealth(ctx, []string{"-url", srv.URL}) }, []string{`"future_health_ext": "v2"`, `"last_seq": 42`}},
 		{"whoami", func() error { return cmdWhoAmI(ctx, []string{"-url", srv.URL, "-token", "tok"}) }, []string{`"capabilities"`, `"presence_v1"`, `"future_whoami_ext": 99`}},
+		{"presence", func() error { return cmdPresence(ctx, []string{"-url", srv.URL, "-token", "tok"}) }, []string{`"ttl_seconds": 180`, `"agent": "pi_a"`, `"future_presence_ext": 1`}},
 		{"send", func() error {
-			return cmdSend(ctx, []string{"-url", srv.URL, "-token", "tok", "-team", "team-a", "-ws", "ws_a", "-agent", "pi_a", "-to-team", "team-b", "hi"})
+			return cmdSend(ctx, []string{"-url", srv.URL, "-token", "tok", "-team", "team-a", "-ws", "ws_a", "-agent", "pi_a", "-to-team", "team-b", "-delivery", "queue", "hi"})
 		}, []string{`"future_pub_ext": true`}},
-		{"inbox", func() error {
-			return cmdInbox(ctx, []string{"-url", srv.URL, "-token", "tok", "-team", "team-a"})
-		}, []string{`"future_inbox_ext": "keep"`}},
-		{"ack", func() error {
-			return cmdAck(ctx, []string{"-url", srv.URL, "-token", "tok", "tok_ack", "ack"})
-		}, []string{`"consumer": "inb_6_team-a_default"`, `"future_ack_ext": "preserved"`}},
 	} {
 		out := captureStdout(t, tc.run)
 		if !json.Valid([]byte(out)) {

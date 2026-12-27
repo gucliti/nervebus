@@ -13,12 +13,6 @@ type apiContractSuite struct {
 	Publish        PublishResponse        `json:"publish"`
 	WhoAmI         WhoAmIResponse         `json:"whoami"`
 	Health         HealthResponse         `json:"health"`
-	InboxManualAck InboxResponse          `json:"inbox_manual_ack"`
-	InboxAutoAck   InboxResponse          `json:"inbox_auto_ack"`
-	InboxAckReq    InboxAckRequest        `json:"inbox_ack_req"`
-	InboxAck       InboxAckResponse       `json:"inbox_ack"`
-	Consumers      ConsumersResponse      `json:"consumers"`
-	DeleteConsumer DeleteConsumerResponse `json:"delete_consumer"`
 	Presence       PresenceResponse       `json:"presence"`
 	Reviews        ReviewsResponse        `json:"reviews"`
 	RejectReq      RejectReviewRequest    `json:"reject_req"`
@@ -26,6 +20,7 @@ type apiContractSuite struct {
 	ReviewReject   ReviewDecisionResponse `json:"review_reject"`
 	StreamReset    StreamResetEvent       `json:"stream_reset"`
 	SSEEnvelope    SSEEnvelope            `json:"sse_envelope"`
+	History        HistoryResponse        `json:"history"`
 }
 
 func TestAPIContractRoundTrip(t *testing.T) {
@@ -55,12 +50,6 @@ func TestAPIContractRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip mismatch:\n got=%v\nwant=%v", gotGeneric, wantGeneric)
 	}
 
-	if suite.InboxAutoAck.Messages[0].AckToken != "" {
-		t.Fatalf("expected empty ack_token for auto_ack fixture")
-	}
-	if suite.InboxManualAck.Messages[0].AckToken == "" {
-		t.Fatalf("expected non-empty ack_token for manual_ack fixture")
-	}
 	if suite.SSEEnvelope.ReceivedAt == "" {
 		t.Fatalf("expected non-empty received_at on sse_envelope fixture")
 	}

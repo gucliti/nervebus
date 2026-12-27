@@ -1,4 +1,5 @@
-import { isHeartbeatEvent, isHopLimitEvent } from './reducer';
+import { isHeartbeatEvent, isHopLimitEvent, pendingCorrKey } from './reducer';
+export { pendingCorrKey };
 import { BusState, EdgeFilter, Envelope, EnvelopeKind } from './types';
 
 export interface EventFilterState {
@@ -19,8 +20,10 @@ export interface TraceHighlight {
   agentEdges: Set<string>;
 }
 
-export function pendingCorrKey(env: Envelope): string | undefined {
-  return env.reply_to?.corr_id || env.corr_id;
+export function isExpiredAt(expiresAt: string | undefined, nowMs: number): boolean {
+  if (!expiresAt) return false;
+  const t = new Date(expiresAt).getTime();
+  return !Number.isNaN(t) && t < nowMs;
 }
 
 export function isAlertEvent(env: Envelope): boolean {
@@ -89,7 +92,7 @@ function matchesSearch(env: Envelope, query: string): boolean {
 
 function matchesAgent(env: Envelope, agentFilter: string): boolean {
   if (agentFilter.startsWith('inbox/')) {
-    return env.to_team === agentFilter.slice('inbox/'.length);
+    return env.state !== 'pending_review' && env.to_team === agentFilter.slice('inbox/'.length);
   }
   const srcKey = `${env.ws}/${env.from}`;
   const dstKey = env.to ? `${env.to_ws || env.ws}/${env.to}` : '';
@@ -121,7 +124,7 @@ function addTraceCrossLinks(busState: BusState, env: Envelope, h: TraceHighlight
     h.globalNodes.add(env.to_ws);
     h.globalEdges.add(`xws-${env.ws}->${env.to_ws}`);
   }
-  if (env.to && env.to !== '*' && env.to !== 'broadcast' && env.kind !== 'event') {
+  if (env.to && env.to !== '*' && env.to !== 'broadcast' && env.kind !== 'event' && !isReview) {
     const dstKey = `${env.to_ws || env.ws}/${env.to}`;
     h.agentNodes.add(dstKey);
     h.agentEdges.add(`${srcKey}->${dstKey}`);

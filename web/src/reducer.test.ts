@@ -1,19 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import {
-  applyEnvelope,
+  applyEnvelopeMutable,
   applyPresenceEntry,
   createInitialBusState,
+  DEFAULT_BOUNDS,
+  enforceBounds,
   EDGE_ACTIVE_MS,
   evaluatePresenceEntry,
   isAgentOnline,
   mergePresence,
-  mergeReviews,
+  replaceReviews,
   PRESENCE_TTL_MS,
+  trimBoundedMap,
 } from './reducer';
-import { AgentRecord, Envelope, PresenceEntry } from './types';
+import { AgentRecord, BusState, Envelope, PresenceEntry, ReviewRecord } from './types';
+import { BoardSession } from './boardSession';
 import envelopeContract from '../../internal/bus/testdata/envelope_contract.json';
 
 const NOW = Date.parse('2026-12-16T12:00:00.000Z');
+
+function makeReview(id: string, status: ReviewRecord['status'] = 'pending'): ReviewRecord {
+  return { draftId: id, draft: makeEnv({ id, kind: 'artifact', state: 'pending_review' }), status };
+}
 
 function makeEnv(partial: Partial<Envelope>): Envelope {
   return {
@@ -30,11 +38,10 @@ function makeEnv(partial: Partial<Envelope>): Envelope {
 
 describe('reducer', () => {
   it('deduplicates envelopes by id and derives agent state & presence', () => {
-    let s = createInitialBusState();
+    const s = createInitialBusState();
     const ev = makeEnv({ id: 'evt_a', state: 'working', summary: 'Working' });
-    s = applyEnvelope(s, ev, 1, NOW);
-    const same = applyEnvelope(s, ev, 2, NOW);
-    expect(same).toBe(s);
+    expect(applyEnvelopeMutable(s, ev, 1, NOW)).toBe(true);
+    expect(applyEnvelopeMutable(s, ev, 2, NOW)).toBe(false);
 
     const agent = s.agents.get('web_ui/pi_frontend')!;
     expect(agent.state).toBe('working');
@@ -42,14 +49,29 @@ describe('reducer', () => {
     expect(isAgentOnline(agent, NOW + PRESENCE_TTL_MS + 5_000)).toBe(false);
 
     // Explicit offline state immediately marks the agent offline even with a fresh timestamp.
-    s = applyEnvelope(s, makeEnv({ id: 'evt_off', state: 'offline', summary: 'Stopped' }), 3, NOW);
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_off', state: 'offline', summary: 'Stopped' }), 3, NOW);
     const offlineAgent = s.agents.get('web_ui/pi_frontend')!;
     expect(offlineAgent.state).toBe('offline');
     expect(isAgentOnline(offlineAgent, NOW)).toBe(false);
   });
 
+
+  it('mutable path updates maps in place and can skip event retention', () => {
+    const s = createInitialBusState();
+    const agents = s.agents;
+    const events = s.events;
+    expect(applyEnvelopeMutable(s, makeEnv({ id: 'mut_1', from: 'mut_agent', state: 'working' }), 1, NOW)).toBe(true);
+    expect(s.agents).toBe(agents);
+    expect(s.events).toBe(events);
+    expect(s.agents.get('web_ui/mut_agent')?.state).toBe('working');
+    expect(applyEnvelopeMutable(s, makeEnv({ id: 'mut_1', from: 'mut_agent' }), 2, NOW)).toBe(false);
+    expect(applyEnvelopeMutable(s, makeEnv({ id: 'mut_old', from: 'old_agent', state: 'idle' }), 3, NOW, { retainEvent: false })).toBe(true);
+    expect(s.events.has('mut_old')).toBe(false);
+    expect(s.agents.has('web_ui/old_agent')).toBe(true);
+  });
+
   it('prevents replay animation flash for old messages and tracks P2P placeholders', () => {
-    let s = createInitialBusState();
+    const s = createInitialBusState();
     const oldReq = makeEnv({
       id: 'evt_old',
       ts: '2026-12-16T10:00:00.000Z',
@@ -58,7 +80,7 @@ describe('reducer', () => {
       state: undefined,
       corr_id: 'c_1',
     });
-    s = applyEnvelope(s, oldReq, 1, NOW);
+    applyEnvelopeMutable(s, oldReq, 1, NOW);
 
     const edge = s.edges.get('web_ui/pi_frontend->web_ui/pi_qa')!;
     expect(edge.activeUntil).toBe(0);
@@ -70,7 +92,7 @@ describe('reducer', () => {
     expect(isAgentOnline(qa, NOW)).toBe(false);
 
     // Live response clears pending corr and arms 3s edge pulse
-    s = applyEnvelope(
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_resp',
@@ -91,7 +113,7 @@ describe('reducer', () => {
   });
 
   it('requires approved_by to mark L2 pending_review drafts approved and handles rejection', () => {
-    let s = createInitialBusState();
+    const s = createInitialBusState();
     const draft = makeEnv({
       id: 'evt_draft_1',
       to_team: 'platform-team',
@@ -99,12 +121,12 @@ describe('reducer', () => {
       kind: 'artifact',
       state: 'pending_review',
     });
-    s = applyEnvelope(s, draft, 1, NOW);
+    applyEnvelopeMutable(s, draft, 1, NOW);
     expect(s.reviews.get('evt_draft_1')?.status).toBe('pending');
     expect(s.crossTeam.size).toBe(0);
 
     // Unapproved artifact with same corr_id must NOT mark draft approved
-    s = applyEnvelope(
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_spoof',
@@ -119,7 +141,7 @@ describe('reducer', () => {
     expect(s.reviews.get('evt_draft_1')?.status).toBe('pending');
 
     // Server-stamped approved_by pairs via draft_id while preserving caller's business corr_id
-    s = applyEnvelope(
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_apv_evt_draft_1',
@@ -143,8 +165,8 @@ describe('reducer', () => {
       kind: 'artifact',
       state: 'pending_review',
     });
-    s = applyEnvelope(s, draft2, 4, NOW);
-    s = applyEnvelope(
+    applyEnvelopeMutable(s, draft2, 4, NOW);
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_rej_spoof',
@@ -160,7 +182,7 @@ describe('reducer', () => {
     expect(s.reviews.get('evt_draft_2')?.status).toBe('pending');
 
     // Server-stamped rejected_by transitions draft2 to rejected
-    s = applyEnvelope(
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_rej_evt_draft_2',
@@ -182,13 +204,13 @@ describe('reducer', () => {
     const [originReq, forwardedReq, directResp] = contract;
     expect(contract.length).toBeGreaterThanOrEqual(7);
 
-    let s = createInitialBusState();
-    s = applyEnvelope(s, originReq, 1, NOW);
+    const s = createInitialBusState();
+    applyEnvelopeMutable(s, originReq, 1, NOW);
     expect(s.pendingCorrs.has('c_chain_1')).toBe(true);
     expect(s.pendingCorrs.get('c_chain_1')?.id).toBe(originReq.id);
 
     // Forwarded hop B -> C carries reply_to.corr_id and must not overwrite the origin entry.
-    s = applyEnvelope(s, forwardedReq, 2, NOW);
+    applyEnvelopeMutable(s, forwardedReq, 2, NOW);
     expect(s.pendingCorrs.size).toBe(1);
     expect(s.pendingCorrs.get('c_chain_1')?.id).toBe(originReq.id);
 
@@ -196,7 +218,7 @@ describe('reducer', () => {
     expect(s.traces.get('trc_chain_1')).toEqual([originReq.id, forwardedReq.id]);
 
     // Direct C -> A response clears the origin pending correlation.
-    s = applyEnvelope(s, directResp, 3, NOW);
+    applyEnvelopeMutable(s, directResp, 3, NOW);
     expect(s.pendingCorrs.size).toBe(0);
     expect(s.pendingCorrs.has('c_chain_1')).toBe(false);
     expect(s.traces.get('trc_chain_1')).toEqual([originReq.id, forwardedReq.id, directResp.id]);
@@ -204,21 +226,21 @@ describe('reducer', () => {
 
     // Apply expanded contract envelopes: artifact pending -> approved, rejected response, heartbeat event.
     const [pendingArt, approvedArt, rejectedResp, hbEvent] = contract.slice(3);
-    s = applyEnvelope(s, pendingArt, 4, NOW);
+    applyEnvelopeMutable(s, pendingArt, 4, NOW);
     expect(s.reviews.get(pendingArt.id)?.status).toBe('pending');
     expect(pendingArt.refs?.[0].content_type).toBe('application/yaml');
-    s = applyEnvelope(s, approvedArt, 5, NOW);
+    applyEnvelopeMutable(s, approvedArt, 5, NOW);
     expect(s.reviews.get(pendingArt.id)?.status).toBe('approved');
     expect(s.reviews.get(pendingArt.id)?.decisionEvent?.approved_by).toBe('human_ops');
-    s = applyEnvelope(s, rejectedResp, 6, NOW);
+    applyEnvelopeMutable(s, rejectedResp, 6, NOW);
     expect(rejectedResp.rejected_by).toBe('human_ops');
-    s = applyEnvelope(s, hbEvent, 7, NOW);
+    applyEnvelopeMutable(s, hbEvent, 7, NOW);
     expect(s.agents.get('ws_a/agent_a')?.state).toBe('working');
   });
 
   it('clears pendingCorrs when a hop_limit_exceeded audit event terminates the request', () => {
-    let s = createInitialBusState();
-    s = applyEnvelope(
+    const s = createInitialBusState();
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_loop_req',
@@ -234,7 +256,7 @@ describe('reducer', () => {
     );
     expect(s.pendingCorrs.has('c_loop_1')).toBe(true);
 
-    s = applyEnvelope(
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_loop_stop',
@@ -252,29 +274,38 @@ describe('reducer', () => {
     expect(s.pendingCorrs.size).toBe(0);
   });
 
-  it('hydrates older pending reviews via mergeReviews without clobbering decided state', () => {
+  it('hydrates withdrawn reviews as a terminal state with withdrawal metadata', () => {
     let s = createInitialBusState();
     const draft = makeEnv({
-      id: 'evt_old_draft',
-      to_team: 'platform-team',
+      id: 'evt_withdraw_1',
       kind: 'artifact',
       state: 'pending_review',
+      to_team: 'platform-team',
+      from: 'pi_fe',
     });
-    s = mergeReviews(s, [{ draftId: draft.id, draft, status: 'pending' }]);
-    expect(s.reviews.get('evt_old_draft')?.status).toBe('pending');
-
-    s = mergeReviews(s, [{ draftId: draft.id, draft, status: 'approved' }]);
-    expect(s.reviews.get('evt_old_draft')?.status).toBe('approved');
-
-    // Stale pending payload cannot regress an approved review
-    s = mergeReviews(s, [{ draftId: draft.id, draft, status: 'pending' }]);
-    expect(s.reviews.get('evt_old_draft')?.status).toBe('approved');
+    applyEnvelopeMutable(s, draft, 1, NOW);
+    expect(s.reviews.get('evt_withdraw_1')?.status).toBe('pending');
+    const withdrawn: ReviewRecord = {
+      draftId: 'evt_withdraw_1',
+      draft,
+      status: 'withdrawn',
+      withdrawnBy: 'frontend-agent',
+      withdrawnAt: '2026-12-16T12:00:00Z',
+    };
+    s = replaceReviews(s, [withdrawn]);
+    const rec = s.reviews.get('evt_withdraw_1');
+    expect(rec?.status).toBe('withdrawn');
+    expect(rec?.withdrawnBy).toBe('frontend-agent');
+    expect(rec?.withdrawnAt).toBe('2026-12-16T12:00:00Z');
+    // Stale pending hydration with an in-flight withdrawn overlay must keep withdrawn status.
+    s = replaceReviews(s, [{ draftId: 'evt_withdraw_1', draft, status: 'pending' }], [{ draftId: 'evt_withdraw_1', record: withdrawn }]);
+    expect(s.reviews.get('evt_withdraw_1')?.status).toBe('withdrawn');
   });
 
   it('does not let heartbeats clobber blocked, error, done, or offline states', () => {
     for (const initial of ['blocked', 'error', 'done', 'offline'] as const) {
-      let s = createInitialBusState();
-      s = applyEnvelope(
+      const s = createInitialBusState();
+      applyEnvelopeMutable(
         s,
         makeEnv({
           id: `evt_init_${initial}`,
@@ -287,7 +318,7 @@ describe('reducer', () => {
         NOW,
       );
       const hbTs = new Date(NOW).toISOString();
-      s = applyEnvelope(
+      applyEnvelopeMutable(
         s,
         makeEnv({
           id: `evt_hb_${initial}`,
@@ -314,8 +345,8 @@ describe('reducer', () => {
     const t2 = new Date(NOW).toISOString();
 
     // Seed blocked and offline agents.
-    s = applyEnvelope(s, makeEnv({ id: 'e_blk', ts: t0, from: 'a_blk', state: 'blocked', summary: 'need human' }), 1, NOW);
-    s = applyEnvelope(s, makeEnv({ id: 'e_off', ts: t1, from: 'a_off', state: 'offline', summary: 'bye' }), 2, NOW);
+    applyEnvelopeMutable(s, makeEnv({ id: 'e_blk', ts: t0, from: 'a_blk', state: 'blocked', summary: 'need human' }), 1, NOW);
+    applyEnvelopeMutable(s, makeEnv({ id: 'e_off', ts: t1, from: 'a_off', state: 'offline', summary: 'bye' }), 2, NOW);
 
     // Snapshot with blocked refresh, stale pre-leave heartbeat, expired entry, and a brand-new agent.
     s = mergePresence(
@@ -431,7 +462,7 @@ describe('reducer', () => {
     const serverNow = new Date(NOW).toISOString();
 
     let s = createInitialBusState();
-    s = applyEnvelope(
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_skew_sse',
@@ -452,7 +483,7 @@ describe('reducer', () => {
     expect(s.edges.get('web_ui/pi_fast->web_ui/pi_b')?.activeUntil).toBe(0);
 
     // Event with fast ts uses received_at for stateUpdatedAt so subsequent presence at NOW-5s is not rejected.
-    s = applyEnvelope(
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_skew_state',
@@ -481,7 +512,7 @@ describe('reducer', () => {
 
     // Malformed received_at falls back cleanly to valid ts.
     const fallbackTs = new Date(NOW - 1_000).toISOString();
-    s = applyEnvelope(
+    applyEnvelopeMutable(
       s,
       makeEnv({
         id: 'evt_bad_recv',
@@ -500,7 +531,7 @@ describe('reducer', () => {
     const srvNow = NOW + 300_000;
     const sseRecv = new Date(srvNow - 10_000).toISOString();
     const presLater = new Date(srvNow - 5_000).toISOString();
-    s = applyEnvelope(
+    applyEnvelopeMutable(
       s,
       makeEnv({ id: 'evt_srv_ahead', ts: sseRecv, received_at: sseRecv, from: 'pi_skew', kind: 'event', state: 'working' }),
       4,
@@ -517,5 +548,227 @@ describe('reducer', () => {
     );
     expect(s.agents.get('web_ui/pi_skew')?.state).toBe('idle');
     expect(isAgentOnline(s.agents.get('web_ui/pi_skew')!, NOW)).toBe(true);
+  });
+
+  it('clears pendingCorrs on auto_reply_failed, tracks corr_id-less requests, and protects workspace team from to_ws hints', () => {
+    const s = createInitialBusState();
+    // Request without corr_id is tracked by env.id and cleared by auto_reply_failed.
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_nocorr', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b' }), 1, NOW);
+    expect(s.pendingCorrs.has('evt_nocorr')).toBe(true);
+    applyEnvelopeMutable(
+      s,
+      makeEnv({
+        id: 'evt_arf', kind: 'event', state: 'error', team: 'team-b', ws: 'ws_b',
+        corr_id: 'evt_nocorr', payload: { reason: 'auto_reply_failed', event_id: 'evt_nocorr' },
+      }),
+      2,
+      NOW,
+    );
+    expect(s.pendingCorrs.has('evt_nocorr')).toBe(false);
+
+    // Seed workspace dsh-team under team dsh-team; a mismatched to_ws hint must not hijack its team or create a crossWs edge.
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_dsh', kind: 'event', state: 'idle', team: 'dsh-team', ws: 'dsh-team', from: 'd' }), 3, NOW);
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_hijack', kind: 'response', team: 'Workers', ws: 'Workers', to_team: 'master', to_ws: 'dsh-team', from: 'w' }), 4, NOW);
+    expect(s.workspaces.get('dsh-team')?.team).toBe('dsh-team');
+    expect(s.crossWs.has('Workers->dsh-team')).toBe(false);
+  });
+
+  it('prunes evicted events from traces and pendingCorrs past maxEvents', () => {
+    const cap = 5;
+    const s = createInitialBusState();
+    applyEnvelopeMutable(
+      s,
+      makeEnv({ id: 'evt_old', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b', trace_id: 'trc_old', corr_id: 'corr_old' }),
+      1,
+      NOW,
+      { maxEvents: cap },
+    );
+    expect(s.traces.get('trc_old')).toEqual(['evt_old']);
+    expect(s.pendingCorrs.has('corr_old')).toBe(true);
+
+    for (let i = 0; i < cap; i++) {
+      applyEnvelopeMutable(s, makeEnv({ id: `evt_fill_${i}`, kind: 'event', state: 'idle', team: 'team-a', ws: 'ws_a' }), i + 2, NOW, { maxEvents: cap });
+    }
+    expect(s.events.size).toBe(cap);
+    expect(s.events.has('evt_old')).toBe(false);
+    expect(s.traces.has('trc_old')).toBe(false);
+    expect(s.pendingCorrs.has('corr_old')).toBe(false);
+
+    // Reusing an evicted request's corr_id on the evicting event must retain the new pending request.
+    const s2 = createInitialBusState();
+    applyEnvelopeMutable(
+      s2,
+      makeEnv({ id: 'evt_req_1', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b', corr_id: 'corr_reuse' }),
+      1,
+      NOW,
+      { maxEvents: 1 },
+    );
+    applyEnvelopeMutable(
+      s2,
+      makeEnv({ id: 'evt_req_2', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b', corr_id: 'corr_reuse' }),
+      2,
+      NOW,
+      { maxEvents: 1 },
+    );
+    expect(s2.events.size).toBe(1);
+    expect(s2.pendingCorrs.get('corr_reuse')?.id).toBe('evt_req_2');
+
+    // Non-positive maxEvents clamps to 1 so events/traces/pendingCorrs stay consistent.
+    const s3 = createInitialBusState();
+    applyEnvelopeMutable(
+      s3,
+      makeEnv({ id: 'evt_clamp', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b', trace_id: 'trc_clamp', corr_id: 'corr_clamp' }),
+      1,
+      NOW,
+      { maxEvents: 0 },
+    );
+    expect(s3.events.size).toBe(1);
+    expect(s3.traces.get('trc_clamp')).toEqual(['evt_clamp']);
+    expect(s3.pendingCorrs.get('corr_clamp')?.id).toBe('evt_clamp');
+  });
+});
+
+describe('reducer bounds', () => {
+  const big = { ...DEFAULT_BOUNDS };
+  const agent = (ws: string, id: string, state: AgentRecord['state'] = 'idle'): AgentRecord => ({
+    key: `${ws}/${id}`, ws, team: ws, id, state, summary: '', stateUpdatedAt: null, lastSeenAt: null,
+  });
+  const withAgents = (list: AgentRecord[]): BusState => {
+    const s = createInitialBusState();
+    list.forEach((a) => s.agents.set(a.key, a));
+    return s;
+  };
+
+  it('has the documented default caps', () => {
+    expect(DEFAULT_BOUNDS).toEqual({ agents: 1000, workspaces: 500, reviews: 1000, edges: 2000, crossWs: 500, crossTeam: 500 });
+  });
+
+  it('trimBoundedMap evicts preferred entries first, then oldest', () => {
+    const m = new Map([['a', 1], ['b', 2], ['c', 3], ['d', 4]]);
+    expect(trimBoundedMap(m, 3, (v) => v === 3)).toEqual(['c']);
+    expect(trimBoundedMap(m, 1, (v) => v === 99)).toEqual(['a', 'b']);
+    expect([...m.keys()]).toEqual(['d']);
+  });
+
+  it('returns the same state when under every cap', () => {
+    const s = withAgents([agent('w', 'a')]);
+    expect(enforceBounds(s)).toBe(s);
+  });
+
+  it('evicts offline agents before online ones and prunes their edges', () => {
+    const s = withAgents([agent('w', 'old'), agent('w', 'off', 'offline'), agent('w', 'new')]);
+    s.edges.set('e1', { key: 'e1', srcKey: 'w/off', dstKey: 'w/new', srcWs: 'w', dstWs: 'w', lastKind: 'request', lastSummary: '', lastTs: '', activeUntil: 0, count: 1 });
+    s.edges.set('e2', { key: 'e2', srcKey: 'w/old', dstKey: 'w/new', srcWs: 'w', dstWs: 'w', lastKind: 'request', lastSummary: '', lastTs: '', activeUntil: 0, count: 1 });
+    const out = enforceBounds(s, { ...big, agents: 2 });
+    expect([...out.agents.keys()]).toEqual(['w/old', 'w/new']);
+    expect([...out.edges.keys()]).toEqual(['e2']);
+    expect(s.agents.size).toBe(3);
+  });
+
+  it('falls back to the oldest agent when none is offline', () => {
+    const out = enforceBounds(withAgents([agent('w', 'a'), agent('w', 'b'), agent('w', 'c')]), { ...big, agents: 2 });
+    expect([...out.agents.keys()]).toEqual(['w/b', 'w/c']);
+  });
+
+  it('evicts unreferenced workspaces first and prunes dangling crossWs', () => {
+    const s = withAgents([agent('w_used', 'a')]);
+    s.workspaces.set('w_orphan', { ws: 'w_orphan', team: 't' });
+    s.workspaces.set('w_used', { ws: 'w_used', team: 't' });
+    s.workspaces.set('w_other', { ws: 'w_other', team: 't' });
+    s.events.set('e', makeEnv({ id: 'e', ws: 'w_other' }));
+    s.crossWs.set('x1', { key: 'x1', fromWs: 'w_orphan', toWs: 'w_used', count: 1, lastTs: '', lastSummary: '', activeUntil: 0 });
+    s.crossWs.set('x2', { key: 'x2', fromWs: 'w_used', toWs: 'w_other', count: 1, lastTs: '', lastSummary: '', activeUntil: 0 });
+    const out = enforceBounds(s, { ...big, workspaces: 2 });
+    expect([...out.workspaces.keys()]).toEqual(['w_used', 'w_other']);
+    expect([...out.crossWs.keys()]).toEqual(['x2']);
+  });
+
+  it('trims edges, crossWs and crossTeam to their caps (oldest first)', () => {
+    const s = createInitialBusState();
+    for (const k of ['1', '2', '3']) {
+      s.edges.set(k, { key: k, srcKey: 'a', dstKey: 'b', srcWs: 'w', dstWs: 'w', lastKind: 'request', lastSummary: '', lastTs: '', activeUntil: 0, count: 1 });
+      s.crossWs.set(k, { key: k, fromWs: 'a', toWs: 'b', count: 1, lastTs: '', lastSummary: '', activeUntil: 0 });
+      s.crossTeam.set(k, { key: k, fromTeam: 'a', toTeam: 'b', count: 1, lastTs: '', lastSummary: '', activeUntil: 0 });
+    }
+    const out = enforceBounds(s, { ...big, edges: 2, crossWs: 1, crossTeam: 2 });
+    expect([...out.edges.keys()]).toEqual(['2', '3']);
+    expect([...out.crossWs.keys()]).toEqual(['3']);
+    expect([...out.crossTeam.keys()]).toEqual(['2', '3']);
+  });
+
+  it('mergePresence enforces the default agent and workspace caps', () => {
+    const n = DEFAULT_BOUNDS.agents + 5;
+    const ts = new Date(NOW - 1000).toISOString();
+    const agents: PresenceEntry[] = Array.from({ length: n }, (_, i) => ({ team: 't', ws: `w${i}`, agent: 'a', state: 'idle', summary: '', ts }));
+    const out = mergePresence(createInitialBusState(), { server_ts: new Date(NOW).toISOString(), ttl_seconds: 180, agents }, NOW);
+    expect(out.agents.size).toBe(DEFAULT_BOUNDS.agents);
+    expect(out.agents.has('w0/a')).toBe(false);
+    expect(out.agents.has(`w${n - 1}/a`)).toBe(true);
+    expect(out.workspaces.size).toBe(DEFAULT_BOUNDS.workspaces);
+  });
+
+});
+
+describe('replaceReviews', () => {
+  it('prunes drafts missing from the authoritative list', () => {
+    let s = replaceReviews(createInitialBusState(), [makeReview('d_keep'), makeReview('d_gone')]);
+    s = replaceReviews(s, [makeReview('d_keep')]);
+    expect([...s.reviews.keys()]).toEqual(['d_keep']);
+  });
+
+  it('re-applies SSE review updates recorded after the fetch started', () => {
+    let s = replaceReviews(createInitialBusState(), [makeReview('d1')]);
+    s = replaceReviews(s, [makeReview('d1')], [
+      { draftId: 'd1', record: { ...makeReview('d1'), status: 'withdrawn', withdrawnBy: 'frontend-agent' } },
+      { draftId: 'd_new', record: makeReview('d_new') },
+    ]);
+    expect(s.reviews.get('d1')?.status).toBe('withdrawn');
+    expect(s.reviews.get('d1')?.withdrawnBy).toBe('frontend-agent');
+    expect(s.reviews.has('d_new')).toBe(true);
+  });
+
+  it('honours an overlay deletion and keeps the review cap', () => {
+    const s = replaceReviews(createInitialBusState(), [makeReview('a'), makeReview('b')], [{ draftId: 'a', record: null }], { ...DEFAULT_BOUNDS, reviews: 1 });
+    expect([...s.reviews.keys()]).toEqual(['b']);
+  });
+});
+
+describe('BoardSession', () => {
+  it('tracks token epochs and rejects stale review refreshes', () => {
+    const session = new BoardSession();
+    expect(session.syncToken('tok-a')).toBe(true);
+    expect(session.syncToken('tok-a')).toBe(false);
+    const epochA = session.currentEpoch();
+    const slowA = session.beginReviewRefresh('tok-a')!;
+    expect(session.isEpoch(epochA)).toBe(true);
+
+    expect(session.syncToken('tok-b')).toBe(true);
+    expect(session.isEpoch(epochA)).toBe(false);
+    expect(session.beginReviewRefresh('tok-a')).toBeNull();
+    expect(session.isCurrentRefresh(slowA, 'tok-a')).toBe(false);
+
+    const fetchB = session.beginReviewRefresh('tok-b')!;
+    expect(session.isCurrentRefresh(fetchB, 'tok-b')).toBe(true);
+  });
+
+  it('a slower earlier refresh does not overwrite a newer one', () => {
+    const session = new BoardSession();
+    session.syncToken('tok');
+    const first = session.beginReviewRefresh('tok')!;
+    const second = session.beginReviewRefresh('tok')!;
+    expect(session.isCurrentRefresh(first, 'tok')).toBe(false);
+    expect(session.isCurrentRefresh(second, 'tok')).toBe(true);
+  });
+
+  it('keeps mutable review updates that land while a refresh is in flight', () => {
+    const session = new BoardSession();
+    session.syncToken('tok');
+    const handle = session.beginReviewRefresh('tok')!;
+    const rec: ReviewRecord = { ...makeReview('d1'), status: 'withdrawn', withdrawnBy: 'x' };
+    session.recordReviewChange('d1', rec);
+    const overlay = session.reviewOverlaySince(handle);
+    expect(overlay).toEqual([{ draftId: 'd1', record: rec }]);
+    const state = replaceReviews(createInitialBusState(), [makeReview('d1')], overlay);
+    expect(state.reviews.get('d1')?.status).toBe('withdrawn');
   });
 });

@@ -72,10 +72,6 @@ func TestBridgeHandlerAPIContracts(t *testing.T) {
 		t.Fatalf("connect: %v", err)
 	}
 	defer nc.Close()
-	pres, err := bus.EnsurePresenceStream(ctx, js)
-	if err != nil {
-		t.Fatalf("presence: %v", err)
-	}
 	kv, err := bus.EnsureReviewKV(ctx, js)
 	if err != nil {
 		t.Fatalf("kv: %v", err)
@@ -89,10 +85,6 @@ func TestBridgeHandlerAPIContracts(t *testing.T) {
 	srv := &Server{
 		nc: nc, js: js, stream: stream, reviewKV: kv,
 		auth: auth, shutdownCtx: ctx,
-		presence: presenceState{stream: pres},
-		inbox: inboxState{
-			ackWait: inboxAckWait, maxConsumersPerOwner: defaultMaxConsumersPerOwner, consumerInactiveTTL: defaultConsumerInactiveTTL,
-		},
 	}
 	h := srv.newHandler([]string{"*"})
 	ts := httptest.NewServer(h)
@@ -102,41 +94,19 @@ func TestBridgeHandlerAPIContracts(t *testing.T) {
 	assertContractCall(t, h, contracts, "whoami", http.MethodGet, "/api/whoami", "tok_agent", "", http.StatusOK)
 	assertContractCall(t, h, contracts, "health", http.MethodGet, "/healthz", "", "", http.StatusOK)
 
-	pubReq := `{"id":"evt_c1","team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"request","trace_id":"trc_1","corr_id":"c_1","summary":"Review"}`
+	pubReq := `{"id":"evt_c1","team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"request","trace_id":"trc_1","corr_id":"c_1","summary":"Review","delivery":"queue"}`
 	assertContractCall(t, h, contracts, "publish", http.MethodPost, "/api/events", "tok_agent", pubReq, http.StatusAccepted)
-
-	// Inbox manual-ack (has ack_token) vs auto-ack (omits ack_token).
-	inboxMan := assertContractCall(t, h, contracts, "inbox_manual_ack", http.MethodGet, "/api/inbox?team=team-b&consumer=c_man&max=1&wait=1s", "tok_recv", "", http.StatusOK)
-	var parsedMan api.InboxResponse
-	if err := json.Unmarshal(inboxMan, &parsedMan); err != nil || parsedMan.Messages[0].AckToken == "" {
-		t.Fatalf("expected ack_token on manual pull: %s", inboxMan)
-	}
-
-	ackReq := `{"ack_token":"` + parsedMan.Messages[0].AckToken + `","action":"ack"}`
-	assertContractCall(t, h, contracts, "inbox_ack", http.MethodPost, "/api/inbox/ack", "tok_recv", ackReq, http.StatusOK)
-
-	// Create c_auto from live tail before publishing evt_c2 so auto_ack pulls only evt_c2.
-	expectStatus(t, http.MethodGet, ts.URL+"/api/inbox?team=team-b&consumer=c_auto&deliver_new=true&max=1&wait=10ms", "tok_recv", "", http.StatusOK)
-	pubReq2 := `{"id":"evt_c2","team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"request","summary":"Auto"}`
-	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok_agent", pubReq2, http.StatusAccepted)
-	inboxAuto := assertContractCall(t, h, contracts, "inbox_auto_ack", http.MethodGet, "/api/inbox?team=team-b&consumer=c_auto&auto_ack=true&max=1&wait=1s", "tok_recv", "", http.StatusOK)
-	if strings.Contains(string(inboxAuto), `"ack_token"`) {
-		t.Fatalf("auto_ack response must omit ack_token: %s", inboxAuto)
-	}
-
-	assertContractCall(t, h, contracts, "consumers", http.MethodGet, "/api/consumers", "tok_op", "", http.StatusOK)
-	delName := "inb_6_team-b_c_auto"
-	assertContractCall(t, h, contracts, "delete_consumer", http.MethodDelete, "/api/consumers/"+delName, "tok_op", "", http.StatusOK)
+	assertContractCall(t, h, contracts, "history", http.MethodGet, "/api/history?limit=1", "tok_op", "", http.StatusOK)
 
 	hbReq := `{"id":"evt_hb1","team":"team-a","ws":"ws_a","from":"pi_a","kind":"event","event_type":"heartbeat","state":"idle","summary":"ready"}`
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok_agent", hbReq, http.StatusAccepted)
 	assertContractCall(t, h, contracts, "presence", http.MethodGet, "/api/presence", "tok_op", "", http.StatusOK)
 
-	art1 := `{"id":"evt_art_c1","team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"artifact","artifact_type":"spec","state":"pending_review","trace_id":"trc_1","corr_id":"c_a1","summary":"Draft 1"}`
+	art1 := `{"id":"evt_art_c1","team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"artifact","artifact_type":"spec","state":"pending_review","trace_id":"trc_1","corr_id":"c_a1","summary":"Draft 1","delivery":"queue"}`
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok_agent", art1, http.StatusAccepted)
 	assertContractCall(t, h, contracts, "reviews", http.MethodGet, "/api/reviews", "tok_op", "", http.StatusOK)
 
-	art2 := `{"id":"evt_art_c2","team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"artifact","artifact_type":"spec","state":"pending_review","trace_id":"trc_2","corr_id":"c_a2","summary":"Draft 2"}`
+	art2 := `{"id":"evt_art_c2","team":"team-a","to_team":"team-b","ws":"ws_a","from":"pi_a","kind":"artifact","artifact_type":"spec","state":"pending_review","trace_id":"trc_2","corr_id":"c_a2","summary":"Draft 2","delivery":"queue"}`
 	expectStatus(t, http.MethodPost, ts.URL+"/api/events", "tok_agent", art2, http.StatusAccepted)
 	assertContractCall(t, h, contracts, "review_approve", http.MethodPost, "/api/reviews/evt_art_c1/approve", "tok_op", `{}`, http.StatusAccepted)
 	assertContractCall(t, h, contracts, "review_reject", http.MethodPost, "/api/reviews/evt_art_c2/reject", "tok_op", `{"feedback":"Needs auth"}`, http.StatusAccepted)

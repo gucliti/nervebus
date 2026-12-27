@@ -36,7 +36,10 @@ func assertRouteAuthOutcome(t *testing.T, h http.Handler, rt routeSpec) {
 		t.Fatalf("%s bad-token: status=%d want=401 body=%s", rt.pattern, rec.Code, rec.Body.String())
 	}
 
-	if rt.policy == policyOperator || rt.policy == policyMetrics {
+	if rt.policy == policyEnroll {
+		return // authenticated by a one-time code, covered in admin_test.go
+	}
+	if rt.policy == policyOperator || rt.policy == policyMetrics || rt.policy == policyAdmin {
 		if rec := sendSweepReq(h, rt.method, rt.probePath, "tok_agent"); rec.Code != http.StatusForbidden {
 			t.Fatalf("%s agent-token: status=%d want=403 body=%s", rt.pattern, rec.Code, rec.Body.String())
 		}
@@ -55,8 +58,11 @@ func assertRouteAuthOutcome(t *testing.T, h http.Handler, rt routeSpec) {
 	}
 
 	tok := "tok_agent"
-	if rt.policy == policyOperator {
+	switch rt.policy {
+	case policyOperator:
 		tok = "tok_op"
+	case policyAdmin:
+		tok = "tok_admin" // the sweep server has no KV, so a valid admin reaches 503, never 401/403
 	}
 	if rec := sendSweepReq(h, rt.method, rt.probePath, tok); rec.Code == http.StatusUnauthorized || rec.Code == http.StatusForbidden {
 		t.Fatalf("%s authorized caller rejected: status=%d body=%s", rt.pattern, rec.Code, rec.Body.String())
@@ -84,30 +90,82 @@ func assertMetricsRawEdgeCases(t *testing.T, h http.Handler) {
 	}
 }
 
-// TestRoutePolicySweep checks every declared route in Server.routes() against public/authed/operator/metrics policies.
-func TestRoutePolicySweep(t *testing.T) {
-	t.Parallel()
+func newSweepHubServer(t *testing.T, srv *Server) {
+	t.Helper()
+	dir := t.TempDir()
+	hubInst, err := newHub(srv, hubConfig{
+		ledgerPath:     filepath.Join(dir, "ledger.log"),
+		checkpointPath: filepath.Join(dir, "checkpoint.json"),
+		durable:        "hub-route-sweep",
+	})
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	srv.hub = hubInst
+	t.Cleanup(func() { _ = hubInst.Close() })
+}
+
+func assertUnauthedRejected(t *testing.T, h http.Handler, rt routeSpec) {
+	t.Helper()
+	if rec := sendSweepReq(h, rt.method, rt.probePath, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no-token %s: %d", rt.pattern, rec.Code)
+	}
+	if rec := sendSweepReq(h, rt.method, rt.probePath, "tok_bad"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad-token %s: %d", rt.pattern, rec.Code)
+	}
+}
+
+func assertRouteCase(t *testing.T, h http.Handler, rt routeSpec) {
+	t.Helper()
+	if rt.pattern == "GET /api/stream" {
+		// Avoid blocking SSE tail in unit sweep; verify 401 before opening stream and non-SSE 400 with bad cursor.
+		assertUnauthedRejected(t, h, rt)
+		if rec := sendSweepReq(h, rt.method, "/api/stream?since_seq=bad", "tok_agent"); rec.Code != http.StatusBadRequest {
+			t.Fatalf("authed /api/stream cursor error: %d", rec.Code)
+		}
+		return
+	}
+	if rt.pattern == "GET /hub/agent" || rt.pattern == "POST /hub/ack" {
+		assertUnauthedRejected(t, h, rt)
+		if rec := sendSweepReq(h, rt.method, rt.probePath, "tok_agent"); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "join required") {
+			t.Fatalf("authed unjoined %s: status=%d body=%s", rt.pattern, rec.Code, rec.Body.String())
+		}
+		return
+	}
+	assertRouteAuthOutcome(t, h, rt)
+}
+
+// newSweepServer builds a bridge with one operator, one agent and one observer token and the
+// hub wired in, for tests that probe every declared route.
+func newSweepServer(t *testing.T) (*Server, http.Handler) {
+	t.Helper()
 	natsURL := testutil.StartNATS(t)
 	ctx := context.Background()
 	nc, js, stream, err := bus.ConnectAndEnsureStream(ctx, natsURL, "bridge-route-sweep")
 	if err != nil {
 		t.Fatalf("connect stream: %v", err)
 	}
-	defer nc.Close()
-	pres, err := bus.EnsurePresenceStream(ctx, js)
-	if err != nil {
-		t.Fatalf("ensure presence: %v", err)
-	}
+	t.Cleanup(nc.Close)
 	kv, err := bus.EnsureReviewKV(ctx, js)
 	if err != nil {
 		t.Fatalf("ensure review kv: %v", err)
 	}
-
 	auth := newAuthStore(map[string]Principal{
 		"tok_op":    {Token: "tok_op", Name: "human_op", Role: RoleOperator, AllowedWorkspaces: []string{"*"}},
 		"tok_agent": {Token: "tok_agent", Name: "pi_a", Team: "team-a", Role: RoleAgent, AllowedWorkspaces: []string{"ws_a"}},
+		"tok_admin": {Token: "tok_admin", Name: "root", Role: RoleAdmin},
+		"tok_obs":   {Token: "tok_obs", Name: "watcher", Role: RoleObserver, AllowedTeams: []string{"team-a"}, AllowedWorkspaces: []string{"*"}},
 	})
-	srv := &Server{nc: nc, js: js, stream: stream, presence: presenceState{stream: pres}, reviewKV: kv, auth: auth, shutdownCtx: ctx, metrics: newBridgeMetrics()}
+	srv := &Server{nc: nc, js: js, stream: stream, reviewKV: kv, auth: auth, shutdownCtx: ctx, metrics: newBridgeMetrics()}
+	newSweepHubServer(t, srv)
+	h := srv.newHandler([]string{"http://127.0.0.1:5173"})
+	return srv, h
+}
+
+// TestRoutePolicySweep checks every declared route in Server.routes() against public/authed/operator/metrics policies.
+func TestRoutePolicySweep(t *testing.T) {
+	t.Parallel()
+	srv, h := newSweepServer(t)
 	routes := srv.routes()
 	seen := make(map[string]bool, len(routes))
 	for _, rt := range routes {
@@ -116,24 +174,9 @@ func TestRoutePolicySweep(t *testing.T) {
 		}
 		seen[rt.pattern] = true
 	}
-
-	h := srv.newHandler([]string{"http://127.0.0.1:5173"})
 	for _, rt := range routes {
 		t.Run(rt.pattern, func(t *testing.T) {
-			if rt.pattern == "GET /api/stream" {
-				// Avoid blocking SSE tail in unit sweep; verify 401 before opening stream and non-SSE 400 with bad cursor.
-				if rec := sendSweepReq(h, rt.method, rt.probePath, ""); rec.Code != http.StatusUnauthorized {
-					t.Fatalf("no-token /api/stream: %d", rec.Code)
-				}
-				if rec := sendSweepReq(h, rt.method, rt.probePath, "tok_bad"); rec.Code != http.StatusUnauthorized {
-					t.Fatalf("bad-token /api/stream: %d", rec.Code)
-				}
-				if rec := sendSweepReq(h, rt.method, "/api/stream?since_seq=bad", "tok_agent"); rec.Code != http.StatusBadRequest {
-					t.Fatalf("authed /api/stream cursor error: %d", rec.Code)
-				}
-				return
-			}
-			assertRouteAuthOutcome(t, h, rt)
+			assertRouteCase(t, h, rt)
 		})
 	}
 	assertMetricsRawEdgeCases(t, h)

@@ -1,0 +1,44 @@
+version: "2"
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+run:
+  tests: true
+linters:
+  default: none
+  enable:
+    - errcheck
+    - bodyclose
+    - noctx
+    - errorlint
+    - gosec
+    - gocritic
+    - staticcheck
+    - govet
+    - ineffassign
+    - unused
+  settings:
+    gocritic:
+      enabled-tags:
+        - diagnostic
+      disabled-checks:
+        # main() fails fast with log.Fatal / os.Exit; the deferred signal-handler release
+        # has nothing left to undo at that point.
+        - exitAfterDefer
+    gosec:
+      excludes:
+        # File paths, subprocess commands and log values come from operator flags and local
+        # config (auth file, dedup file, runner command), never from network input.
+        - G204
+        - G304
+        - G703
+        - G706
+  exclusions:
+    rules:
+      # Test boilerplate: deferred Close, throwaway requests and loopback dials.
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+          - noctx
+          - bodyclose

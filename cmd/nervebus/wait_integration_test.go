@@ -3,10 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -19,44 +17,25 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-func startWaitBridgeProcess(t *testing.T, natsURL string) (string, *client.Client) {
-	t.Helper()
-	addr := fmt.Sprintf("127.0.0.1:%d", testutil.FreePort(t))
-	bin := filepath.Join(t.TempDir(), "bus-bridge")
-	if out, err := exec.Command("go", "build", "-o", bin, "../bridge").CombinedOutput(); err != nil {
-		t.Fatalf("build bus-bridge: %v\n%s", err, out)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, bin, "-addr", addr, "-nats", natsURL, "-no-auth")
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		cancel()
-		t.Fatalf("start bus-bridge: %v", err)
-	}
-	t.Cleanup(func() {
-		cancel()
-		_ = cmd.Wait()
-	})
-
-	cli := client.New("http://"+addr, "", 5*time.Second)
-	tick := time.NewTicker(50 * time.Millisecond)
-	defer tick.Stop()
-	timeout := time.NewTimer(5 * time.Second)
-	defer timeout.Stop()
-	for {
-		if _, err := cli.Health(context.Background()); err == nil {
-			return addr, cli
-		}
-		select {
-		case <-timeout.C:
-			t.Fatalf("timed out waiting for bridge %s", addr)
-		case <-tick.C:
-		}
-	}
+func TestMain(m *testing.M) {
+	testutil.ClearTestEnv()
+	code := m.Run()
+	testutil.CleanupTestArtifacts()
+	os.Exit(code)
 }
 
-func assertZeroDurableConsumers(t *testing.T, js jetstream.JetStream) {
+func startWaitBridgeProcess(t *testing.T, natsURL string) (string, *client.Client) {
+	t.Helper()
+	return startBridgeProcess(t, natsURL, "-no-auth")
+}
+
+func startBridgeProcess(t *testing.T, natsURL string, extraArgs ...string) (string, *client.Client) {
+	t.Helper()
+	addr := testutil.StartBridge(t, append([]string{"-nats", natsURL, "-hub-ledger", filepath.Join(t.TempDir(), "hub.log")}, extraArgs...)...).Addr
+	return addr, client.New("http://"+addr, "", 5*time.Second)
+}
+
+func assertNoClientDurableConsumers(t *testing.T, js jetstream.JetStream) {
 	t.Helper()
 	stream, err := js.Stream(context.Background(), bus.StreamName)
 	if err != nil {
@@ -64,7 +43,9 @@ func assertZeroDurableConsumers(t *testing.T, js jetstream.JetStream) {
 	}
 	lister := stream.ListConsumers(context.Background())
 	for c := range lister.Info() {
-		if c.Config.Durable != "" {
+		// The bridge's own hub consumer ("hub", the -hub-durable default) is always present;
+		// SSE wait/watch must add no durable consumer of their own.
+		if c.Config.Durable != "" && c.Config.Durable != "hub" {
 			t.Fatalf("expected no durable consumers after SSE waits, found %q", c.Config.Durable)
 		}
 	}
@@ -93,11 +74,11 @@ func TestWaitSSEConcurrent(t *testing.T) {
 
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer waitCancel()
-	q := client.InboxQuery{Team: "agy-team"}
+	q := waitTarget{Team: "agy-team"}
 
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
-	got := make([]client.InboxResponse, 2)
+	got := make([]waitResult, 2)
 	for i := range 2 {
 		wg.Add(1)
 		go func(idx int) {
@@ -108,8 +89,8 @@ func TestWaitSSEConcurrent(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 
 	for _, env := range []*bus.Envelope{
-		{Team: "team-b", ToTeam: "agy-team", WS: "team-b", From: "pi_b", Kind: bus.KindResponse, CorrID: "other_corr", Summary: "ignore"},
-		{Team: "team-b", ToTeam: "agy-team", WS: "team-b", From: "pi_b", Kind: bus.KindResponse, CorrID: "corr_conc_1", Summary: "both waiters see this"},
+		{Team: "team-b", ToTeam: "agy-team", WS: "team-b", From: "pi_b", Kind: bus.KindResponse, CorrID: "other_corr", Summary: "ignore", Delivery: bus.DeliveryQueue},
+		{Team: "team-b", ToTeam: "agy-team", WS: "team-b", From: "pi_b", Kind: bus.KindResponse, CorrID: "corr_conc_1", Summary: "both waiters see this", Delivery: bus.DeliveryQueue},
 	} {
 		if _, err := cli.PublishEvent(context.Background(), env); err != nil {
 			t.Fatalf("publish %s: %v", env.CorrID, err)
@@ -127,7 +108,7 @@ func TestWaitSSEConcurrent(t *testing.T) {
 		}
 	}
 
-	assertZeroDurableConsumers(t, js)
+	assertNoClientDurableConsumers(t, js)
 	if resp, err := http.Get("http://" + addr + "/healthz"); err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("healthz check failed: err=%v resp=%v", err, resp)
 	} else {

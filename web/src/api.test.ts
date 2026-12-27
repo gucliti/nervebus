@@ -37,7 +37,7 @@ describe('parseSSEFrame', () => {
     let resets = 0;
     let msgs = 0;
     dispatchSSEFrame(reset, (id) => { lastId = id; }, () => { msgs += 1; }, () => { resets += 1; });
-    expect(lastId).toBe('5');
+    expect(lastId).toBe('');
     expect(resets).toBe(1);
     expect(msgs).toBe(0);
 
@@ -59,13 +59,16 @@ describe('parseSSEFrame', () => {
 
     const pub: PostEventResponse = apiContract.publish;
     expect(pub.seq).toBe(10);
-    expect(apiContract.inbox_manual_ack.messages[0].ack_token).toBeTruthy();
-    expect('ack_token' in apiContract.inbox_auto_ack.messages[0]).toBe(false);
     expect(apiContract.review_approve.approved_by).toBe('human_ops');
     expect(apiContract.review_reject.rejected_by).toBe('human_ops');
     expect(apiContract.reviews.reviews).toHaveLength(2);
 
     const sseMsg = parseSSEFrame(`id: 10\nevent: msg\ndata: ${JSON.stringify(apiContract.sse_envelope)}`);
     expect(sseMsg.env?.received_at).toBe('2026-12-22T15:00:00.050Z');
+
+    // CRLF line endings and multi-line data: frames parse cleanly.
+    const crlf = parseSSEFrame('id: 77\r\nevent: msg\r\ndata: {"id":"evt_77",\r\ndata: "ts":"2026-12-22T15:00:00Z","ws":"w","from":"a","kind":"event","state":"idle"}');
+    expect(crlf.id).toBe('77');
+    expect(crlf.env?.id).toBe('evt_77');
   });
 });

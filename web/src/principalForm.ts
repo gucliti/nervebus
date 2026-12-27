@@ -1,0 +1,111 @@
+// Client-side mirror of internal/authfile validation, so the console refuses a request the
+// bridge would reject. The bridge stays the authority; this only saves a round trip.
+import type { PrincipalRequest } from './adminApi';
+
+export type FormRole = 'agent' | 'operator' | 'observer' | 'admin';
+export type FormKind = 'entry' | 'enrollment';
+
+export interface PrincipalForm {
+  role: FormRole;
+  name: string;
+  team: string;
+  teams: string;
+  ws: string;
+  ttl: string; // minutes, enrollments only
+}
+
+export const EMPTY_FORM: PrincipalForm = { role: 'agent', name: '', team: '', teams: '', ws: '', ttl: '5' };
+
+export interface FieldSet {
+  team: boolean;
+  teams: boolean;
+  ws: boolean;
+}
+
+const SCOPE: Record<FormRole, FieldSet> = {
+  agent: { team: true, teams: false, ws: true },
+  operator: { team: false, teams: true, ws: true },
+  observer: { team: false, teams: true, ws: true },
+  admin: { team: false, teams: false, ws: false },
+};
+
+/** Roles a form may offer: an invitation never grants admin. */
+export function rolesFor(kind: FormKind): FormRole[] {
+  return kind === 'entry' ? ['agent', 'operator', 'observer', 'admin'] : ['agent', 'operator', 'observer'];
+}
+
+export function fieldsFor(role: FormRole): FieldSet {
+  return SCOPE[role];
+}
+
+/** Switching role drops every field the new role does not take, so nothing hidden is submitted. */
+export function switchRole(f: PrincipalForm, role: FormRole): PrincipalForm {
+  const keep = SCOPE[role];
+  return { ...f, role, team: keep.team ? f.team : '', teams: keep.teams ? f.teams : '', ws: keep.ws ? f.ws : '' };
+}
+
+export function splitList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((v) => v.trim())
+    .filter((v) => v !== '');
+}
+
+const TOKEN_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const isHuman = (n: string) => /^human([_-]|$)/i.test(n);
+
+function badItems(list: string[], allowStar: boolean): string | null {
+  const bad = list.find((v) => !(allowStar && v === '*') && !TOKEN_RE.test(v));
+  return bad === undefined ? null : bad;
+}
+
+export type FormResult =
+  | { ok: true; request: PrincipalRequest; ttlSeconds?: number }
+  | { ok: false; error: string };
+
+const fail = (error: string): FormResult => ({ ok: false, error });
+
+function scopeError(f: PrincipalForm, team: string, teams: string[], ws: string[]): string | null {
+  const allowed = SCOPE[f.role];
+  if (!allowed.team && team) return `${f.role} takes no team`;
+  if (!allowed.teams && teams.length) return `${f.role} takes no allowed teams`;
+  if (!allowed.ws && ws.length) return `${f.role} takes no workspaces`;
+  if (f.role === 'agent') {
+    if (!TOKEN_RE.test(team)) return 'agent needs a valid team (letters, digits, _ and -)';
+    if (ws.length === 0) return 'agent needs at least one workspace';
+  }
+  if (f.role === 'observer' && (teams.length === 0 || ws.length === 0)) {
+    return 'observer needs allowed teams and workspaces (use * for all)';
+  }
+  const badTeam = badItems(teams, f.role === 'observer');
+  if (badTeam !== null) return `invalid team "${badTeam}"`;
+  const badWs = badItems(ws, true);
+  return badWs === null ? null : `invalid workspace "${badWs}"`;
+}
+
+function ttlSecondsOf(raw: string): number | null | undefined {
+  if (raw.trim() === '') return undefined;
+  const minutes = Number(raw);
+  if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 24 * 60) return null;
+  return Math.round(minutes * 60);
+}
+
+export function validateForm(f: PrincipalForm, kind: FormKind): FormResult {
+  if (!rolesFor(kind).includes(f.role)) return fail(`an ${kind} cannot use role ${f.role}`);
+  const name = f.name.trim();
+  if (!TOKEN_RE.test(name)) return fail('name is required (letters, digits, _ and -)');
+  if ((f.role === 'agent' || f.role === 'admin') && isHuman(name)) return fail(`name "${name}" is reserved for humans`);
+  const team = f.team.trim();
+  const teams = splitList(f.teams);
+  const ws = splitList(f.ws);
+  const bad = scopeError(f, team, teams, ws);
+  if (bad) return fail(bad);
+  const request: PrincipalRequest = { role: f.role, name };
+  if (team) request.team = team;
+  if (teams.length) request.allowed_teams = teams;
+  if (ws.length) request.allowed_workspaces = ws;
+  if (kind === 'entry') return { ok: true, request };
+  const ttlSeconds = ttlSecondsOf(f.ttl);
+  if (ttlSeconds === null) return fail('ttl must be between 1 and 1440 minutes');
+  return { ok: true, request, ttlSeconds };
+}

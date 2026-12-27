@@ -34,7 +34,8 @@ func TestRunnerTokenFile(t *testing.T) {
 	cfg := Config{
 		BridgeURL:   ts.URL,
 		Team:        "t1",
-		Consumer:    "c1",
+		WS:          "w1",
+		Agent:       "a1",
 		TokenFile:   tokPath,
 		HTTPTimeout: 30 * time.Second,
 		Command:     []string{"true"},
@@ -52,7 +53,7 @@ func TestRunnerTokenFile(t *testing.T) {
 
 	// childEnv strips inherited MSGBUS_TOKEN= and injects rotated tok_new once (no duplicates).
 	t.Setenv("MSGBUS_TOKEN", "stale_inherited_tok")
-	env := r.childEnv(&bus.Envelope{ID: "evt_1", WS: "w1", From: "a1", Kind: bus.KindRequest}, "")
+	env := r.childEnv(&bus.Envelope{ID: "evt_1", WS: "w1", From: "a1", Kind: bus.KindRequest, Delivery: bus.DeliveryQueue, ToTeam: "t", Team: "t"}, "")
 	var tokenEntries []string
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "MSGBUS_TOKEN=") {
@@ -65,7 +66,7 @@ func TestRunnerTokenFile(t *testing.T) {
 
 	// NoPassToken strips inherited MSGBUS_TOKEN= completely.
 	r.cfg.NoPassToken = true
-	envNoTok := r.childEnv(&bus.Envelope{ID: "evt_1", WS: "w1", From: "a1", Kind: bus.KindRequest}, "")
+	envNoTok := r.childEnv(&bus.Envelope{ID: "evt_1", WS: "w1", From: "a1", Kind: bus.KindRequest, Delivery: bus.DeliveryQueue, ToTeam: "t", Team: "t"}, "")
 	for _, kv := range envNoTok {
 		if strings.HasPrefix(kv, "MSGBUS_TOKEN=") {
 			t.Fatalf("NoPassToken leaked %s", kv)

@@ -49,7 +49,7 @@ func TestAuthDuplicateAndReload(t *testing.T) {
 
 	// Invalid reload keeps last-known-good snapshot active.
 	if err := os.WriteFile(path, []byte("{bad-json"), 0o600); err == nil {
-		if rerr := store.Reload(path); rerr == nil {
+		if _, _, rerr := store.Reload(authSource{file: path}); rerr == nil {
 			t.Fatal("expected reload error on invalid JSON")
 		}
 	}
@@ -60,12 +60,12 @@ func TestAuthDuplicateAndReload(t *testing.T) {
 	// Valid dual-token reload enables tok-2 while keeping tok-1, then swaps cleanly.
 	v2 := `[
 		{"token":"tok-1","name":"a","team":"t1","allowed_workspaces":["w1"],"role":"agent"},
-		{"token":"tok-2","name":"a","team":"t1","allowed_workspaces":["w1"],"role":"agent"}
+		{"token":"tok-2","name":"b","team":"t1","allowed_workspaces":["w1"],"role":"agent"}
 	]`
 	if err := os.WriteFile(path, []byte(v2), 0o600); err != nil {
 		t.Fatalf("write v2: %v", err)
 	}
-	if err := store.Reload(path); err != nil {
+	if _, _, err := store.Reload(authSource{file: path}); err != nil {
 		t.Fatalf("reload v2: %v", err)
 	}
 	if _, ok := store.Authenticate(reqWith("tok-2")); !ok {
@@ -87,5 +87,61 @@ func TestVersionFields(t *testing.T) {
 	}
 	if health["protocol_version"] != float64(bus.ProtocolVersion) || health["bridge_version"] == "" {
 		t.Fatalf("unexpected healthz version fields: %+v", health)
+	}
+}
+
+func TestAuthFileRejectsEmpty(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "auth.json")
+	for _, body := range []string{"[]", "null"} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadAuthFile(path); err == nil || !strings.Contains(err.Error(), "no tokens") {
+			t.Fatalf("%s: expected startup rejection, got %v", body, err)
+		}
+	}
+	good := `[{"token":"tok-keep","name":"a","team":"t1","allowed_workspaces":["w1"],"role":"agent"}]`
+	if err := os.WriteFile(path, []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := LoadAuthFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"[]", "null"} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.Reload(authSource{file: path}); err == nil {
+			t.Fatalf("%s: reload must fail", body)
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/whoami", nil)
+	r.Header.Set("Authorization", "Bearer tok-keep")
+	if _, ok := store.Authenticate(r); !ok {
+		t.Fatal("previous tokens must survive rejected reload")
+	}
+}
+
+func TestExtractTokenScheme(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ hdr, want string }{
+		{"Bearer Tok-AbC", "Tok-AbC"},
+		{"bearer Tok-AbC", "Tok-AbC"},
+		{"BEARER Tok-AbC", "Tok-AbC"},
+		{"Bearer ", ""},
+		{"Bearer", ""},
+		{"Basic abc", ""},
+		{"", ""},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		if c.hdr != "" {
+			r.Header.Set("Authorization", c.hdr)
+		}
+		if got := extractToken(r); got != c.want {
+			t.Fatalf("%q: got %q want %q", c.hdr, got, c.want)
+		}
 	}
 }

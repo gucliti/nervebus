@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,12 +17,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gucliti/nervebus/internal/api"
 	"github.com/gucliti/nervebus/internal/bus"
 	"github.com/gucliti/nervebus/internal/client"
 )
 
-// Runner pulls messages from bus-bridge, applies concurrency/rate/filter guards,
-// invokes the configured Pi Agent command, and manages ack/nak/+WPI lifecycles.
+// Runner consumes messages from the bridge hub v2 delivery stream, applies
+// concurrency/rate/filter guards, invokes the configured agent command, and batches hub acks.
 type Runner struct {
 	cfg    Config
 	client *client.Client
@@ -31,13 +34,17 @@ type Runner struct {
 	slotMu      sync.Mutex
 	activeJobs  int
 	inFlightIDs map[string]struct{}
-	slotWait    chan struct{} // closed and replaced on releaseJobSlot() to broadcast to all pollers
+	slotWait    chan struct{} // closed and replaced on releaseJobSlot() to broadcast to waiters
 
 	rateMu     sync.Mutex
 	nextRunAt  time.Time
 	minRunStep time.Duration
 
 	wg sync.WaitGroup
+
+	hubAckMu      sync.Mutex
+	hubAckPending []string
+	hubAckWake    chan struct{}
 }
 
 func New(cfg Config, dedup *DedupStore, logOut io.Writer) (*Runner, error) {
@@ -55,7 +62,7 @@ func New(cfg Config, dedup *DedupStore, logOut io.Writer) (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Runner{
+	r := &Runner{
 		cfg:         cfg,
 		client:      cli,
 		dedup:       dedup,
@@ -63,7 +70,15 @@ func New(cfg Config, dedup *DedupStore, logOut io.Writer) (*Runner, error) {
 		inFlightIDs: make(map[string]struct{}),
 		slotWait:    make(chan struct{}),
 		minRunStep:  step,
-	}, nil
+	}
+	if dedup != nil {
+		// Persistence is batched off the ACK path; surface background flush failures in
+		// the runner log without blocking message completion.
+		dedup.SetErrorHandler(func(err error) {
+			r.LogJSON("dedup_flush_error", map[string]any{"error": err.Error()})
+		})
+	}
+	return r, nil
 }
 
 // LogJSON writes a structured JSON log line to the runner's log stream.
@@ -77,23 +92,6 @@ func (r *Runner) LogJSON(event string, fields map[string]any) {
 	r.logMu.Lock()
 	defer r.logMu.Unlock()
 	_, _ = r.logOut.Write(append(line, '\n'))
-}
-
-func (r *Runner) waitAvailableSlots(ctx context.Context) int {
-	for {
-		r.slotMu.Lock()
-		avail := r.cfg.MaxConcurrency - r.activeJobs
-		ch := r.slotWait
-		r.slotMu.Unlock()
-		if avail > 0 {
-			return avail
-		}
-		select {
-		case <-ctx.Done():
-			return 0
-		case <-ch:
-		}
-	}
 }
 
 func (r *Runner) acquireJobSlot(ctx context.Context) bool {
@@ -172,158 +170,37 @@ func (r *Runner) waitRateLimit(ctx context.Context) error {
 	}
 }
 
-func (r *Runner) activeQueries() []client.InboxQuery {
-	var out []client.InboxQuery
-	if r.cfg.Team != "" {
-		out = append(out, client.InboxQuery{
-			Team:     r.cfg.Team,
-			Consumer: r.cfg.Consumer,
-			Wait:     r.cfg.PollWait,
-			AutoAck:  false,
-		})
-	}
-	if r.cfg.WS != "" && r.cfg.Agent != "" {
-		out = append(out, client.InboxQuery{
-			WS:      r.cfg.WS,
-			Agent:   r.cfg.Agent,
-			Wait:    r.cfg.PollWait,
-			AutoAck: false,
-		})
-	}
-	return out
-}
-
-func queryTargetLabel(q client.InboxQuery) string {
-	if q.Team != "" {
-		return "team:" + q.Team
-	}
-	return "agent:" + q.WS + "/" + q.Agent
-}
-
-func (r *Runner) pollLoop(ctx context.Context, base client.InboxQuery) {
-	target := queryTargetLabel(base)
-	backoff := time.Second
-	for {
-		avail := r.waitAvailableSlots(ctx)
-		if avail == 0 {
-			return
-		}
-		q := base
-		q.Max = avail
-		res, err := r.client.PullInbox(ctx, q)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			r.LogJSON("pull_error", map[string]any{"target": target, "error": err.Error(), "backoff": backoff.String()})
-			if !SleepCtx(ctx, backoff) {
-				return
-			}
-			backoff = min(backoff*2, r.cfg.MaxBackoff)
-			continue
-		}
-		backoff = time.Second
-
-		for _, item := range res.Messages {
-			r.dispatchItem(ctx, item, res.MaxDeliver)
-		}
-	}
-}
-
-// startTickLoop calls fn(loopCtx) on every period tick (no immediate tick) until the returned stop func cancels and waits.
-func startTickLoop(ctx context.Context, period time.Duration, fn func(context.Context)) func() {
-	loopCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(period)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-loopCtx.Done():
-				return
-			case <-ticker.C:
-				fn(loopCtx)
-			}
-		}
-	}()
-	return func() {
-		cancel()
-		<-done
-	}
-}
-
-func (r *Runner) publishEventWithTimeout(ws, traceID, eventType, state, summary string, timeout time.Duration) error {
+// publishEventSeq publishes a state event and returns the assigned stream sequence.
+func (r *Runner) publishEventSeq(ws, traceID, state, summary string, timeout time.Duration) (uint64, error) {
 	ev := &bus.Envelope{
-		TraceID:   traceID,
-		Team:      r.selfTeam(),
-		WS:        ws,
-		From:      r.selfAgent(),
-		Kind:      bus.KindEvent,
-		EventType: eventType,
-		State:     state,
-		Summary:   summary,
+		TraceID: traceID,
+		Team:    r.selfTeam(),
+		WS:      ws,
+		From:    r.selfAgent(),
+		Kind:    bus.KindEvent,
+		State:   state,
+		Summary: summary,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, err := r.client.PublishEvent(ctx, ev)
-	return err
+	resp, err := r.client.PublishEvent(ctx, ev)
+	if err != nil {
+		return 0, err
+	}
+	return resp.Seq, nil
 }
 
-func (r *Runner) publishPresence(eventType, state, summary string) {
-	if r.cfg.DisablePresence {
-		return
-	}
-	ws := r.selfWS()
-	if ws == "" {
-		return
-	}
-	if err := r.publishEventWithTimeout(ws, "", eventType, state, summary, 3*time.Second); err != nil {
-		r.LogJSON("presence_error", map[string]any{"state": state, "error": err.Error()})
-	}
-}
-
-func (r *Runner) startPresenceHeartbeat(ctx context.Context) func() {
-	if r.cfg.DisablePresence || r.cfg.PresenceInterval <= 0 || r.selfWS() == "" {
-		return func() {}
-	}
-	return startTickLoop(ctx, r.cfg.PresenceInterval, func(_ context.Context) {
-		r.slotMu.Lock()
-		busy := r.activeJobs > 0
-		r.slotMu.Unlock()
-		if busy {
-			r.publishPresence(bus.EventTypeHeartbeat, bus.StateWorking, "runner working heartbeat")
-		} else {
-			r.publishPresence(bus.EventTypeHeartbeat, bus.StateIdle, "runner idle heartbeat")
-		}
-	})
-}
-
-// Run polls the configured team and/or per-agent inboxes until ctx is cancelled,
-// then waits for active pollers and child runs to settle.
+// Run opens the hub v2 delivery stream until ctx is cancelled,
+// then waits for active child runs to settle, flushes pending acks, and leaves the hub.
 func (r *Runner) Run(ctx context.Context) error {
-	r.publishPresence(bus.EventTypeJoin, bus.StateIdle, "runner online")
-	stopPresence := r.startPresenceHeartbeat(ctx)
+	stopAck := r.startHubAckLoop()
 	defer func() {
-		stopPresence()
 		r.wg.Wait()
-		r.publishPresence(bus.EventTypeLeave, bus.StateOffline, "runner stopped")
+		stopAck()
+		r.hubLeave()
 	}()
 
-	queries := r.activeQueries()
-	if len(queries) == 1 {
-		r.pollLoop(ctx, queries[0])
-		return nil
-	}
-	var pollWG sync.WaitGroup
-	for _, q := range queries {
-		pollWG.Add(1)
-		go func(query client.InboxQuery) {
-			defer pollWG.Done()
-			r.pollLoop(ctx, query)
-		}(q)
-	}
-	pollWG.Wait()
+	r.runHub(ctx)
 	return nil
 }
 
@@ -339,16 +216,16 @@ func SleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (r *Runner) dispatchItem(ctx context.Context, item client.InboxItem, maxDeliver int) {
+func (r *Runner) dispatchItem(ctx context.Context, item api.DeliveryItem, maxDeliver int) {
 	var env bus.Envelope
 	if err := json.Unmarshal(item.Envelope, &env); err != nil {
 		r.LogJSON("invalid_envelope_ack", map[string]any{"seq": item.Seq, "error": err.Error()})
-		r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
+		r.queueHubAck(item.AckToken)
 		return
 	}
 	if err := env.Validate(); err != nil {
 		r.LogJSON("invalid_envelope_ack", map[string]any{"seq": item.Seq, "envelope_id": env.ID, "error": err.Error()})
-		r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
+		r.queueHubAck(item.AckToken)
 		return
 	}
 
@@ -356,16 +233,11 @@ func (r *Runner) dispatchItem(ctx context.Context, item client.InboxItem, maxDel
 		r.LogJSON("dedup_hit", map[string]any{
 			"envelope_id": env.ID, "trace_id": env.TraceID, "num_delivered": item.NumDelivered,
 		})
-		r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
+		r.queueHubAck(item.AckToken)
 		return
 	}
 
-	if r.cfg.SkipExpired && env.IsExpired(time.Now()) {
-		r.LogJSON("skipped_expired", map[string]any{
-			"envelope_id": env.ID, "kind": env.Kind, "expires_at": env.ExpiresAt,
-			"trace_id": env.TraceID, "num_delivered": item.NumDelivered,
-		})
-		r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
+	if r.skipIfExpired(item, &env) {
 		return
 	}
 
@@ -374,28 +246,26 @@ func (r *Runner) dispatchItem(ctx context.Context, item client.InboxItem, maxDel
 			"envelope_id": env.ID, "kind": env.Kind, "artifact_type": env.ArtifactType,
 			"trace_id": env.TraceID, "num_delivered": item.NumDelivered,
 		})
-		r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
+		r.queueHubAck(item.AckToken)
 		return
 	}
 
 	maxHops := effectiveMaxHops(&env)
 	if env.Hop >= maxHops {
 		r.reportHopLimit(&env, maxHops)
-		r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
+		r.queueHubAck(item.AckToken)
 		return
 	}
 
 	if !r.tryReserveInFlight(env.ID) {
-		// Original execution is still running; extend AckWait without early-acking.
+		// Original execution is still running; leave unacked so the hub keeps tracking it.
 		r.LogJSON("in_flight_duplicate", map[string]any{
 			"envelope_id": env.ID, "trace_id": env.TraceID, "num_delivered": item.NumDelivered,
 		})
-		r.ackWithTimeout(item.AckToken, "in_progress", env.ID, item.NumDelivered)
 		return
 	}
 
-	// Atomically enforce MaxConcurrency across dual pollers without starving empty long-polls
-	// or burning MaxDeliver on the rare simultaneous-arrival race.
+	// Atomically enforce MaxConcurrency without burning retry budget on simultaneous arrival.
 	if !r.acquireJobSlot(ctx) {
 		r.releaseInFlight(env.ID)
 		return
@@ -418,41 +288,33 @@ func (r *Runner) reportHopLimit(env *bus.Envelope, maxHops int) {
 	if ws == "" {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"reason": "hop_limit_exceeded", "event_id": env.ID, "hop": env.Hop, "max_hops": maxHops,
-	})
+	r.emitErrorAudit(env, ws, maxHops, "hop limit exceeded ("+strconv.Itoa(env.Hop)+"/"+strconv.Itoa(maxHops)+") for "+env.ID,
+		map[string]any{"reason": "hop_limit_exceeded", "event_id": env.ID, "hop": env.Hop, "max_hops": maxHops},
+		"hop_limit_report_error")
+}
+
+func (r *Runner) emitErrorAudit(env *bus.Envelope, ws string, maxHops int, summary string, payloadMap map[string]any, errEvent string) {
+	payload, _ := json.Marshal(payloadMap)
 	ev := &bus.Envelope{
-		TraceID: env.TraceID,
-		CorrID:  cmp.Or(env.CorrID, env.ID),
-		ReplyTo: env.ReplyTo,
-		Team:    r.selfTeam(),
-		WS:      ws,
-		From:    r.selfAgent(),
-		Kind:    bus.KindEvent,
-		State:   bus.StateError,
-		Hop:     env.Hop,
-		MaxHops: maxHops,
-		Summary: "hop limit exceeded (" + strconv.Itoa(env.Hop) + "/" + strconv.Itoa(maxHops) + ") for " + env.ID,
-		Payload: payload,
+		TraceID:  env.TraceID,
+		CorrID:   cmp.Or(env.CorrID, env.ID),
+		ParentID: env.ID,
+		ReplyTo:  env.ReplyTo,
+		Team:     r.selfTeam(),
+		WS:       ws,
+		From:     r.selfAgent(),
+		Kind:     bus.KindEvent,
+		State:    bus.StateError,
+		Hop:      env.Hop,
+		MaxHops:  maxHops,
+		Summary:  summary,
+		Payload:  payload,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, err := r.client.PublishEvent(ctx, ev); err != nil {
-		r.LogJSON("hop_limit_report_error", map[string]any{"envelope_id": env.ID, "error": err.Error()})
+		r.LogJSON(errEvent, map[string]any{"envelope_id": env.ID, "error": err.Error()})
 	}
-}
-
-func (r *Runner) startHeartbeat(ctx context.Context, ackToken, envID string, numDelivered uint64) func() {
-	return startTickLoop(ctx, r.cfg.HeartbeatInterval, func(hbCtx context.Context) {
-		reqCtx, reqCancel := context.WithTimeout(hbCtx, 5*time.Second)
-		_, err := r.client.Ack(reqCtx, ackToken, "in_progress")
-		reqCancel()
-		if err != nil && hbCtx.Err() == nil {
-			r.LogJSON("heartbeat_error", map[string]any{
-				"envelope_id": envID, "num_delivered": numDelivered, "error": err.Error(),
-			})
-		}
-	})
 }
 
 func (r *Runner) selfTeam() string {
@@ -464,7 +326,7 @@ func (r *Runner) selfWS() string {
 }
 
 func (r *Runner) selfAgent() string {
-	return cmp.Or(r.cfg.Agent, r.cfg.IdentityName, r.cfg.Consumer, "runner")
+	return cmp.Or(r.cfg.Agent, r.cfg.IdentityName, "runner")
 }
 
 func effectiveMaxHops(env *bus.Envelope) int {
@@ -493,6 +355,13 @@ func sanitizeEnvValue(s string) string {
 	return b.String()
 }
 
+func boolEnv(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
 func (r *Runner) childEnv(env *bus.Envelope, replyFile string) []string {
 	out := append(os.Environ(),
 		"MSGBUS_URL="+r.cfg.BridgeURL,
@@ -507,10 +376,12 @@ func (r *Runner) childEnv(env *bus.Envelope, replyFile string) []string {
 		"MSGBUS_FROM="+sanitizeEnvValue(env.From),
 		"MSGBUS_FROM_TEAM="+sanitizeEnvValue(env.Team),
 		"MSGBUS_FROM_WS="+sanitizeEnvValue(env.WS),
+		"MSGBUS_DELIVERY="+sanitizeEnvValue(env.Delivery),
 		"MSGBUS_SUMMARY="+sanitizeEnvValue(env.Summary),
 		"MSGBUS_REPLY_FILE="+replyFile,
 		"MSGBUS_HOP="+strconv.Itoa(env.Hop),
 		"MSGBUS_MAX_HOPS="+strconv.Itoa(effectiveMaxHops(env)),
+		"MSGBUS_NO_REPLY="+boolEnv(env.NoReply),
 	)
 	if env.ReplyTo != nil {
 		out = append(out,
@@ -518,6 +389,7 @@ func (r *Runner) childEnv(env *bus.Envelope, replyFile string) []string {
 			"MSGBUS_REPLY_TO_WS="+sanitizeEnvValue(env.ReplyTo.WS),
 			"MSGBUS_REPLY_TO_AGENT="+sanitizeEnvValue(env.ReplyTo.Agent),
 			"MSGBUS_REPLY_TO_CORR_ID="+sanitizeEnvValue(env.ReplyTo.CorrID),
+			"MSGBUS_REPLY_TO_MODE="+sanitizeEnvValue(env.ReplyTo.Mode),
 		)
 	}
 	filtered := make([]string, 0, len(out)+1)
@@ -558,7 +430,7 @@ func (r *Runner) reportState(env *bus.Envelope, state, summary string) {
 		})
 		return
 	}
-	if err := r.publishEventWithTimeout(ws, env.TraceID, "", state, summary, 5*time.Second); err != nil {
+	if _, err := r.publishEventSeq(ws, env.TraceID, state, summary, 5*time.Second); err != nil {
 		r.LogJSON("state_report_error", map[string]any{
 			"envelope_id": env.ID, "state": state, "error": err.Error(),
 		})
@@ -573,22 +445,25 @@ func BuildReplyEnvelope(selfTeam, selfWS, selfAgent string, orig *bus.Envelope, 
 		return nil, false
 	}
 	reply := &bus.Envelope{
-		TraceID: orig.TraceID,
-		CorrID:  cmp.Or(orig.CorrID, orig.ID),
-		Team:    selfTeam,
-		WS:      selfWS,
-		From:    selfAgent,
-		Kind:    bus.KindResponse,
-		Hop:     orig.Hop + 1,
+		TraceID:  orig.TraceID,
+		CorrID:   cmp.Or(orig.CorrID, orig.ID),
+		ParentID: orig.ID,
+		Team:     selfTeam,
+		WS:       selfWS,
+		From:     selfAgent,
+		Kind:     bus.KindResponse,
+		Hop:      orig.Hop + 1,
 	}
 	if orig.MaxHops > 0 {
 		reply.MaxHops = orig.MaxHops
 	}
 	if orig.ReplyTo != nil {
-		applyReplyToTarget(reply, orig.ReplyTo, orig, selfTeam)
+		applyReplyToTarget(reply, orig.ReplyTo, orig)
 	} else {
-		applyOriginTarget(reply, orig, selfTeam)
+		applyOriginTarget(reply, orig)
 	}
+
+	reply.ID = deterministicReplyID(orig, reply)
 
 	if strings.HasPrefix(text, "{") {
 		var custom struct {
@@ -607,61 +482,207 @@ func BuildReplyEnvelope(selfTeam, selfWS, selfAgent string, orig *bus.Envelope, 
 	return reply, true
 }
 
-func applyOriginTarget(reply *bus.Envelope, orig *bus.Envelope, selfTeam string) {
-	reply.ToWS = orig.WS
-	if orig.Team != "" && selfTeam != "" && orig.Team != selfTeam {
-		reply.ToTeam = orig.Team
-		return
-	}
-	reply.To = orig.From
+// deterministicReplyID derives the reply id from the input id and the reply target, so a
+// redelivered input republishes the same id and the bridge/JetStream dedup window (5m)
+// collapses it. This is at-least-once with best-effort dedup, not exactly-once.
+func deterministicReplyID(orig, reply *bus.Envelope) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{orig.ID, reply.ToTeam, reply.ToWS, reply.To, reply.Delivery, reply.CorrID}, "|")))
+	return "evt_rpl_" + hex.EncodeToString(sum[:8])
 }
 
-func applyReplyToTarget(reply *bus.Envelope, rt *bus.ReplyTo, orig *bus.Envelope, selfTeam string) {
+// applyOriginTarget answers a request that carries no reply_to: direct and broadcast requests
+// are answered direct to the sender (team+ws+agent), a queue request to the sender's team work
+// queue. A broadcast is never mirrored back (a broadcast reply to a broadcast fans out N*M);
+// without a sender ws or agent to address, a broadcast request falls back to the queue.
+func applyOriginTarget(reply *bus.Envelope, orig *bus.Envelope) {
+	reply.Delivery, reply.ToTeam = orig.Delivery, orig.Team
+	if orig.Delivery == bus.DeliveryBroadcast {
+		reply.Delivery = bus.DeliveryQueue
+		if orig.WS != "" && orig.From != "" {
+			reply.Delivery = bus.DeliveryDirect
+		}
+	}
+	if reply.Delivery == bus.DeliveryDirect {
+		reply.ToWS, reply.To = orig.WS, orig.From
+	}
+}
+
+// applyReplyToTarget routes a reply by reply_to.mode, which validation requires.
+func applyReplyToTarget(reply *bus.Envelope, rt *bus.ReplyTo, orig *bus.Envelope) {
 	reply.CorrID = cmp.Or(rt.CorrID, orig.CorrID, orig.ID)
-	reply.ToWS = cmp.Or(rt.WS, orig.WS)
-	switch {
-	case rt.Team != "" && rt.Team != selfTeam:
-		reply.ToTeam = rt.Team
-	case rt.Agent != "":
-		reply.To = rt.Agent
-	default:
-		reply.To = orig.From
+	reply.Delivery, reply.ToTeam = rt.Mode, rt.Team
+	if rt.Mode == bus.DeliveryDirect {
+		reply.ToWS, reply.To = rt.WS, rt.Agent
 	}
 }
 
-func (r *Runner) maybeAutoReply(orig *bus.Envelope, replyFile string) {
+// errNoReply means the child produced no reply content (no file, or only whitespace).
+var errNoReply = errors.New("no reply produced")
+
+// maybeAutoReply publishes the reply written by the child. It returns errNoReply when there
+// was nothing to send, or the publish error when a reply was due but could not be sent.
+func (r *Runner) maybeAutoReply(orig *bus.Envelope, replyFile string) error {
 	if replyFile == "" {
-		return
+		return errNoReply
 	}
 	raw, err := os.ReadFile(replyFile)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			r.LogJSON("auto_reply_error", map[string]any{"envelope_id": orig.ID, "error": err.Error()})
-		}
-		return
+	if errors.Is(err, os.ErrNotExist) || (err == nil && strings.TrimSpace(string(raw)) == "") {
+		return errNoReply
 	}
+	if err != nil {
+		r.LogJSON("auto_reply_error", map[string]any{"envelope_id": orig.ID, "error": err.Error()})
+		return err
+	}
+	return r.sendReply(orig, raw)
+}
+
+// logReplyUnmet records a skipped reply. For a reply_required input it is also logged as
+// reply_required_unmet: with no route (no -ws) or only this runner as requester there is
+// nobody to send a terminal response to, so the input is acked and the gap is explicit.
+func (r *Runner) logReplyUnmet(orig *bus.Envelope, event, reason string) {
+	r.LogJSON(event, map[string]any{"envelope_id": orig.ID, "reason": reason})
+	if orig.ReplyRequired {
+		r.LogJSON("reply_required_unmet", map[string]any{"envelope_id": orig.ID, "reason": reason})
+	}
+}
+
+// sendReply builds, self-checks and publishes one reply for orig.
+func (r *Runner) sendReply(orig *bus.Envelope, raw []byte) error {
 	ws := r.selfWS()
 	if ws == "" {
-		if strings.TrimSpace(string(raw)) != "" {
-			r.LogJSON("auto_reply_skipped", map[string]any{
-				"envelope_id": orig.ID, "reason": "missing ws (pass -ws)",
-			})
-		}
-		return
+		r.logReplyUnmet(orig, "auto_reply_skipped", "missing ws (pass -ws)")
+		return nil
 	}
 	reply, ok := BuildReplyEnvelope(r.selfTeam(), ws, r.selfAgent(), orig, raw)
 	if !ok {
-		return
+		return errNoReply
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := r.client.PublishEvent(ctx, reply); err != nil {
+	// A self-addressed reply (reply_to pointing back at this runner, or a default
+	// target that resolves to our own agent) would be consumed by this same runner
+	// and answered again, producing a loop bounded only by the hop budget. Drop it.
+	if r.isSelfTarget(reply) {
+		r.logReplyUnmet(orig, "auto_reply_skipped", "self_target")
+		return nil
+	}
+	if err := r.publishReplyWithRetry(reply); err != nil {
 		r.LogJSON("auto_reply_error", map[string]any{"envelope_id": orig.ID, "error": err.Error()})
-		return
+		r.reportAutoReplyFailure(orig, ws, err)
+		return err
 	}
 	r.LogJSON("auto_reply_sent", map[string]any{
 		"envelope_id": orig.ID, "corr_id": reply.CorrID, "to_team": reply.ToTeam, "to": reply.To,
 	})
+	return nil
+}
+
+// sendTerminalReply answers a reply_required input that will not get a normal reply: the
+// child produced nothing, failed deterministically, or ran out of retries. The requester gets
+// a response carrying status/reason instead of silence.
+func (r *Runner) sendTerminalReply(orig *bus.Envelope, status, reason string, exitCode int) error {
+	raw, err := json.Marshal(map[string]any{
+		"summary": "reply_required " + status + " for " + orig.ID + ": " + reason,
+		"payload": map[string]any{"status": status, "reason": reason, "exit_code": exitCode, "input_id": orig.ID},
+	})
+	if err != nil {
+		return err
+	}
+	return r.sendReply(orig, raw)
+}
+
+// settleReply handles the success path: the child's own reply, or for reply_required inputs
+// a terminal "no_reply" response when it wrote none.
+func (r *Runner) settleReply(env *bus.Envelope, replyFile string) error {
+	if env.NoReply {
+		r.LogJSON("no_reply_skipped", map[string]any{"envelope_id": env.ID})
+		return nil
+	}
+	err := r.maybeAutoReply(env, replyFile)
+	if !errors.Is(err, errNoReply) {
+		return err
+	}
+	if env.ReplyRequired {
+		return r.sendTerminalReply(env, "no_reply", "child exited 0 without writing a reply", 0)
+	}
+	return nil
+}
+
+// holdForReply reports whether the input must stay un-acked because a required reply could not
+// be published and may succeed on redelivery.
+func (r *Runner) holdForReply(item api.DeliveryItem, env *bus.Envelope, maxDeliver int, err error) bool {
+	if err == nil || !env.ReplyRequired || errors.Is(err, errNoReply) || isPermanentPublishError(err) {
+		return false
+	}
+	return r.nakForReply(item, env, maxDeliver)
+}
+
+// failReply sends the terminal error response for a reply_required input that is about to be
+// acked as failed. It reports true when that response could not be published and the input is
+// held for redelivery instead.
+func (r *Runner) failReply(item api.DeliveryItem, env *bus.Envelope, maxDeliver int, reason string, exitCode int) bool {
+	if env.NoReply || !env.ReplyRequired {
+		return false
+	}
+	return r.holdForReply(item, env, maxDeliver, r.sendTerminalReply(env, "error", reason, exitCode))
+}
+
+// replyPublishAttempts bounds in-process retries of a reply publish. The reply id is
+// deterministic, so a retry after an ambiguous failure is collapsed by the dedup window.
+const replyPublishAttempts = 3
+
+func (r *Runner) publishReplyWithRetry(reply *bus.Envelope) error {
+	var err error
+	for attempt := 0; attempt < replyPublishAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err = r.client.PublishEvent(ctx, reply)
+		cancel()
+		if err == nil || isPermanentPublishError(err) {
+			return err
+		}
+	}
+	return err
+}
+
+// isPermanentPublishError reports a 4xx rejection (hop limit, validation, conflict) that a
+// retry can never fix. 408 and 429 are transient.
+func isPermanentPublishError(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, " status 4") && !strings.Contains(msg, " status 408") && !strings.Contains(msg, " status 429")
+}
+
+func (r *Runner) reportAutoReplyFailure(orig *bus.Envelope, ws string, pubErr error) {
+	msg := pubErr.Error()
+	if len(msg) > 256 {
+		msg = msg[:256]
+	}
+	r.emitErrorAudit(orig, ws, effectiveMaxHops(orig), "auto-reply failed for "+orig.ID+": "+msg,
+		map[string]any{"reason": "auto_reply_failed", "event_id": orig.ID, "error": msg},
+		"auto_reply_report_error")
+}
+
+// skipOwnBroadcast acks and drops a broadcast this runner sent itself (broadcast reaches every
+// agent of the team including the sender) and reports whether it did.
+func (r *Runner) skipOwnBroadcast(item api.DeliveryItem) bool {
+	var env bus.Envelope
+	if json.Unmarshal(item.Envelope, &env) != nil {
+		return false
+	}
+	if env.Team != r.selfTeam() || env.WS != r.selfWS() || env.From != r.selfAgent() {
+		return false
+	}
+	r.queueHubAck(item.AckToken)
+	r.LogJSON("own_broadcast_skipped", map[string]any{"id": env.ID})
+	return true
+}
+
+// isSelfTarget reports whether reply would be delivered back to this runner.
+// A reply routed to a foreign team is never self, regardless of the agent name.
+func (r *Runner) isSelfTarget(reply *bus.Envelope) bool {
+	// Only a direct reply has a single addressee; identity is team+ws+agent.
+	return reply.Delivery == bus.DeliveryDirect &&
+		reply.ToTeam == r.selfTeam() && reply.ToWS == r.selfWS() && reply.To == r.selfAgent()
 }
 
 func (r *Runner) runChildCommand(ctx context.Context, envRaw []byte, env *bus.Envelope, replyFile string) (exitCode int, timedOut bool, runErr error) {
@@ -703,12 +724,27 @@ func clampRetries(cfgMax, serverMaxDeliver int) int {
 	return limit
 }
 
-func (r *Runner) executeItem(ctx context.Context, item client.InboxItem, env *bus.Envelope, maxDeliver int) {
-	// Keep +WPI heartbeat active immediately (including during rate-limit wait and finalization).
-	stopHB := r.startHeartbeat(ctx, item.AckToken, env.ID, item.NumDelivered)
-	defer stopHB()
+// skipIfExpired acks and skips an envelope whose expires_at has passed when SkipExpired is on.
+func (r *Runner) skipIfExpired(item api.DeliveryItem, env *bus.Envelope) bool {
+	if !r.cfg.SkipExpired || !env.IsExpired(time.Now()) {
+		return false
+	}
+	r.LogJSON("skipped_expired", map[string]any{
+		"envelope_id": env.ID, "kind": env.Kind, "expires_at": env.ExpiresAt,
+		"trace_id": env.TraceID, "num_delivered": item.NumDelivered,
+	})
+	r.queueHubAck(item.AckToken)
+	return true
+}
 
+func (r *Runner) executeItem(ctx context.Context, item api.DeliveryItem, env *bus.Envelope, maxDeliver int) {
 	if err := r.waitRateLimit(ctx); err != nil {
+		return
+	}
+	// The dispatch check is only a fast path: the concurrency and rate-limit waits above can
+	// outlast expires_at. Recheck right before launch; a child that expires after it starts
+	// is deliberately left to finish.
+	if r.skipIfExpired(item, env) {
 		return
 	}
 
@@ -736,8 +772,43 @@ func (r *Runner) executeItem(ctx context.Context, item client.InboxItem, env *bu
 	r.finalizeItem(item, env, maxDeliver, exitCode, timedOut, durationMs, runErr, replyFile)
 }
 
+// nakForReply holds a reply_required input un-acked when its reply could not be published,
+// so redelivery retries the reply. It gives up (returns false, input is acked as before) once
+// the retry budget is spent or the failure is permanent, so a poison reply cannot loop.
+func (r *Runner) nakForReply(item api.DeliveryItem, env *bus.Envelope, maxDeliver int) bool {
+	limit := clampRetries(r.cfg.MaxRetries, maxDeliver)
+	if item.NumDelivered == 0 || item.NumDelivered >= nonNegU64(limit) {
+		return false
+	}
+	r.reportState(env, bus.StateError, "reply_required: reply publish failed; retrying "+env.ID)
+	// Leave unacked so the hub redelivers and retries the reply.
+	r.LogJSON("reply_required_nak", map[string]any{"envelope_id": env.ID, "num_delivered": item.NumDelivered, "max_retries": limit})
+	return true
+}
+
+// finalizeSuccess settles an input whose child exited 0: reply, state, dedup, ack.
+func (r *Runner) finalizeSuccess(item api.DeliveryItem, env *bus.Envelope, maxDeliver int, durationMs int64, replyFile string) {
+	if r.holdForReply(item, env, maxDeliver, r.settleReply(env, replyFile)) {
+		return
+	}
+	r.reportState(env, bus.StateDone, cmp.Or(env.Summary, "completed "+env.Kind))
+	if r.dedup != nil {
+		// MarkDone is in-memory/pending only; the background flusher owns disk writes.
+		// The child and auto-reply already ran, so ACK must not wait on persistence.
+		// A crash before the next flush may re-execute this ID (at-least-once).
+		if err := r.dedup.MarkDone(env.ID); err != nil {
+			r.LogJSON("dedup_write_error", map[string]any{"envelope_id": env.ID, "error": err.Error()})
+		}
+	}
+	r.queueHubAck(item.AckToken)
+	r.LogJSON("run_complete", map[string]any{
+		"envelope_id": env.ID, "trace_id": env.TraceID, "num_delivered": item.NumDelivered,
+		"exit_code": 0, "duration_ms": durationMs,
+	})
+}
+
 func (r *Runner) finalizeItem(
-	item client.InboxItem,
+	item api.DeliveryItem,
 	env *bus.Envelope,
 	maxDeliver int,
 	exitCode int,
@@ -747,24 +818,16 @@ func (r *Runner) finalizeItem(
 	replyFile string,
 ) {
 	if runErr == nil && exitCode == 0 {
-		r.maybeAutoReply(env, replyFile)
-		r.reportState(env, bus.StateDone, cmp.Or(env.Summary, "completed "+env.Kind))
-		if r.dedup != nil {
-			if err := r.dedup.MarkDone(env.ID); err != nil {
-				r.LogJSON("dedup_write_error", map[string]any{"envelope_id": env.ID, "error": err.Error()})
-			}
-		}
-		r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
-		r.LogJSON("run_complete", map[string]any{
-			"envelope_id": env.ID, "trace_id": env.TraceID, "num_delivered": item.NumDelivered,
-			"exit_code": 0, "duration_ms": durationMs,
-		})
+		r.finalizeSuccess(item, env, maxDeliver, durationMs, replyFile)
 		return
 	}
 
 	if !timedOut && exitCode == r.cfg.DeterministicExitCode {
+		if r.failReply(item, env, maxDeliver, "deterministic failure", exitCode) {
+			return
+		}
 		r.reportState(env, bus.StateError, "deterministic failure processing "+env.ID)
-		r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
+		r.queueHubAck(item.AckToken)
 		r.LogJSON("deterministic_failure", map[string]any{
 			"envelope_id": env.ID, "trace_id": env.TraceID, "num_delivered": item.NumDelivered,
 			"exit_code": exitCode, "duration_ms": durationMs,
@@ -773,9 +836,9 @@ func (r *Runner) finalizeItem(
 	}
 
 	limit := clampRetries(r.cfg.MaxRetries, maxDeliver)
-	if item.NumDelivered > 0 && int(item.NumDelivered) < limit {
+	if item.NumDelivered > 0 && item.NumDelivered < nonNegU64(limit) {
 		r.reportState(env, bus.StateError, "transient failure; retrying "+env.ID)
-		r.ackWithTimeout(item.AckToken, "nak", env.ID, item.NumDelivered)
+		// Leave unacked so the hub redelivers on its ack wait.
 		r.LogJSON("transient_failure_nak", map[string]any{
 			"envelope_id": env.ID, "trace_id": env.TraceID, "num_delivered": item.NumDelivered,
 			"max_retries": limit, "exit_code": exitCode, "timed_out": timedOut, "duration_ms": durationMs,
@@ -783,20 +846,13 @@ func (r *Runner) finalizeItem(
 		return
 	}
 
+	if r.failReply(item, env, maxDeliver, "max retries exceeded", exitCode) {
+		return
+	}
 	r.reportState(env, bus.StateError, "max retries exceeded for "+env.ID)
-	r.ackWithTimeout(item.AckToken, "ack", env.ID, item.NumDelivered)
+	r.queueHubAck(item.AckToken)
 	r.LogJSON("max_retries_exceeded", map[string]any{
 		"envelope_id": env.ID, "trace_id": env.TraceID, "num_delivered": item.NumDelivered,
 		"max_retries": limit, "exit_code": exitCode, "timed_out": timedOut, "duration_ms": durationMs,
 	})
-}
-
-func (r *Runner) ackWithTimeout(ackToken, action, envID string, numDelivered uint64) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := r.client.Ack(ctx, ackToken, action); err != nil {
-		r.LogJSON("ack_error", map[string]any{
-			"envelope_id": envID, "action": action, "num_delivered": numDelivered, "error": err.Error(),
-		})
-	}
 }

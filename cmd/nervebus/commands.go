@@ -9,9 +9,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/gucliti/nervebus/internal/api"
 	"github.com/gucliti/nervebus/internal/bus"
 	"github.com/gucliti/nervebus/internal/client"
 	"github.com/gucliti/nervebus/internal/runner"
@@ -59,10 +63,21 @@ func cmdQuery(ctx context.Context, name string, args []string, fetch func(contex
 	if err != nil {
 		return err
 	}
-	if warn := client.ProtocolMismatchWarning(pv); warn != "" {
+	if warn := protocolWarning(pv); warn != "" {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", warn)
 	}
 	return printRawJSON(raw)
+}
+
+// noProtocolVersion is what a fetch returns when its endpoint carries no protocol_version at
+// all, so the mismatch check is skipped. A plain 0 means "omitted, assume v1" and is still checked.
+const noProtocolVersion = -1
+
+func protocolWarning(pv int) string {
+	if pv == noProtocolVersion {
+		return ""
+	}
+	return client.ProtocolMismatchWarning(pv)
 }
 
 func cmdHealth(ctx context.Context, args []string) error {
@@ -72,11 +87,43 @@ func cmdHealth(ctx context.Context, args []string) error {
 	})
 }
 
+// cmdDelivery prints the bridge's delivery receipt for one event id. It is a single read-only
+// GET: it reads no local file and never joins, acks or opens a stream.
+func cmdDelivery(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("delivery", flag.ContinueOnError)
+	opts := bindCommonFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: nervebus delivery [flags] <event-id>")
+	}
+	cli, err := opts.newClient(10 * time.Second)
+	if err != nil {
+		return err
+	}
+	var raw json.RawMessage
+	if _, err := cli.Delivery(client.WithRawSink(ctx, &raw), fs.Arg(0)); err != nil {
+		return err
+	}
+	return printRawJSON(raw)
+}
+
 func cmdWhoAmI(ctx context.Context, args []string) error {
 	return cmdQuery(ctx, "whoami", args, func(ctx context.Context, cli *client.Client) (int, error) {
 		res, err := cli.WhoAmI(ctx)
 		return res.ProtocolVersion, err
 	})
+}
+
+func cmdPresence(ctx context.Context, args []string) error {
+	return cmdQuery(ctx, "presence", args, fetchPresence)
+}
+
+// fetchPresence reports no protocol version: the presence snapshot does not carry one.
+func fetchPresence(ctx context.Context, cli *client.Client) (int, error) {
+	_, err := cli.Presence(ctx)
+	return noProtocolVersion, err
 }
 
 func publishState(ctx context.Context, opts *commonOpts, traceID, state, eventType, summary string) error {
@@ -103,14 +150,21 @@ func publishState(ctx context.Context, opts *commonOpts, traceID, state, eventTy
 	})
 }
 
-func cmdState(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("state", flag.ContinueOnError)
+func parseStateFlags(name string, args []string) (*commonOpts, string, []string, error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
 	traceID := fs.String("trace", "", "Optional trace_id")
 	if err := fs.Parse(args); err != nil {
+		return nil, "", nil, err
+	}
+	return opts, *traceID, fs.Args(), nil
+}
+
+func cmdState(ctx context.Context, args []string) error {
+	opts, traceID, pos, err := parseStateFlags("state", args)
+	if err != nil {
 		return err
 	}
-	pos := fs.Args()
 	if len(pos) < 1 {
 		return fmt.Errorf("usage: nervebus state [flags] <idle|working|blocked|done|error|offline> [summary]")
 	}
@@ -118,21 +172,171 @@ func cmdState(ctx context.Context, args []string) error {
 	if pos[0] == bus.StateOffline {
 		eventType = bus.EventTypeLeave
 	}
-	return publishState(ctx, opts, *traceID, pos[0], eventType, strings.Join(pos[1:], " "))
+	return publishState(ctx, opts, traceID, pos[0], eventType, strings.Join(pos[1:], " "))
 }
 
 func cmdLeave(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("leave", flag.ContinueOnError)
-	opts := bindCommonFlags(fs)
-	traceID := fs.String("trace", "", "Optional trace_id")
-	if err := fs.Parse(args); err != nil {
+	opts, traceID, pos, err := parseStateFlags("leave", args)
+	if err != nil {
 		return err
 	}
-	summary := strings.Join(fs.Args(), " ")
+	summary := strings.Join(pos, " ")
 	if summary == "" {
 		summary = "agent offline"
 	}
-	return publishState(ctx, opts, *traceID, bus.StateOffline, bus.EventTypeLeave, summary)
+	return publishState(ctx, opts, traceID, bus.StateOffline, bus.EventTypeLeave, summary)
+}
+
+type watchEnvelopeMeta struct {
+	Team   string `json:"team"`
+	ToTeam string `json:"to_team"`
+	Kind   string `json:"kind"`
+}
+
+func writeStdout(b []byte) error {
+	_, err := os.Stdout.Write(b)
+	return err
+}
+
+func parseWatchKinds(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, k := range strings.Split(raw, ",") {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		switch k {
+		case bus.KindRequest, bus.KindResponse, bus.KindEvent, bus.KindArtifact:
+			out = append(out, k)
+		default:
+			return nil, fmt.Errorf("invalid -kinds entry %q (expected request,response,event,artifact)", k)
+		}
+	}
+	return out, nil
+}
+
+func cmdWatch(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	opts := &commonOpts{fs: fs, url: envOrDefault("MSGBUS_URL", defaultBridgeURL)}
+	fs.StringVar(&opts.url, "url", opts.url, "bus-bridge URL (default 8081 local dev; use 8080 for Docker Compose)")
+	fs.StringVar(&opts.token, "token", "", "Bearer token (overrides -token-file and MSGBUS_TOKEN)")
+	fs.StringVar(&opts.tokenFile, "token-file", "", "Optional file containing Bearer token (reloaded on 401)")
+	team := fs.String("team", "", "Only emit events whose team or to_team matches this name")
+	since := fs.Uint64("since", 0, "Start after this stream sequence (omit to use -last-n or the server default); above the stream's last seq it emits a reset frame and replays from the first visible event (wait clamps instead)")
+	lastN := fs.Uint64("last-n", 0, "Replay the last N stream events (0 = server default); N counts raw events before the token's scope filter, so fewer lines (even none) may print")
+	kinds := fs.String("kinds", "", "Comma-separated envelope kinds to include (request,response,event,artifact)")
+	timeout := fs.Duration("timeout", 0, "Exit 0 after this duration (0 = run until Ctrl+C)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if len(fs.Args()) > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	hasSince, hasLastN := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "since":
+			hasSince = true
+		case "last-n":
+			hasLastN = true
+		}
+	})
+	if hasSince && hasLastN {
+		return fmt.Errorf("use either -since or -last-n, not both")
+	}
+	wantKinds, err := parseWatchKinds(*kinds)
+	if err != nil {
+		return err
+	}
+	cli, err := opts.newClient(15 * time.Second)
+	if err != nil {
+		return err
+	}
+	cursor := client.StreamCursor{LastN: *lastN}
+	if hasSince {
+		v := *since
+		cursor.SinceSeq = &v
+	}
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, *timeout)
+		defer cancel()
+	}
+	err = newStreamFollower(cli, cursor).run(ctx, func(f client.StreamFrame, reset *api.StreamResetEvent) (bool, error) {
+		return false, emitWatchFrame(f, reset, *team, wantKinds)
+	})
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// emitWatchFrame writes one frame to stdout; failures are permanent.
+func emitWatchFrame(f client.StreamFrame, reset *api.StreamResetEvent, team string, wantKinds []string) error {
+	switch f.Event {
+	case "reset":
+		raw, err := json.Marshal(struct {
+			Event string `json:"event"`
+			api.StreamResetEvent
+		}{Event: "reset", StreamResetEvent: *reset})
+		if err != nil {
+			return permanentStream(err)
+		}
+		return writeCompactLine(raw)
+	case "msg":
+		var meta watchEnvelopeMeta
+		if err := json.Unmarshal(f.Data, &meta); err != nil {
+			return permanentStream(fmt.Errorf("decode event frame: %w", err))
+		}
+		if team != "" && meta.Team != team && meta.ToTeam != team {
+			return nil
+		}
+		if len(wantKinds) > 0 && !slices.Contains(wantKinds, meta.Kind) {
+			return nil
+		}
+		raw, err := json.Marshal(struct {
+			Seq      uint64          `json:"seq"`
+			Envelope json.RawMessage `json:"envelope"`
+		}{Seq: f.Seq, Envelope: f.Data})
+		if err != nil {
+			return permanentStream(err)
+		}
+		return writeCompactLine(raw)
+	}
+	return nil
+}
+
+func writeCompactLine(raw []byte) error {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return permanentStream(fmt.Errorf("compact event frame: %w", err))
+	}
+	buf.WriteByte('\n')
+	return permanentStream(writeStdout(buf.Bytes()))
+}
+
+func cmdHeartbeat(ctx context.Context, args []string) error {
+	opts, traceID, pos, err := parseStateFlags("heartbeat", args)
+	if err != nil {
+		return err
+	}
+	state := bus.StateIdle
+	summary := "agent heartbeat"
+	if len(pos) > 0 {
+		state = pos[0]
+		if len(pos) > 1 {
+			summary = strings.Join(pos[1:], " ")
+		} else {
+			summary = state + " heartbeat"
+		}
+	}
+	if state != bus.StateIdle && state != bus.StateWorking {
+		return fmt.Errorf("invalid heartbeat state %q (expected idle|working)", state)
+	}
+	return publishState(ctx, opts, traceID, state, bus.EventTypeHeartbeat, summary)
 }
 
 type sendFlags struct {
@@ -144,6 +348,7 @@ type sendFlags struct {
 	review       bool
 	corrID       string
 	traceID      string
+	parentID     string
 	payloadJSON  string
 	refs         stringSlice
 	hop          int
@@ -152,48 +357,67 @@ type sendFlags struct {
 	replyToWS    string
 	replyToAgent string
 	replyToCorr  string
+	replyToMode  string
+	delivery     string
 	expiresAt    string
+	noReply      bool
+	replyReq     bool
+}
+
+// sendReplyTo builds reply_to from the -reply-to-* flags; -reply-to-mode is required with any.
+func sendReplyTo(f sendFlags) (*bus.ReplyTo, error) {
+	if f.replyToTeam == "" && f.replyToWS == "" && f.replyToAgent == "" && f.replyToCorr == "" && f.replyToMode == "" {
+		return nil, nil
+	}
+	if f.replyToMode == "" {
+		return nil, fmt.Errorf("-reply-to-mode is required with any -reply-to-* flag (queue|direct)")
+	}
+	return &bus.ReplyTo{Team: f.replyToTeam, WS: f.replyToWS, Agent: f.replyToAgent, CorrID: f.replyToCorr, Mode: f.replyToMode}, nil
 }
 
 func buildSendEnvelope(team, ws, agent, summary string, f sendFlags) (*bus.Envelope, error) {
 	kind := f.kind
 	if kind == "" {
-		if f.artifactType != "" || f.review || len(f.refs) > 0 {
+		if f.artifactType != "" || f.review {
 			kind = bus.KindArtifact
 		} else {
 			kind = bus.KindRequest
 		}
 	}
 	env := &bus.Envelope{
-		TraceID:      f.traceID,
-		CorrID:       f.corrID,
-		Team:         team,
-		ToTeam:       f.toTeam,
-		WS:           ws,
-		ToWS:         f.toWS,
-		From:         agent,
-		To:           f.to,
-		Kind:         kind,
-		ArtifactType: f.artifactType,
-		Summary:      summary,
-		Hop:          f.hop,
-		MaxHops:      f.maxHops,
-		ExpiresAt:    f.expiresAt,
+		TraceID:       f.traceID,
+		CorrID:        f.corrID,
+		ParentID:      f.parentID,
+		Team:          team,
+		ToTeam:        f.toTeam,
+		WS:            ws,
+		ToWS:          f.toWS,
+		From:          agent,
+		To:            f.to,
+		Kind:          kind,
+		Delivery:      f.delivery,
+		ArtifactType:  f.artifactType,
+		Summary:       summary,
+		Hop:           f.hop,
+		MaxHops:       f.maxHops,
+		ExpiresAt:     f.expiresAt,
+		NoReply:       f.noReply,
+		ReplyRequired: f.replyReq,
 	}
-	if f.replyToTeam != "" || f.replyToWS != "" || f.replyToAgent != "" || f.replyToCorr != "" {
-		env.ReplyTo = &bus.ReplyTo{
-			Team:   f.replyToTeam,
-			WS:     f.replyToWS,
-			Agent:  f.replyToAgent,
-			CorrID: f.replyToCorr,
-		}
+	if f.delivery == "" {
+		return nil, fmt.Errorf("-delivery is required (queue|broadcast|direct)")
 	}
+	rt, err := sendReplyTo(f)
+	if err != nil {
+		return nil, err
+	}
+	env.ReplyTo = rt
 	if f.review {
 		env.State = bus.StatePendingReview
 	}
 	if f.payloadJSON != "" {
-		if !json.Valid([]byte(f.payloadJSON)) {
-			return nil, fmt.Errorf("invalid -payload JSON")
+		if err := bus.ValidatePayload(json.RawMessage(f.payloadJSON)); err != nil {
+			return nil, fmt.Errorf("invalid -payload JSON: %w", err)
 		}
 		env.Payload = json.RawMessage(f.payloadJSON)
 	}
@@ -211,14 +435,16 @@ func cmdSend(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
 	var f sendFlags
-	fs.StringVar(&f.toTeam, "to-team", "", "Target team for cross-team inbox delivery")
-	fs.StringVar(&f.to, "to", "", "Target agent for intra-team P2P message")
-	fs.StringVar(&f.toWS, "to-ws", "", "Optional target workspace hint")
-	fs.StringVar(&f.kind, "kind", "", "Envelope kind (request|artifact; auto-inferred if omitted)")
+	fs.StringVar(&f.delivery, "delivery", "", "Required: queue (team work queue) | broadcast (every agent of -to-team) | direct (-to-team + -to-ws + -to)")
+	fs.StringVar(&f.toTeam, "to-team", "", "Target team (required; your own team for intra-team messages)")
+	fs.StringVar(&f.to, "to", "", "Target agent (delivery=direct only)")
+	fs.StringVar(&f.toWS, "to-ws", "", "Target workspace (delivery=direct only)")
+	fs.StringVar(&f.kind, "kind", "", "Envelope kind (request|artifact; artifact is inferred from -artifact-type or -review, else request)")
 	fs.StringVar(&f.artifactType, "artifact-type", "", "Artifact sub-topic for kind=artifact")
 	fs.BoolVar(&f.review, "review", false, "Hold cross-team artifact in L2 review gate (pending_review)")
 	fs.StringVar(&f.corrID, "corr", "", "Optional correlation ID")
 	fs.StringVar(&f.traceID, "trace", "", "Optional trace ID")
+	fs.StringVar(&f.parentID, "parent-id", "", "Optional triggering event ID for an explicit relay (a runner child with no -trace/-corr uses MSGBUS_EVENT_ID; a matching trace/corr never implies one)")
 	fs.StringVar(&f.payloadJSON, "payload", "", "Optional inline JSON payload")
 	fs.Var(&f.refs, "ref", "External artifact URI (repeatable)")
 	fs.IntVar(&f.hop, "hop", 0, "Current hop count (0 for a new request)")
@@ -227,10 +453,23 @@ func cmdSend(ctx context.Context, args []string) error {
 	fs.StringVar(&f.replyToWS, "reply-to-ws", "", "Reply target workspace (reply_to.ws)")
 	fs.StringVar(&f.replyToAgent, "reply-to-agent", "", "Reply target agent (reply_to.agent)")
 	fs.StringVar(&f.replyToCorr, "reply-to-corr", "", "Reply correlation ID (reply_to.corr_id)")
+	fs.StringVar(&f.replyToMode, "reply-to-mode", "", "Reply delivery (queue|direct); required with any -reply-to-* flag")
 	fs.StringVar(&f.expiresAt, "expires-at", "", "Optional RFC3339 expiry; client-evaluated (runner -skip-expired acks+skips expired)")
+	fs.BoolVar(&f.noReply, "no-reply", false, "Mark the message as needing no reply: receivers omit the reply instruction and reject nervebus_reply to it")
+	fs.BoolVar(&f.replyReq, "reply-required", false, "Ask the receiving runner to answer (a terminal response is sent if the child writes none); excludes -no-reply")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	hasHop, hasMaxHops := false, false
+	fs.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "hop":
+			hasHop = true
+		case "max-hops":
+			hasMaxHops = true
+		}
+	})
+	applySendRelayEnv(&f, hasHop, hasMaxHops)
 	summary := strings.Join(fs.Args(), " ")
 	cli, err := opts.newClient(15 * time.Second)
 	if err != nil {
@@ -250,6 +489,7 @@ func cmdSend(ctx context.Context, args []string) error {
 }
 
 type replyFlags struct {
+	delivery    string
 	toTeam      string
 	to          string
 	toWS        string
@@ -259,21 +499,81 @@ type replyFlags struct {
 	readStdin   bool
 }
 
+func parseEnvNonNegInt(key string) (int, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func applySendRelayEnv(f *sendFlags, hasHop, hasMaxHops bool) {
+	if f.parentID != "" {
+		return
+	}
+	envParent := strings.TrimSpace(os.Getenv("MSGBUS_EVENT_ID"))
+	if envParent == "" {
+		return
+	}
+	// A matching -trace/-corr never implies a relay; only a runner child with no explicit
+	// thread is a real relay of the message it is handling.
+	if f.traceID != "" || f.corrID != "" {
+		return
+	}
+	f.traceID = strings.TrimSpace(os.Getenv("MSGBUS_TRACE_ID"))
+	f.corrID = strings.TrimSpace(os.Getenv("MSGBUS_CORR_ID"))
+	f.parentID = envParent
+	if !hasHop {
+		if envHop, ok := parseEnvNonNegInt("MSGBUS_HOP"); ok {
+			f.hop = envHop + 1
+		}
+	}
+	if envMax, ok := parseEnvNonNegInt("MSGBUS_MAX_HOPS"); ok && envMax > 0 {
+		if !hasMaxHops || f.maxHops <= 0 || f.maxHops > envMax {
+			f.maxHops = envMax
+		}
+	}
+}
+
 func loadReplyOrigin(f replyFlags, stdin io.Reader) (bus.Envelope, error) {
 	orig := bus.Envelope{
 		ID:      os.Getenv("MSGBUS_EVENT_ID"),
 		TraceID: firstNonEmpty(f.traceID, os.Getenv("MSGBUS_TRACE_ID")),
 		CorrID:  firstNonEmpty(f.corrID, os.Getenv("MSGBUS_CORR_ID")),
-		Team:    firstNonEmpty(f.toTeam, os.Getenv("MSGBUS_FROM_TEAM")),
+		Team:    os.Getenv("MSGBUS_FROM_TEAM"),
 		WS:      firstNonEmpty(f.toWS, os.Getenv("MSGBUS_FROM_WS")),
 		From:    firstNonEmpty(f.to, os.Getenv("MSGBUS_FROM")),
+		// The reply follows the request's delivery (broadcast becomes direct) unless reply_to or -delivery says otherwise.
+		Delivery: os.Getenv("MSGBUS_DELIVERY"),
 	}
+	envHop, hasEnvHop := parseEnvNonNegInt("MSGBUS_HOP")
+	if hasEnvHop {
+		orig.Hop = envHop
+	}
+	envMaxHops, hasEnvMaxHops := parseEnvNonNegInt("MSGBUS_MAX_HOPS")
+	if hasEnvMaxHops {
+		orig.MaxHops = envMaxHops
+	}
+	rtTeam, rtWS := os.Getenv("MSGBUS_REPLY_TO_TEAM"), os.Getenv("MSGBUS_REPLY_TO_WS")
+	rtAgent, rtCorr := os.Getenv("MSGBUS_REPLY_TO_AGENT"), os.Getenv("MSGBUS_REPLY_TO_CORR_ID")
+	if rtMode := os.Getenv("MSGBUS_REPLY_TO_MODE"); rtMode != "" {
+		orig.ReplyTo = &bus.ReplyTo{Team: rtTeam, WS: rtWS, Agent: rtAgent, CorrID: rtCorr, Mode: rtMode}
+	}
+	orig.NoReply = os.Getenv("MSGBUS_NO_REPLY") == "1"
 	if !f.readStdin {
 		return orig, nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(stdin, 64*1024))
+	const maxStdinBytes = 64 * 1024
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxStdinBytes+1))
 	if err != nil {
 		return orig, err
+	}
+	if len(raw) > maxStdinBytes {
+		return orig, fmt.Errorf("parse -stdin envelope: exceeds %d byte limit", maxStdinBytes)
 	}
 	var parsed bus.Envelope
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -285,16 +585,48 @@ func loadReplyOrigin(f replyFlags, stdin io.Reader) (bus.Envelope, error) {
 	orig.Team = firstNonEmpty(orig.Team, parsed.Team)
 	orig.WS = firstNonEmpty(orig.WS, parsed.WS)
 	orig.From = firstNonEmpty(orig.From, parsed.From)
+	orig.Delivery = firstNonEmpty(orig.Delivery, parsed.Delivery)
+	orig.NoReply = orig.NoReply || parsed.NoReply
+	if !hasEnvHop && parsed.Hop > 0 {
+		orig.Hop = parsed.Hop
+	}
+	if !hasEnvMaxHops && parsed.MaxHops > 0 {
+		orig.MaxHops = parsed.MaxHops
+	}
+	if orig.ReplyTo == nil && parsed.ReplyTo != nil {
+		orig.ReplyTo = parsed.ReplyTo
+	}
 	return orig, nil
+}
+
+// applyReplyOverrides lets explicit flags replace the default or reply_to route. Only
+// delivery=direct addresses an agent, so to/to_ws are cleared for queue and broadcast.
+func applyReplyOverrides(env *bus.Envelope, f replyFlags) {
+	if f.delivery != "" {
+		env.Delivery = f.delivery
+	}
+	if f.toTeam != "" {
+		env.ToTeam = f.toTeam
+	}
+	if f.to != "" {
+		env.To = f.to
+	}
+	if f.toWS != "" {
+		env.ToWS = f.toWS
+	}
+	if env.Delivery != bus.DeliveryDirect {
+		env.To, env.ToWS = "", ""
+	}
 }
 
 func cmdReply(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("reply", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
 	var f replyFlags
-	fs.StringVar(&f.toTeam, "to-team", "", "Target team (defaults to MSGBUS_FROM_TEAM or -stdin envelope)")
-	fs.StringVar(&f.to, "to", "", "Target agent for intra-team reply (defaults to MSGBUS_FROM)")
-	fs.StringVar(&f.toWS, "to-ws", "", "Target workspace hint (defaults to MSGBUS_FROM_WS)")
+	fs.StringVar(&f.delivery, "delivery", "", "Override reply delivery (queue|broadcast|direct); default follows reply_to.mode, else the request's delivery (a broadcast request is answered direct to its sender)")
+	fs.StringVar(&f.toTeam, "to-team", "", "Override reply target team")
+	fs.StringVar(&f.to, "to", "", "Override reply target agent (delivery=direct)")
+	fs.StringVar(&f.toWS, "to-ws", "", "Override reply target workspace (delivery=direct)")
 	fs.StringVar(&f.corrID, "corr", "", "Correlation ID (defaults to MSGBUS_CORR_ID or MSGBUS_EVENT_ID)")
 	fs.StringVar(&f.traceID, "trace", "", "Trace ID (defaults to MSGBUS_TRACE_ID)")
 	fs.StringVar(&f.payloadJSON, "payload", "", "Optional JSON payload")
@@ -305,6 +637,9 @@ func cmdReply(ctx context.Context, args []string) error {
 	orig, err := loadReplyOrigin(f, os.Stdin)
 	if err != nil {
 		return err
+	}
+	if orig.NoReply {
+		return fmt.Errorf("the message being answered is marked no_reply; do not reply")
 	}
 	cli, err := opts.newClient(15 * time.Second)
 	if err != nil {
@@ -319,14 +654,10 @@ func cmdReply(ctx context.Context, args []string) error {
 	if !ok {
 		return fmt.Errorf("reply summary is required")
 	}
-	if f.toTeam != "" {
-		env.ToTeam, env.To = f.toTeam, ""
-	} else if f.to != "" {
-		env.To, env.ToTeam = f.to, ""
-	}
+	applyReplyOverrides(env, f)
 	if f.payloadJSON != "" {
-		if !json.Valid([]byte(f.payloadJSON)) {
-			return fmt.Errorf("invalid -payload JSON")
+		if err := bus.ValidatePayload(json.RawMessage(f.payloadJSON)); err != nil {
+			return fmt.Errorf("invalid -payload JSON: %w", err)
 		}
 		env.Payload = json.RawMessage(f.payloadJSON)
 	}
@@ -335,7 +666,31 @@ func cmdReply(ctx context.Context, args []string) error {
 	})
 }
 
-func resolveInboxQuery(ctx context.Context, cli *client.Client, opts *commonOpts, q client.InboxQuery) (client.InboxQuery, error) {
+// waitTarget is the team or direct (team+ws+agent) target a wait matches against.
+type waitTarget struct {
+	Team      string
+	WS        string
+	Agent     string
+	AgentTeam string
+}
+
+// waitItem and waitResult keep the wait output shape: {consumer,max_deliver,messages:[{seq,subject,envelope}]}.
+type waitItem struct {
+	Seq          uint64          `json:"seq"`
+	Subject      string          `json:"subject"`
+	NumDelivered uint64          `json:"num_delivered,omitempty"`
+	AckToken     string          `json:"ack_token,omitempty"`
+	Envelope     json.RawMessage `json:"envelope"`
+}
+
+type waitResult struct {
+	Consumer   string     `json:"consumer"`
+	MaxDeliver int        `json:"max_deliver"`
+	Warning    string     `json:"warning,omitempty"`
+	Messages   []waitItem `json:"messages"`
+}
+
+func applyCommonWaitOpts(opts *commonOpts, q waitTarget) waitTarget {
 	if q.Team == "" {
 		q.Team = opts.team
 	}
@@ -345,119 +700,146 @@ func resolveInboxQuery(ctx context.Context, cli *client.Client, opts *commonOpts
 	if q.Agent == "" {
 		q.Agent = opts.agent
 	}
-	if q.Team != "" || (q.WS != "" && q.Agent != "") {
+	return q
+}
+
+func resolveWaitDirectTarget(ctx context.Context, cli *client.Client, q waitTarget) (waitTarget, error) {
+	if q.AgentTeam != "" {
+		return q, nil
+	}
+	if q.Team != "" {
+		q.AgentTeam = q.Team
 		return q, nil
 	}
 	info, err := cli.WhoAmI(ctx)
 	if err != nil {
-		return q, fmt.Errorf("specify -team or -ws/-agent (whoami failed: %w)", err)
+		return q, fmt.Errorf("specify -agent-team for direct wait (whoami failed: %w)", err)
+	}
+	if info.Team == "" {
+		return q, fmt.Errorf("agent inbox needs a team; pass -agent-team <team> (the token has none)")
+	}
+	q.AgentTeam = info.Team
+	return q, nil
+}
+
+func resolveWaitQuery(ctx context.Context, cli *client.Client, opts *commonOpts, q waitTarget) (waitTarget, error) {
+	q = applyCommonWaitOpts(opts, q)
+	if q.AgentTeam != "" && (q.WS == "" || q.Agent == "") {
+		return q, fmt.Errorf("-agent-team requires both -ws and -agent")
+	}
+	if (q.WS != "") != (q.Agent != "") {
+		if q.Team == "" && q.AgentTeam == "" && q.Agent != "" {
+			if info, err := cli.WhoAmI(ctx); err == nil && info.DefaultWS != "" && info.Team != "" {
+				q.WS = info.DefaultWS
+				q.AgentTeam = info.Team
+				return q, nil
+			}
+		}
+		return q, fmt.Errorf("direct wait requires both -ws and -agent")
+	}
+	if q.WS != "" && q.Agent != "" {
+		return resolveWaitDirectTarget(ctx, cli, q)
+	}
+	if q.Team != "" {
+		return q, nil
+	}
+	info, err := cli.WhoAmI(ctx)
+	if err != nil {
+		return q, fmt.Errorf("specify -team or -agent-team + -ws + -agent (whoami failed: %w)", err)
 	}
 	if info.Team != "" {
 		q.Team = info.Team
 		return q, nil
 	}
-	if q.Agent != "" && info.DefaultWS != "" {
-		q.WS = info.DefaultWS
-		return q, nil
-	}
-	return q, fmt.Errorf("cannot determine inbox target; specify -team or -ws + -agent")
+	return q, fmt.Errorf("cannot determine wait target; specify -team or -agent-team + -ws + -agent")
 }
 
-func cmdInbox(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("inbox", flag.ContinueOnError)
-	opts := bindCommonFlags(fs)
-	consumer := fs.String("consumer", "default", "Team inbox consumer name")
-	maxMsgs := fs.Int("max", 10, "Maximum messages to fetch (1..50)")
-	wait := fs.Duration("wait", 0, "Long-poll wait duration (max 30s)")
-	autoAck := fs.Bool("auto-ack", false, "Automatically acknowledge returned messages")
-	deliverNew := fs.Bool("deliver-new", false, "Start a brand-new consumer from new messages only (ignored for existing consumers)")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	cli, err := opts.newClient(*wait + 15*time.Second)
-	if err != nil {
-		return err
-	}
-	q, err := resolveInboxQuery(ctx, cli, opts, client.InboxQuery{
-		Consumer: *consumer, Max: *maxMsgs, Wait: *wait, AutoAck: *autoAck, DeliverNew: *deliverNew,
-	})
-	if err != nil {
-		return err
-	}
-	return printBridgeCall(ctx, func(c context.Context) (client.InboxResponse, error) {
-		return cli.PullInbox(c, q)
-	})
-}
-
-func matchWaitTarget(env *bus.Envelope, q client.InboxQuery) bool {
+func matchWaitTarget(env *bus.Envelope, q waitTarget) bool {
 	if env.Kind == bus.KindEvent || env.State == bus.StatePendingReview {
 		return false
 	}
-	if q.Team != "" {
-		return env.ToTeam == q.Team && env.Team != q.Team
+	hasTeam := q.Team != ""
+	hasDirect := q.WS != "" && q.Agent != ""
+	if !hasTeam && !hasDirect {
+		return true
 	}
-	if q.WS != "" && q.Agent != "" {
-		return env.To == q.Agent && env.DestWS() == q.WS
+	// A team target matches queue/broadcast to q.Team; a direct target matches q.AgentTeam+q.WS+q.Agent.
+	// When both are set, wait matches their union in one SSE stream.
+	if hasTeam && env.Delivery != bus.DeliveryDirect && env.ToTeam == q.Team {
+		return true
 	}
-	return true
+	if hasDirect && env.Delivery == bus.DeliveryDirect && env.To == q.Agent && env.ToWS == q.WS &&
+		(q.AgentTeam == "" || env.ToTeam == q.AgentTeam) {
+		return true
+	}
+	return false
 }
 
-func matchWaitEvent(raw json.RawMessage, q client.InboxQuery, wantCorr string) bool {
+func matchWaitEvent(raw json.RawMessage, q waitTarget, wantCorr string) bool {
 	return matchWaitEventSince(raw, q, wantCorr, time.Time{})
 }
 
-func matchWaitEventSince(raw json.RawMessage, q client.InboxQuery, wantCorr string, minTS time.Time) bool {
-	var env bus.Envelope
+func matchWaitEventSince(raw json.RawMessage, q waitTarget, wantCorr string, minTS time.Time) bool {
+	var env api.SSEEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return false
 	}
-	if !matchWaitTarget(&env, q) {
+	return matchWaitEnvelope(&env, q, wantCorr, minTS)
+}
+
+// eventTime prefers the server-assigned received_at over the sender-controlled ts.
+func eventTime(env *api.SSEEnvelope) (time.Time, bool) {
+	for _, v := range []string{env.ReceivedAt, env.TS} {
+		if v == "" {
+			continue
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func matchWaitEnvelope(env *api.SSEEnvelope, q waitTarget, wantCorr string, minTS time.Time) bool {
+	if !matchWaitTarget(&env.Envelope, q) {
 		return false
 	}
 	if wantCorr != "" && env.CorrID != wantCorr && (env.ReplyTo == nil || env.ReplyTo.CorrID != wantCorr) {
 		return false
 	}
-	if !minTS.IsZero() && env.TS != "" {
-		if ts, err := time.Parse(time.RFC3339Nano, env.TS); err == nil && ts.Before(minTS) {
+	if !minTS.IsZero() {
+		if ts, ok := eventTime(env); ok && ts.Before(minTS) {
 			return false
 		}
 	}
 	return true
 }
 
-func waitViaSSE(ctx context.Context, cli *client.Client, q client.InboxQuery, corr string, sinceSeq uint64) (client.InboxResponse, error) {
+func waitViaSSE(ctx context.Context, cli *client.Client, q waitTarget, corr string, sinceSeq uint64) (waitResult, error) {
 	return waitViaSSESince(ctx, cli, q, corr, sinceSeq, time.Time{})
 }
 
-func waitViaSSESince(ctx context.Context, cli *client.Client, q client.InboxQuery, corr string, sinceSeq uint64, minTS time.Time) (client.InboxResponse, error) {
-	cursor := sinceSeq
-	backoff := 250 * time.Millisecond
-	for {
-		var matched *client.InboxItem
-		err := cli.StreamSSE(ctx, cursor, func(seq uint64, raw json.RawMessage) (bool, error) {
-			if seq > cursor {
-				cursor = seq
-			}
-			if !matchWaitEventSince(raw, q, corr, minTS) {
-				return false, nil
-			}
-			matched = &client.InboxItem{Seq: seq, Envelope: raw}
-			return true, nil
-		})
-		if matched != nil {
-			return client.InboxResponse{Messages: []client.InboxItem{*matched}}, nil
+func waitViaSSESince(ctx context.Context, cli *client.Client, q waitTarget, corr string, sinceSeq uint64, minTS time.Time) (waitResult, error) {
+	var matched *waitItem
+	f := newStreamFollower(cli, client.StreamCursor{SinceSeq: &sinceSeq})
+	err := f.run(ctx, func(fr client.StreamFrame, _ *api.StreamResetEvent) (bool, error) {
+		if fr.Event != "msg" {
+			return false, nil
 		}
-		if ctx.Err() != nil {
-			return client.InboxResponse{}, ctx.Err()
+		var env api.SSEEnvelope
+		if err := json.Unmarshal(fr.Data, &env); err != nil {
+			return false, permanentStream(fmt.Errorf("decode event frame: %w", err))
 		}
-		if errors.Is(err, client.ErrAuthFailed) {
-			return client.InboxResponse{}, err
+		if !matchWaitEnvelope(&env, q, corr, minTS) {
+			return false, nil
 		}
-		if !runner.SleepCtx(ctx, backoff) {
-			return client.InboxResponse{}, ctx.Err()
-		}
-		backoff = min(backoff*2, 5*time.Second)
+		matched = &waitItem{Seq: fr.Seq, Envelope: fr.Data}
+		return true, nil
+	})
+	if matched != nil {
+		return waitResult{Messages: []waitItem{*matched}}, nil
 	}
+	return waitResult{}, err
 }
 
 func currentLastSeq(ctx context.Context, cli *client.Client) (uint64, error) {
@@ -465,29 +847,176 @@ func currentLastSeq(ctx context.Context, cli *client.Client) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("read /healthz last_seq: %w", err)
 	}
-	if health.LastSeq != nil {
-		return *health.LastSeq, nil
+	if health.LastSeq == nil {
+		return 0, fmt.Errorf("/healthz response missing last_seq")
 	}
-	return 0, nil
+	return *health.LastSeq, nil
+}
+
+func clampWaitStart(ctx context.Context, cli *client.Client, seq uint64, source string) (uint64, error) {
+	lastSeq, err := currentLastSeq(ctx, cli)
+	if err != nil {
+		return 0, err
+	}
+	if seq > lastSeq {
+		fmt.Fprintf(os.Stderr, "warning: wait %s %d exceeds last_seq %d; clamping to %d\n", source, seq, lastSeq, lastSeq)
+		return lastSeq, nil
+	}
+	return seq, nil
 }
 
 const defaultWaitLookback uint64 = 200
 
+type waitStartOpts struct {
+	hasSince   bool
+	since      uint64
+	corr       string
+	sinceAgo   time.Duration
+	cursorFile string
+}
+
+// resolveWaitStart picks the stream sequence to start from. Explicit -since or a valid cursor
+// file are clamped to /healthz last_seq so future cursors never replay retained history.
+func resolveWaitStart(ctx context.Context, cli *client.Client, o waitStartOpts) (uint64, time.Time, error) {
+	if o.hasSince {
+		seq, err := clampWaitStart(ctx, cli, o.since, "-since")
+		return seq, time.Time{}, err
+	}
+	if o.cursorFile != "" {
+		seq, found, err := readWaitCursor(o.cursorFile)
+		if err != nil {
+			return 0, time.Time{}, err
+		}
+		if found {
+			clamped, err := clampWaitStart(ctx, cli, seq, "cursor")
+			return clamped, time.Time{}, err
+		}
+	}
+	lastSeq, err := currentLastSeq(ctx, cli)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	if o.corr != "" && o.sinceAgo > 0 {
+		return lastSeq - min(lastSeq, defaultWaitLookback), time.Now().Add(-o.sinceAgo), nil
+	}
+	return lastSeq, time.Time{}, nil
+}
+
+func isPermanent4xx(err error) bool {
+	var authErr *client.AuthError
+	if errors.As(err, &authErr) {
+		return true
+	}
+	var se *client.HTTPStatusError
+	if errors.As(err, &se) {
+		return se.Status >= 400 && se.Status < 500 && se.Status != 429
+	}
+	// client.doJSON formats non-auth HTTP failures as "<op> status <code>: <body>".
+	msg := err.Error()
+	if _, rest, ok := strings.Cut(msg, " status "); ok {
+		codeStr, _, _ := strings.Cut(rest, ":")
+		if code, convErr := strconv.Atoi(strings.TrimSpace(codeStr)); convErr == nil {
+			return code >= 400 && code < 500 && code != 429
+		}
+	}
+	return false
+}
+
+func sendWaitHeartbeat(ctx context.Context, cli *client.Client, q waitTarget, errOut io.Writer) bool {
+	env := &bus.Envelope{
+		Team:      q.AgentTeam,
+		WS:        q.WS,
+		From:      q.Agent,
+		Kind:      bus.KindEvent,
+		EventType: bus.EventTypeHeartbeat,
+		State:     bus.StateIdle,
+		Summary:   "wait idle heartbeat",
+	}
+	_, err := cli.PublishEvent(ctx, env)
+	if errors.Is(err, io.EOF) && ctx.Err() == nil {
+		// A keep-alive connection the server closed between heartbeats: a heartbeat is
+		// idempotent, so one retry on a fresh connection is safe.
+		_, err = cli.PublishEvent(ctx, env)
+	}
+	if err == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	_, _ = fmt.Fprintf(errOut, "warning: wait presence heartbeat failed: %v\n", err)
+	return !isPermanent4xx(err)
+}
+
+func waitPresenceLoop(ctx context.Context, cli *client.Client, q waitTarget, interval time.Duration, explicit bool) (func(), error) {
+	if interval < 0 {
+		return nil, fmt.Errorf("-presence-interval must be >= 0")
+	}
+	hasDirect := q.WS != "" && q.Agent != "" && q.AgentTeam != ""
+	if explicit && interval > 0 && !hasDirect {
+		return nil, fmt.Errorf("-presence-interval requires direct identity (-team/-agent-team with -ws and -agent)")
+	}
+	if !hasDirect || interval == 0 {
+		return func() {}, nil
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		stopped bool
+		timer   *time.Timer
+	)
+	var tick func()
+	tick = func() {
+		defer wg.Done()
+		if hbCtx.Err() != nil || !sendWaitHeartbeat(hbCtx, cli, q, os.Stderr) {
+			return
+		}
+		mu.Lock()
+		if !stopped && hbCtx.Err() == nil {
+			wg.Add(1)
+			timer = time.AfterFunc(interval, tick)
+		}
+		mu.Unlock()
+	}
+	wg.Add(1)
+	timer = time.AfterFunc(interval, tick)
+	return func() {
+		cancel()
+		mu.Lock()
+		stopped = true
+		if timer != nil && timer.Stop() {
+			wg.Done()
+		}
+		mu.Unlock()
+		wg.Wait()
+	}, nil
+}
+
+func saveWaitMatchCursor(path string, res waitResult) error {
+	if path == "" || len(res.Messages) == 0 || res.Messages[0].Seq == 0 {
+		return nil
+	}
+	return writeWaitCursor(path, res.Messages[0].Seq)
+}
+
 func cmdWait(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
+	agentTeam := fs.String("agent-team", "", "Team scoping direct mail (-ws + -agent; defaults to -team or whoami team)")
 	corr := fs.String("corr", "", "Optional corr_id (or reply_to.corr_id) to wait for")
-	since := fs.Uint64("since", 0, "Optional starting sequence (overrides -since-ago; 0 = start from seq 0)")
-	sinceAgo := fs.Duration("since-ago", 2*time.Minute, "When -corr is set and -since is omitted, check recent events within this window so fast replies are not missed (0 = future only)")
-	hasSince := false
+	since := fs.Uint64("since", 0, "Start strictly after this stream sequence. An explicit value wins over -cursor-file and -since-ago, and -since 0 replays from the start")
+	sinceAgo := fs.Duration("since-ago", 2*time.Minute, "When -corr is set and neither -since nor a readable -cursor-file sets the start, check recent events within this window so fast replies are not missed (0 = future only); the lookback also scans at most the last 200 stream events")
+	cursorFile := fs.String("cursor-file", "", "Persist the last matched stream seq here (written after every match, also with -since) and resume strictly after it. A readable file wins over -since-ago; an explicit -since wins over the file (single writer)")
+	presenceInterval := fs.Duration("presence-interval", runner.DefaultPresenceInterval, "Gen0 idle heartbeat interval during direct wait (team+ws+agent only; 0 disables)")
 	timeout := fs.Duration("timeout", 0, "Overall wait timeout (0 = wait until Ctrl+C; exits non-zero on timeout)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	var hasSince, hasPresence bool
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "since" {
-			hasSince = true
-		}
+		hasSince = hasSince || f.Name == "since"
+		hasPresence = hasPresence || f.Name == "presence-interval"
 	})
 	if len(fs.Args()) > 0 {
 		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
@@ -496,57 +1025,35 @@ func cmdWait(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	q, err := resolveInboxQuery(ctx, cli, opts, client.InboxQuery{})
+	q, err := resolveWaitQuery(ctx, cli, opts, waitTarget{AgentTeam: *agentTeam})
 	if err != nil {
 		return err
 	}
-	startSeq := *since
-	var minTS time.Time
-	if !hasSince {
-		lastSeq, err := currentLastSeq(ctx, cli)
-		if err != nil {
-			return err
-		}
-		if *corr != "" && *sinceAgo > 0 {
-			startSeq = lastSeq - min(lastSeq, defaultWaitLookback)
-			minTS = time.Now().Add(-*sinceAgo)
-		} else {
-			startSeq = lastSeq
-		}
+	startSeq, minTS, err := resolveWaitStart(ctx, cli, waitStartOpts{
+		hasSince: hasSince, since: *since, corr: *corr, sinceAgo: *sinceAgo, cursorFile: *cursorFile,
+	})
+	if err != nil {
+		return err
 	}
 	if *timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, *timeout)
 		defer cancel()
 	}
+	stopHB, err := waitPresenceLoop(ctx, cli, q, *presenceInterval, hasPresence)
+	if err != nil {
+		return err
+	}
+	defer stopHB()
 	res, err := waitViaSSESince(ctx, cli, q, *corr, startSeq, minTS)
 	if err != nil {
 		return err
 	}
-	return printJSON(res)
-}
-
-func cmdAck(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("ack", flag.ContinueOnError)
-	opts := bindCommonFlags(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := printJSON(res); err != nil {
 		return err
 	}
-	pos := fs.Args()
-	if len(pos) < 1 {
-		return fmt.Errorf("usage: nervebus ack [flags] <ack_token> [ack|nak|in_progress]")
-	}
-	action := "ack"
-	if len(pos) >= 2 {
-		action = pos[1]
-	}
-	cli, err := opts.newClient(15 * time.Second)
-	if err != nil {
-		return err
-	}
-	return printBridgeCall(ctx, func(c context.Context) (client.InboxAckResponse, error) {
-		return cli.Ack(c, pos[0], action)
-	})
+	// Persist only after the matched message was printed; timeout/no-match never touches the file.
+	return saveWaitMatchCursor(*cursorFile, res)
 }
 
 func parseRunFlags(args []string) (*commonOpts, runner.Config, error) {
@@ -556,7 +1063,6 @@ func parseRunFlags(args []string) (*commonOpts, runner.Config, error) {
 		MaxConcurrency:        runner.DefaultMaxConcurrency,
 		MaxRetries:            runner.DefaultMaxRetries,
 		DeterministicExitCode: runner.DefaultDeterministicExitCode,
-		PollWait:              runner.DefaultPollWait,
 		HTTPTimeout:           runner.DefaultHTTPTimeout,
 		RunTimeout:            runner.DefaultRunTimeout,
 		HeartbeatInterval:     runner.DefaultHeartbeatInterval,
@@ -564,15 +1070,13 @@ func parseRunFlags(args []string) (*commonOpts, runner.Config, error) {
 		DedupLimit:            runner.DefaultDedupLimit,
 	}
 	var wakeKinds, artTypes string
-	fs.StringVar(&cfg.Consumer, "consumer", "", "Dedicated team consumer (optional; defaults to runner-<hostname>)")
 	fs.StringVar(&wakeKinds, "wake-kinds", "artifact,request", "Comma-separated kinds to wake on (or 'all' for artifact,request,response)")
 	fs.StringVar(&artTypes, "artifact-types", "", "Optional comma-separated artifact_type allowlist")
 	fs.IntVar(&cfg.MaxConcurrency, "max-concurrency", cfg.MaxConcurrency, "Max concurrent child runs")
 	fs.IntVar(&cfg.MaxRunsPerMinute, "max-runs-per-min", 0, "Optional max child runs per minute (0 = unlimited)")
 	fs.IntVar(&cfg.MaxRetries, "max-retries", cfg.MaxRetries, "Max delivery attempts before ack+alert")
 	fs.IntVar(&cfg.DeterministicExitCode, "deterministic-exit", cfg.DeterministicExitCode, "Child exit code treated as permanent failure")
-	fs.DurationVar(&cfg.PollWait, "poll-wait", cfg.PollWait, "Long-poll wait duration per pull (max 30s)")
-	fs.DurationVar(&cfg.HTTPTimeout, "http-timeout", cfg.HTTPTimeout, "HTTP client timeout (must exceed -poll-wait)")
+	fs.DurationVar(&cfg.HTTPTimeout, "http-timeout", cfg.HTTPTimeout, "HTTP client timeout")
 	fs.DurationVar(&cfg.RunTimeout, "run-timeout", cfg.RunTimeout, "Per-invocation child command timeout")
 	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat", cfg.HeartbeatInterval, "Interval for +WPI in_progress heartbeats")
 	fs.StringVar(&cfg.DedupFile, "dedup-file", cfg.DedupFile, "Persistent completed-envelope dedup file")
@@ -606,7 +1110,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	cfg.Team, cfg.WS, cfg.Agent = opts.team, opts.ws, opts.agent
 
 	resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	info, autoConsumer, err := runner.ResolveIdentity(resolveCtx, cli, &cfg)
+	info, err := runner.ResolveIdentity(resolveCtx, cli, &cfg)
 	cancel()
 	if err != nil {
 		return err
@@ -615,13 +1119,17 @@ func cmdRun(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if cerr := dedup.Close(); cerr != nil {
+			fmt.Fprintf(os.Stderr, "runner: dedup close: %v\n", cerr)
+		}
+	}()
 	r, err := runner.New(cfg, dedup, os.Stderr)
 	if err != nil {
 		return err
 	}
 	r.LogJSON("runner_start", map[string]any{
-		"bridge": cfg.BridgeURL, "team": cfg.Team, "consumer": cfg.Consumer,
-		"consumer_auto": autoConsumer, "ws": cfg.WS, "default_ws": cfg.DefaultWS,
+		"bridge": cfg.BridgeURL, "team": cfg.Team, "ws": cfg.WS, "default_ws": cfg.DefaultWS,
 		"agent": cfg.Agent, "role": info.Role, "max_concurrency": cfg.MaxConcurrency,
 		"pass_token": !cfg.NoPassToken, "report_state": cfg.ReportState,
 	})

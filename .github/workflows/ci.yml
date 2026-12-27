@@ -21,12 +21,13 @@ jobs:
       - name: Install nats-server
         run: |
           mkdir -p bin
-          curl -fsSL "https://github.com/nats-io/nats-server/releases/download/${NATS_VERSION}/nats-server-${NATS_VERSION}-linux-amd64.tar.gz" \
-            | tar -xz --strip-components=1 -C bin "nats-server-${NATS_VERSION}-linux-amd64/nats-server"
+          curl -fsSL -o /tmp/nats.tgz "https://github.com/nats-io/nats-server/releases/download/${NATS_VERSION}/nats-server-${NATS_VERSION}-linux-amd64.tar.gz"
+          echo "f18e89a0646174fef4eae3ba9f6e8bec96f277657f089f1c2e6b51d3f37b9d85  /tmp/nats.tgz" | sha256sum -c -
+          tar -xz --strip-components=1 -C bin -f /tmp/nats.tgz "nats-server-${NATS_VERSION}-linux-amd64/nats-server"
           ./bin/nats-server --version
 
       - name: Install staticcheck
-        run: go install honnef.co/go/tools/cmd/staticcheck@latest
+        run: go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
 
       - name: Run Go checks and race tests
         run: |
