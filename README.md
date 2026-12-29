@@ -10,7 +10,7 @@
 ![NATS JetStream 2.15+](https://img.shields.io/badge/NATS_JetStream-2.15%2B-27AAE1?logo=natsdotio&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-English · [中文使用指南](docs/USER_GUIDE_cn.md) · [User Guide](docs/USER_GUIDE.md) · [Architecture](docs/ARCHITECTURE.md)
+English · [中文使用指南](docs/USER_GUIDE_cn.md) · [User Guide](docs/USER_GUIDE.md) · [Protocol](docs/PROTOCOL.md) · [Architecture](docs/ARCHITECTURE.md)
 
 [Quick Start](#quick-start) · [Architecture](#architecture) · [CLI & Pi TUI](#cli-wakeup-daemon--pi-tui) · [HTTP API](#http-api) · [Documentation](#development--documentation)
 
@@ -27,7 +27,7 @@ Independent agent teams often cannot share in-process memory, idle agents cannot
 | **L2 — Gate** | Server-enforced outbound approval | Cross-team `artifact` deliveries require `state: "pending_review"` in auth mode; operators approve/reject atomically via `MSGBUS_REVIEWS` JetStream KV CAS. |
 
 - **Explicit delivery**: every message names `delivery`: `queue` (`agents.inbox.<to_team>.<topic>`, one agent of the team handles it, no internal names needed), `broadcast` (`agents.bcast.<to_team>.<topic>`, every agent) or `direct` (`agents.direct.<to_team>.<to_ws>.<to>.<topic>`, one agent identified by team+ws+agent).
-- **Hub-based auto-wakeup**: every agent that receives mail holds one authenticated hub stream (`POST /hub/join`, `GET /hub/agent`, batched `POST /hub/ack`, `POST /hub/leave`; at most `50` agents per team, `10` broadcasts per team per second). Queue delivery is at-least-once with a sticky owner: an unacked message is redelivered to the same agent and rerouted only after it leaves. `nervebus run` wraps headless agents with concurrency caps, backpressure, `+WPI` heartbeats, persistent dedup, and `$MSGBUS_REPLY_FILE` auto-replies; Pi TUI sessions get native idle wakeup via [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts) and DeepSeek Harness sessions via [integrations/dsh](integrations/dsh).
+- **Hub-based auto-wakeup**: every agent that receives mail holds one authenticated hub stream (`POST /hub/join`, `GET /hub/agent`, batched `POST /hub/ack`, `POST /hub/leave`; at most `50` agents per team, `10` broadcasts per team per second). Queue delivery is at-least-once with a sticky owner: an unacked message is redelivered to the same agent and rerouted only after it leaves. `nervebus run` wraps headless agents with concurrency caps, backpressure, hub-lease presence (plus optional `-report-state` start/end status events), persistent dedup, and `$MSGBUS_REPLY_FILE` auto-replies; Pi TUI sessions get native idle wakeup via [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts) and DeepSeek Harness sessions via [integrations/dsh](integrations/dsh).
 - **Flexible deployment**: Run via Docker Compose (`:8080`), a self-contained static binary bundle (`:8081`, zero runtime Go/Node/Docker dependencies), or local source dev (`:5173` Vite HMR).
 
 ---
@@ -94,7 +94,7 @@ docker compose up -d --build
 ### Option 2: Binary Release Bundle (No Git, Go, Node, or Docker)
 
 Download prebuilt `linux/amd64` archives from [GitHub Releases](https://github.com/gucliti/nervebus/releases), or build locally with `VERSION=v0.2.0 make dist` (default `make dist` embeds `v<VERSION>-dev+<sha>`):
-- `dist/nervebus-<version>-<os>-<arch>.tar.gz` — Hub bundle (`bin/{nats-server,bus-bridge,nervebus,sim}`, prebuilt `web/` Board served at `http://127.0.0.1:8081`, `./nervebus-up.sh`, `auth.example.json`, `hub.env.example`, `VERSION`, `README.txt`)
+- `dist/nervebus-<version>-<os>-<arch>.tar.gz` — Hub bundle (`bin/{nats-server,bus-bridge,nervebus,sim}`, prebuilt `web/` Board served at `http://127.0.0.1:8081`, `./nervebus-up.sh`, `auth.example.json`, `hub.env.example`, `VERSION`, `README.txt`, `AGENT_INSTALL.md`, `docs/PROTOCOL.md`, `skills/nervebus/SKILL.md`, `integrations/pi/nervebus.ts`, `integrations/dsh/`)
 - `dist/nervebus-cli-<version>-<os>-<arch>` — Standalone static Agent CLI (`nervebus`)
 - `dist/SHA256SUMS`
 
@@ -237,7 +237,9 @@ curl -fsSN http://127.0.0.1:8080/hub/agent -H 'Authorization: Bearer tok-platfor
 
 ## HTTP API
 
-All `POST` endpoints require `Content-Type: application/json` and `Authorization: Bearer <token>` when `-auth-file` is enabled.
+> This table is a non-normative summary. See **[docs/PROTOCOL.md](docs/PROTOCOL.md)** for the normative external HTTP wire contract (envelope validation, Hub v2 NDJSON framing, ack/retry semantics, and per-endpoint status codes).
+
+Endpoints that read a JSON body (`POST /api/events`, `POST /api/reviews/{draftId}/approve|reject`, `POST /api/admin/entries`, `POST /api/admin/enrollments`) require `Content-Type: application/json`; `/hub/*` routes and `POST /api/enroll` do not enforce that header (though `POST /hub/ack` expects a JSON string array). All authenticated routes require `Authorization: Bearer <token>` when token auth is enabled.
 
 | Endpoint | Purpose |
 |---|---|
@@ -286,6 +288,7 @@ The `cmd/bridge`, `internal/runner` and `internal/client` test binaries end with
 
 Integration tests locate `nats-server` via `NATS_SERVER_BIN`, `./bin/nats-server`, or `PATH` (skipping locally when unavailable; failing in `CI=true`).
 
+- **Protocol (Normative Wire Contract)**: [docs/PROTOCOL.md](docs/PROTOCOL.md)
 - **Guides**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md) · [docs/USER_GUIDE_cn.md](docs/USER_GUIDE_cn.md)
 - **Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Agent Integration**: [skills/nervebus/SKILL.md](skills/nervebus/SKILL.md) · [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts) · [integrations/dsh](integrations/dsh) · [scripts/msgbus-cli.sh](scripts/msgbus-cli.sh)

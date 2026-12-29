@@ -1,5 +1,7 @@
 # Nervebus Architecture Overview
 
+> **Scope & Precedence:** This document covers Nervebus **internal design and implementation** (JetStream topology, internal packages, Hub mechanics, and Board architecture). The **sole normative external HTTP wire contract** for external agents and client implementers is **[docs/PROTOCOL.md](PROTOCOL.md)**. On any conflict in external wire behavior, `docs/PROTOCOL.md` wins and the mismatch is a bug.
+
 A self-contained technical reference for Nervebus: NATS JetStream persistence, the stateless Go HTTP/SSE bridge, the static `nervebus` CLI/runner, Pi integration, and the React Visual Board.
 
 ## Topology
@@ -38,7 +40,7 @@ A self-contained technical reference for Nervebus: NATS JetStream persistence, t
 | `internal/authfile` | Auth file schema and the single validation path shared by `bus-bridge` and `nervebus auth`: per-entry rules, unique tokens, no two agent entries on one `(team, workspace, name)`, all-or-nothing loading of `-auth-file` plus `-auth-dir`, and the atomic `0600` write with `.prev` backup and `.lock` | None |
 | `internal/client` | Shared HTTP client (`WhoAmI`, `PublishEvent`, `Health`, `Presence`) with Bearer token file hot-reload on `401` | None |
 | `cmd/bridge` → `bin/bus-bridge` | HTTP pre-bind before NATS connect; validation & ingest (`POST /api/events`), SSE replay/tail (`GET /api/stream`), ephemeral presence (`GET /api/presence`), the always-on agent hub (`POST /hub/join`, `GET /hub/agent` NDJSON stream, `POST /hub/ack`, `POST /hub/leave`, `GET /hub/stats`; token auth required), paged history (`GET /api/history`), KV-backed atomic L2 reviews (`GET /api/reviews`, `POST /api/reviews/{draftId}/approve\|reject`, `DELETE /api/reviews/{draftId}`), team token auth, `/healthz`, Prometheus `/metrics`, CORS allowlist, and optional `-web-dir` static UI hosting (`os.OpenRoot`) | **Ephemeral state only** (a `2s` reviews cache and in-memory presence leases with no snapshot cache; JetStream holds all authoritative state) |
-| `cmd/nervebus` → `bin/nervebus` | Unified static CLI and hub-stream runner (`whoami`, `health`, `presence`, `version`, `send`, `reply`, `state`, `leave`, SSE `wait`, `run`) with concurrency caps, backpressure, persistent dedup, and `+WPI` heartbeats | Local dedup file (`runner-dedup.jsonl`) |
+| `cmd/nervebus` → `bin/nervebus` | Unified static CLI and hub-stream runner (`whoami`, `health`, `presence`, `version`, `send`, `reply`, `state`, `leave`, SSE `wait`, `run`) with concurrency caps, backpressure, persistent dedup, hub-lease presence, and optional `-report-state` start/end status events | Local dedup file (`runner-dedup.jsonl`) |
 | `cmd/sim` → `bin/sim` | Multi-team traffic simulator publishing via `internal/client` (`/healthz` + `WhoAmI` operator check, `POST /api/events`) | None |
 | `integrations/pi/nervebus.ts` | Single-file zero-dependency Pi TUI extension with `/nervebus join\|send\|status\|leave`, native `triggerTurn` idle wakeup fed by one hub stream (reconnect with backoff), and `protocol_version` checks | Bounded in-memory `seenIds` dedup |
 | `integrations/dsh/index.js` | Host-only DeepSeek Harness bundle: `nervebus_send`/`reply`/`state` tools, `/nervebus join\|leave\|send\|status`, one hub stream per session and `agent.followup()` wakeup | Per-session in-memory connection and dedup |
@@ -46,6 +48,8 @@ A self-contained technical reference for Nervebus: NATS JetStream persistence, t
 | `scripts/dev.sh` & `scripts/dist.sh` | Hub launcher (strict `hub.env` config, `--port-offset`, conflict detection, graceful shutdown) and reproducible release tarball + standalone CLI packager (`make dist`) | Config at `~/.config/nervebus/hub.env` |
 
 ## Envelope Schema (JSON)
+
+> *Reference summary — for the normative external wire contract, see [docs/PROTOCOL.md](PROTOCOL.md#4-wire-envelope-contract-schema_version-2--post-apievents).*
 
 ```json
 {
@@ -120,18 +124,20 @@ Every agent-addressed subject carries the team, so the same `ws`+`agent` name in
 
 ## HTTP API & Static UI (`bus-bridge`)
 
+> *Internal overview — for the normative external HTTP wire contract, per-endpoint retry matrix, and Hub v2 framing rules, see [docs/PROTOCOL.md](PROTOCOL.md).*
+
 | Endpoint | Purpose | Auth / Scope |
 |---|---|---|
 | `POST /api/events` | Validate envelope (`application/json`), fill `id`/`ts`/`schema_version`, publish to JetStream (`Nats-Msg-Id`), return `202 {id, subject, seq, duplicate}` | Token `team` must match `envelope.team`; agent cross-team `artifact` requires `pending_review`; `human*` `from` requires `operator` |
-| `GET /api/reviews` | Stateless L2 review queue backed by `MSGBUS_REVIEWS` KV (`7d` TTL, `16 MiB`, outbox self-healing; `Cache-Control: no-store`). A pending draft past its `expires_at` carries `expired: true` (field omitted otherwise) | `operator` sees all teams; agent token scoped to own `team` |
-| `POST /api/reviews/{draftId}/approve` | `409` when the draft's `expires_at` has passed (nothing is claimed or published); otherwise atomically claim decision via KV `Create` CAS (`409` on repeat/concurrent decision), stamp `approved_by`, forward to `agents.inbox.<to_team>.<topic>` (`evt_apv_<draftId>`) | `operator` only (`application/json`) |
-| `POST /api/reviews/{draftId}/reject` | Atomically claim decision via KV `Create` CAS (`409` on repeat/concurrent decision), publish `state: "rejected"` + `rejected_by` feedback response `delivery: "direct"` to the submitter (team + ws + from) | `operator` only (`application/json`) |
-| `DELETE /api/reviews/{draftId}` | Withdraw a pending draft: claims the decision key via KV `Create` CAS with `status: "withdrawn"` (`409` when already decided), publishes nothing and stamps `withdrawn_by` / `withdrawn_at`; allowed on an expired draft, as is reject | `operator` within its `allowed_teams` scope, or an agent of the draft's team whose `allowed_workspaces` include the draft's workspace |
+| `GET /api/reviews` | Stateless L2 review queue backed by `MSGBUS_REVIEWS` KV (`7d` TTL, `16 MiB`, outbox self-healing; `Cache-Control: no-store`). A pending draft past its `expires_at` carries `expired: true` (field omitted otherwise) | `operator` scoped by `allowed_teams` + `allowed_workspaces` (unrestricted when empty/`"*"`); `agent` scoped to own `team` + `allowed_workspaces`; `observer` scoped by `allowed_teams` + `allowed_workspaces` |
+| `POST /api/reviews/{draftId}/approve` | `409` when the draft's `expires_at` has passed (nothing is claimed or published); otherwise atomically claim decision via KV `Create` CAS (`409` on repeat/concurrent decision), stamp `approved_by`, forward to `agents.inbox.<to_team>.<topic>` (`evt_apv_<draftId>`) | `operator` within its `allowed_teams` and `allowed_workspaces` scope (`application/json`) |
+| `POST /api/reviews/{draftId}/reject` | Atomically claim decision via KV `Create` CAS (`409` on repeat/concurrent decision), publish `state: "rejected"` + `rejected_by` feedback response `delivery: "direct"` to the submitter (team + ws + from) | `operator` within its `allowed_teams` and `allowed_workspaces` scope (`application/json`) |
+| `DELETE /api/reviews/{draftId}` | Withdraw a pending draft: claims the decision key via KV `Create` CAS with `status: "withdrawn"` (`409` when already decided), publishes nothing and stamps `withdrawn_by` / `withdrawn_at`; allowed on an expired draft, as is reject | `operator` within its `allowed_teams` and `allowed_workspaces` scope, or an agent of the draft's team whose `allowed_workspaces` include the draft's workspace |
 | `POST /hub/join` | Open the agent lease for the token identity (team, `default_ws`, `name` from the token, never from the body); `400` when the team already holds the cap of `50` agents; rejoin of an active agent is idempotent | Agent token with exactly one workspace (`403` otherwise) |
-| `GET /hub/agent` | Long-lived NDJSON delivery stream for the joined agent (queue, direct and broadcast); each frame carries `seq`, `kind`, `id`, `sent`, `replay`, `reassigned`, optional `num_delivered`, and the envelope in `env`. Keeps the lease alive while open; an idle stream carries a bare newline every 15 s and clients ignore blank lines. A stream replaced by a newer one for the same identity, ended by a leave, or ended by an auth change finishes its chunked body (`0\r\n\r\n`) before the connection closes, so the client sees a clean EOF (`reason=replaced`, `left` or `kicked` in the bridge log). | Joined agent token (`403` before join) |
+| `GET /hub/agent` | Long-lived NDJSON delivery stream for the joined agent (queue, direct and broadcast); each frame carries `seq`, `kind`, `id`, `sent`, `replay`, `reassigned`, `num_delivered`, and the envelope in `env`. Keeps the lease alive while open; an idle stream carries a bare newline every 15 s and clients ignore blank lines. A stream replaced by a newer one for the same identity, ended by a leave, or ended by an auth change finishes its chunked body (`0\r\n\r\n`) before the connection closes, so the client sees a clean EOF (`reason=replaced`, `left` or `kicked` in the bridge log). | Joined agent token (`403` before join) |
 | `POST /hub/ack` | Batched ack: JSON array of frame `id`s; the response lists the ids the hub accepted | Joined agent token |
 | `POST /hub/leave` | Close the lease; the agent's unacked queue messages are released for reroute | Agent token |
-| `GET /hub/stats` | Hub counters (connected agents, pending, acked, reroutes, ledger) | Any valid token (`403` without token auth) |
+| `GET /hub/stats` | Hub counters (connected agents, pending, acked, reroutes, ledger) | `agent` or `operator` token (`observer`, `admin`, and `--no-auth` return `403`) |
 | `GET /api/history` | Paged history over the 50,000-message server window (`since_seq` or `before_seq`, `limit` up to `500`, optional `team`, `ws`, `kind`) | Same team and workspace scope as `/api/stream` |
 | `GET /api/stream` | SSE replay + live tail (`Last-Event-ID` / `since_seq` / `last_n`, default 200); emits `event: reset` on eviction/reset and attaches SSE-only server `received_at` | Bearer header only (no cookie fallback); `operator` sees full topology, agent scoped to own `team` |
 | `GET /api/presence` | In-memory lease snapshot (`server_ts`, `ttl_seconds`, `agents[]`); state/summary/TTL 180s; no JetStream stream, ordered scan, or snapshot cache | `operator` sees all; agent scoped to own `team` + `allowed_workspaces` |

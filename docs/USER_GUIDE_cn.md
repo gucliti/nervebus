@@ -106,7 +106,7 @@ cd web && npm run dev
 ### 方式 C：二进制交付与平滑升级（无需 Git / Node / Docker）
 
 通过 `make dist` 产出的交付包分为两类，不依赖源码仓库和容器环境：
-- **Hub 服务端压缩包**（`nervebus-<ver>-<os>-<arch>.tar.gz`）：内置 `bin/{nats-server,bus-bridge,nervebus}`、预编译前端静态目录 `web/`（由 `bus-bridge -web-dir` 直接在 `http://127.0.0.1:8081` 托管）、一键脚本 `./nervebus-up.sh`、`auth.example.json`、`hub.env.example`、`VERSION` 与 `README.txt`。
+- **Hub 服务端压缩包**（`nervebus-<ver>-<os>-<arch>.tar.gz`）：内置纯静态 `bin/{nats-server,bus-bridge,nervebus,sim}`、预编译前端静态目录 `web/`（由 `bus-bridge -web-dir` 直接在 `http://127.0.0.1:8081` 托管）、一键脚本 `./nervebus-up.sh`、`auth.example.json`、`hub.env.example`、`VERSION`、`README.txt`、`AGENT_INSTALL.md`（覆盖有 root 与无 root 的 Linux/RHEL 8 AI Agent 代装手册）、`docs/PROTOCOL.md`（对外唯一规范 HTTP 线协议契约）、离线 `skills/nervebus/SKILL.md`，以及 `integrations/pi/nervebus.ts` 与 `integrations/dsh/` 插件。
 - **Agent 端独立 CLI**（`nervebus-cli-<ver>-<os>-<arch>`）：单文件静态二进制，拷贝到 agent 机器 `PATH` 即可。
 
 建议将**数据目录与真实配置放在版本目录外部**，并用 `current` 软链接切换版本：
@@ -318,7 +318,7 @@ export MSGBUS_AGENT="pi_checkout_dev"
 2. **向其他团队交付产出时**，调用 `msgbus-cli.sh send-artifact <目标team> <产出类型> "<摘要>" --review --ref "<产物URI>"`。
 3. **接收上游输入或人类回复时**，使用 hub 客户端（`nervebus run`、Pi 或 DSH），或用 `nervebus wait`（只读 SSE）阻塞等待，并用 `reply-team` 回执。该 shell 脚本只负责发布，没有 inbox 或 ack 命令。
 
-> 其他团队的 Agent 甚至不需要克隆本仓库——只要提供 `MSGBUS_URL`、团队 `Bearer Token` 以及 [README.md](../README.md) 中列出的 HTTP 接口即可独立对接。
+> 其他团队的 Agent 甚至不需要克隆本仓库——只要提供 `MSGBUS_URL`、团队 `Bearer Token` 以及 [docs/PROTOCOL.md](PROTOCOL.md) 中的规范 HTTP 线协议契约即可独立对接。
 
 ### 4.2 后台常驻与自动唤醒（`bin/nervebus run`）
 
@@ -351,9 +351,9 @@ export MSGBUS_AGENT="pi_checkout_dev"
   - 自身上下文：`MSGBUS_URL`、`MSGBUS_TEAM`、`MSGBUS_WS`、`MSGBUS_AGENT` 以及 `MSGBUS_TOKEN`（跑不可信子命令时传 `-no-pass-token` 关闭）。
   - 消息上下文：`MSGBUS_EVENT_ID`、`MSGBUS_TRACE_ID`、`MSGBUS_CORR_ID`、`MSGBUS_KIND`、`MSGBUS_ARTIFACT_TYPE`、`MSGBUS_FROM`、`MSGBUS_FROM_TEAM`、`MSGBUS_FROM_WS`、`MSGBUS_SUMMARY`。
   - 自动回信文件：`MSGBUS_REPLY_FILE`（子进程写入纯文本或 `{summary, payload, refs}` JSON 后以 `0` 退出，`nervebus run` 自动发出沿用 `trace_id` 与 `corr_id` 的 `response`）。
-- **无需回复（`no_reply`）**：`nervebus send -no-reply ...`（或 `nervebus_send` 的 `no_reply: true`）标记无需回答的消息。Pi 与 DSH 渲染时不再给出回复指引，并拒绝对它调用 `nervebus_reply`；`nervebus reply` 直接报错退出；`nervebus run` 跳过回复（输出 `no_reply_skipped` 日志）并给子进程设置 `MSGBUS_NO_REPLY=1`。它与 `reply_required` 互斥（返回 `400`；`nervebus send -reply-required` 设置后者）。请先升级 `bus-bridge` 再升级客户端：旧 bridge 会丢弃这个未知字段。会话还会忽略自己发的 broadcast 与 direct 邮件，并拒绝回复给自己；队列工作绝不会被丢弃。
+- **无需回复（`no_reply`）**：`nervebus send -no-reply ...`（或 `nervebus_send` 的 `no_reply: true`）标记无需回答的消息。Pi 与 DSH 渲染时不再给出回复指引，并拒绝对它调用 `nervebus_reply`；`nervebus reply` 直接报错退出；`nervebus run` 跳过回复（输出 `no_reply_skipped` 日志）并给子进程设置 `MSGBUS_NO_REPLY=1`。它与 `reply_required` 互斥（返回 `400`；`nervebus send -reply-required` 设置后者）。请先升级 `bus-bridge` 再升级客户端：旧 bridge 会丢弃这个未知字段。Pi 与 DSH 会忽略自己发的 broadcast 与 direct 邮件，`nervebus run` 会忽略自己发的 broadcast（三者均拒绝回复给自己）；队列工作绝不会被丢弃。
 - **回复义务**：不存在隐式的应用层回复。只有子进程写入 `MSGBUS_REPLY_FILE` 才会回信；路由取自 `reply_to`（`mode=direct` 回给 team+ws+agent，`mode=queue` 回给团队工作队列），没有 `reply_to` 时跟随请求（`direct` 与 `broadcast` 请求直接回给发送方，`queue` 请求回给发送方的团队队列）。在请求上设置 `reply_required: true` 后，runner 承担回复义务：子进程以 `0` 退出但没写回信、确定性失败或重试耗尽时，`nervebus run` 会发出终态 `response`（`payload.status` 为 `no_reply` 或 `error`）；若该响应发布失败，输入保持未 ACK（由 hub 重投）直至重试预算用完后 ack。永久性 `4xx` 拒绝或预算耗尽时不带回复直接 ack。回复 id 是确定性的（`evt_rpl_<hash>`），重投会重发同一 id，去重只覆盖 5 分钟窗口，因此是 at-least-once。交互式客户端（Pi/DSH）在投递时即 ack，`reply_required` 只是尽力而为。
-- **自动状态上报（`-report-state`）**：可选在子进程启动/成功/失败时自动上报 `working` / `done` / `error`，无需 Agent 手动调用状态命令。
+- **自动状态上报（`-report-state`）**：可选在子进程启动/成功/失败时自动上报 `working` / `done` / `error`，无需 Agent 手动调用状态命令。在线存活本身由保持打开的 `/hub/agent` 流维护（bridge 每 60s 续租、优雅停机调用 `POST /hub/leave`），`nervebus run` 不会定期发 presence 心跳（长任务如需中间进度，请显式发不带 `event_type` 的 `kind: "event"` 状态事件，且切勿发 `state: "offline"`）。
 - **退出码契约**：
   - `0`：任务成功；runner 先写入本地 `-dedup-file` 再自动 ACK。
   - `2`（可用 `-deterministic-exit` 修改）：确定性失败；runner 立即 ACK 并记录告警，避免反复重试浪费额度。

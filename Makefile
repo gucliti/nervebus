@@ -146,7 +146,7 @@ hygiene: ## Scan HEAD filenames + pending added lines for secret shapes, interna
 	echo "==> hygiene: filenames"; \
 	PENDING_NEW=$$(git -C "$$REPO" diff --name-only --diff-filter=A HEAD; git -C "$$REPO" ls-files --others --exclude-standard); \
 	HEAD_NEW=$$(git -C "$$REPO" diff-tree --root --no-commit-id --name-only --diff-filter=A -r HEAD); \
-	BAD_MD=$$(printf '%s\n' "$$PENDING_NEW" "$$HEAD_NEW" | grep -E '[.]md$$' | grep -vE '(^|/)README[.]md$$' || true); \
+	BAD_MD=$$(printf '%s\n' "$$PENDING_NEW" "$$HEAD_NEW" | grep -E '[.]md$$' | grep -vE '(^|/)README[.]md$$|^docs/PROTOCOL[.]md$$' || true); \
 	if [ -n "$$BAD_MD" ]; then echo "hygiene: unintended new markdown: $$BAD_MD"; exit 1; fi; \
 	CHANGED=$$(git -C "$$REPO" diff --name-only HEAD; git -C "$$REPO" diff-tree --root --no-commit-id --name-only -r HEAD; printf '%s\n' "$$PENDING_NEW"); \
 	BAD_NAME=$$(printf '%s\n' "$$CHANGED" | grep -E 'TECH[_]DEBT|CHANGE[L]OG|REVIEW-[0-9]{4}|PLAN[_]ONBOARDING|[.]adr/|[.]env$$|auth[.]json$$|[.](pem|key)$$' || true); \
