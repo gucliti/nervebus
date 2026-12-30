@@ -21,10 +21,13 @@ const (
 	authBucket = "MSGBUS_AUTH"
 	authKey    = "auth.entries"
 
-	// kvResyncInterval bounds how long a missed watcher update (or a dropped connection)
-	// can leave this replica on stale entries.
-	kvResyncInterval = 15 * time.Second
+	// kvResyncInterval is the backstop for an update the watcher missed without noticing.
+	// A watcher that closes is re-opened and followed at once by a full read, so a dropped
+	// connection does not wait for this interval.
+	kvResyncInterval = 120 * time.Second
 	authKVTimeout    = 5 * time.Second
+	// kvWatchBackoffMax caps the pause before re-opening a watcher that fails or closes at once.
+	kvWatchBackoffMax = 5 * time.Second
 )
 
 var (
@@ -258,8 +261,60 @@ func (k *kvAuth) resync(ctx context.Context, trigger string) {
 	k.apply(doc, rev, trigger)
 }
 
+// kvWatch follows the auth key with a watcher and re-opens it when it ends: a watcher that
+// closes is re-opened at once and followed by a full read (updates between the two were
+// missed), and one that fails or closes right after opening is retried with a growing pause.
+type kvWatch struct {
+	k       *kvAuth
+	w       jetstream.KeyWatcher
+	updates <-chan jetstream.KeyValueEntry
+	opened  time.Time
+	backoff time.Duration
+	retry   <-chan time.Time
+	reopen  bool // the last watcher ended: read the document once the next one is open
+}
+
+// pause schedules the next open attempt after a doubled pause (100ms up to kvWatchBackoffMax).
+func (kw *kvWatch) pause() {
+	kw.backoff = min(max(kw.backoff*2, 100*time.Millisecond), kvWatchBackoffMax)
+	kw.retry = time.After(kw.backoff)
+}
+
+// ensure opens the watcher unless one is open or a retry pause is pending.
+func (kw *kvWatch) ensure(ctx context.Context) {
+	if kw.w != nil || kw.retry != nil {
+		return
+	}
+	nw, err := kw.k.kv.Watch(ctx, authKey, jetstream.UpdatesOnly())
+	if err != nil {
+		kw.pause()
+		return
+	}
+	kw.w, kw.updates, kw.opened = nw, nw.Updates(), time.Now()
+	if kw.reopen {
+		kw.reopen = false
+		kw.k.resync(ctx, "watch")
+	}
+}
+
+// ended handles a closed update channel.
+func (kw *kvWatch) ended() {
+	kw.w, kw.updates, kw.reopen = nil, nil, true
+	if time.Since(kw.opened) < time.Second {
+		kw.pause() // closed right after opening: do not spin
+	} else {
+		kw.backoff = 0
+	}
+}
+
+func (kw *kvWatch) stop() {
+	if kw.w != nil {
+		_ = kw.w.Stop()
+	}
+}
+
 // Run follows the KV until ctx ends: a watcher gives prompt updates, a periodic full read
-// repairs anything the watcher missed across a reconnect, and SIGHUP forces a full read
+// repairs anything the watcher missed without noticing, and SIGHUP forces a full read
 // (so a reload signal never kills the process, as the Go default would).
 func (k *kvAuth) Run(ctx context.Context, resync time.Duration) <-chan struct{} {
 	done := make(chan struct{})
@@ -270,28 +325,22 @@ func (k *kvAuth) Run(ctx context.Context, resync time.Duration) <-chan struct{} 
 		defer signal.Stop(hup)
 		tick := time.NewTicker(resync)
 		defer tick.Stop()
-		var updates <-chan jetstream.KeyValueEntry
-		var w jetstream.KeyWatcher
-		defer func() {
-			if w != nil {
-				_ = w.Stop()
-			}
-		}()
+		kw := &kvWatch{k: k}
+		defer kw.stop()
 		for {
-			if w == nil {
-				if nw, err := k.kv.Watch(ctx, authKey, jetstream.UpdatesOnly()); err == nil {
-					w, updates = nw, nw.Updates()
-				}
-			}
+			kw.ensure(ctx)
 			select {
 			case <-ctx.Done():
 				return
-			case e, ok := <-updates:
+			case e, ok := <-kw.updates:
 				if !ok {
-					w, updates = nil, nil
+					kw.ended()
 				} else if e != nil {
+					kw.backoff = 0
 					k.resync(ctx, "watch")
 				}
+			case <-kw.retry:
+				kw.retry = nil
 			case <-hup:
 				k.resync(ctx, "sighup")
 			case <-tick.C:

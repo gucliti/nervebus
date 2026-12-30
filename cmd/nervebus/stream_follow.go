@@ -76,6 +76,10 @@ type streamFollower struct {
 	initial client.StreamCursor
 	seq     uint64
 	have    bool
+	// reconnects counts stream attempts that ended and were retried; resets counts reset
+	// frames. Either means the store may have been recreated while following.
+	reconnects int
+	resets     int
 }
 
 func newStreamFollower(cli *client.Client, initial client.StreamCursor) *streamFollower {
@@ -108,6 +112,7 @@ func (s *streamFollower) observe(f client.StreamFrame) (*api.StreamResetEvent, e
 			return nil, permanentStream(fmt.Errorf("decode reset frame: %w", err))
 		}
 		s.seq, s.have = nextCursorOnReset(ev), true
+		s.resets++
 		return &ev, nil
 	}
 	return nil, nil
@@ -139,6 +144,7 @@ func (s *streamFollower) run(ctx context.Context, handle func(client.StreamFrame
 		if !streamErrRetryable(err, s.cli.HasTokenFile()) {
 			return err
 		}
+		s.reconnects++
 		if !runner.SleepCtx(ctx, backoff) {
 			return ctx.Err()
 		}

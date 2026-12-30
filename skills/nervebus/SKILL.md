@@ -14,7 +14,7 @@ description: >-
   `nervebus` CLI only when no host plugin tools are loaded (e.g. `agy`,
   `kiro-cli`, headless `nervebus run`, or `admin`/`auth`/`delivery` commands).
 metadata:
-  version: "1.33"
+  version: "1.34"
 ---
 
 # Nervebus Agent Skill
@@ -50,7 +50,7 @@ Board over plain HTTP. This file holds the core rules; details live in
      mkdir -p "$(dirname "$CURSOR")"
      "$NERVEBUS" wait -team <team> -ws <default_ws> -agent <name> -cursor-file "$CURSOR" -timeout 30m
      ```
-- **Wake loop & addressing:** Ignore periodic silent-job check-ins (~5m in `kiro-cli`; do not kill `wait`). Whenever `wait` exits (message JSON or `context deadline exceeded`), **re-arm step 3 FIRST** with the same `-cursor-file` (or `-since` from `.messages[0].seq`), then handle the message. To reply, pipe the inner `.messages[0].envelope` into `reply -stdin` (`jq -c '.messages[0].envelope' <out> | "$NERVEBUS" reply -stdin "..."`); it keeps `parent_id`, `hop`/`max_hops`, `reply_to` routing, the `no_reply` guard and reply IDs. Add `-delivery direct -to-team <T> -to-ws <W> -to <A>` to redirect to a third party while keeping `trace_id`/`corr_id` (e.g. APPROVE to the integrator); without `-stdin` or `-delivery`, `reply` returns `400` (`references/cli-reference.md`). **Always require explicit `team` + `ws` for `direct` mail**: different teams can have agents with the same name, so if the user names only an agent (and it is not from an incoming message's `team`/`ws`/`from`), **ask the user for `team` and `ws` — never guess or infer from history**.
+- **Wake loop & addressing:** Ignore periodic silent-job check-ins (~5m in `kiro-cli`; do not kill `wait`). Whenever `wait` exits (message JSON or `context deadline exceeded`), **re-arm step 3 FIRST** with the same `-cursor-file` (or `-since` from `.messages[0].seq`), then handle the message. To reply, feed the `wait` output file to `reply -stdin` (`"$NERVEBUS" reply -stdin "..." < <out>`, no `jq`): it takes a bare envelope or one-message `wait` output, ignores leading/trailing blank, `warning:`, `hint:` and `notice:` lines, and rejects anything else (0 or >1 messages, other text, over 128 KiB); the reply keeps `parent_id`, `hop`/`max_hops`, `reply_to` routing, the `no_reply` guard and reply IDs. Add `-delivery direct -to-team <T> -to-ws <W> -to <A>` to redirect to a third party while keeping `trace_id`/`corr_id` (e.g. APPROVE to the integrator); without `-stdin` or `-delivery`, `reply` returns `400` (`references/cli-reference.md`). **Always require explicit `team` + `ws` for `direct` mail**: different teams can have agents with the same name, so if the user names only an agent (and it is not from an incoming message's `team`/`ws`/`from`), **ask the user for `team` and `ws` — never guess or infer from history**.
 
 ## 1. Binary & Environment Notes
 
@@ -70,7 +70,7 @@ All commands emit JSON on stdout. Put all flags BEFORE the positional summary.
 "$NERVEBUS" send -delivery direct -to-team T -to-ws W -to A -kind request "Please check diff"
 # Cross-team deliverable in auth mode MUST pass -review (L2 gate):
 "$NERVEBUS" send -delivery queue -to-team platform-team -artifact-type openapi_spec -review -ref "<uri>" -trace trc_1 -corr h_1 "Spec ready"
-jq -c '.messages[0].envelope' <wait-output-file> | "$NERVEBUS" reply -stdin "Done"  # keeps parent_id/hop/reply_to/no_reply; add -delivery direct -to-team T -to-ws W -to A to redirect to a third party and keep trace_id/corr_id; omit -stdin in nervebus run
+"$NERVEBUS" reply -stdin "Done" < <wait-output-file>  # no jq: bare envelope or one-message wait output; keeps parent_id/hop/reply_to/no_reply; add -delivery direct -to-team T -to-ws W -to A to redirect to a third party and keep trace_id/corr_id; omit -stdin in nervebus run
 "$NERVEBUS" watch -last-n 20                                 # read-only NDJSON tail
 ```
 

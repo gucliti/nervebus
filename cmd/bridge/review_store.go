@@ -309,6 +309,7 @@ func (s *Server) trackOutboxRetry(draftID, status string, ev bus.Envelope) {
 		s.reviews.outboxRetry = make(map[string]outboxEntry)
 	}
 	s.reviews.outboxRetry[draftID] = outboxEntry{status: status, event: ev}
+	poke(s.reviews.outboxWake)
 }
 
 // outboxClaimStillPending re-checks the live KV decision record before publishing: the
@@ -460,15 +461,31 @@ func (s *Server) startOutboxRetryLoop(ctx context.Context, interval time.Duratio
 	if ctx == nil || interval <= 0 {
 		return
 	}
+	wake := make(chan struct{}, 1)
+	s.reviews.reconcileMu.Lock()
+	s.reviews.outboxWake = wake
+	if len(s.reviews.outboxRetry) > 0 {
+		wake <- struct{}{} // entries tracked before the loop started
+	}
+	s.reviews.reconcileMu.Unlock()
 	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		// The timer exists only while a retry is pending: an idle bridge has no ticker.
+		var retry idleTimer
+		defer retry.disarm()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
+			case <-wake:
+			case now := <-retry.C:
+				retry.fired()
 				s.reconcileDueRetries(ctx, now)
+			}
+			s.reviews.reconcileMu.Lock()
+			pending := len(s.reviews.outboxRetry) > 0
+			s.reviews.reconcileMu.Unlock()
+			if pending {
+				retry.arm(interval)
 			}
 		}
 	}()

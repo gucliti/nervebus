@@ -115,7 +115,7 @@ EOF
 # /healthz stream_epoch is the AGENTS_STREAM creation time (RFC3339Nano), stable across bridge restarts on the same store and changed on delete+recreate.
 # The cursor stores "<epoch> <seq>" and still reads a legacy "<seq>". A changed epoch or a saved seq above last_seq is a store reset: warn on stderr and replay from 0, then write the new epoch+seq after a match; a reset stream that grew past an old seq without an epoch change cannot be detected. Explicit -since > last_seq still clamps to last_seq with a warning. Cursor files are keyed by <team>-<ws>-<name>, not bridge URL (mid-stream reset still uses FirstSeq-1).
 # Presence: -presence-interval defaults to 60s when direct team+ws+agent is resolved (0 disables). The first heartbeat is sent immediately at startup, then every interval. Sends idle heartbeats only, never join/leave (gen0 by default; after `rejoin` repeat `-presence-gen <seq>` on every `wait` re-arm; `wait -rejoin` auto-rejoins at most once per invocation on a released/stale 400 and retries with its seq, requires direct identity, conflicts with non-zero -presence-gen); a 400 for a released or stale lease otherwise stops the loop with a rejoin hint;
-# may bootstrap a generation-less presence/team-cap slot and cannot renew a hub-held lease (hub leases always carry a generation >= 1; the 400 is permanent). Stops on wake/timeout/SIGINT or permanent 4xx. A reset mid-wait can replay one already-handled message on the next start (self-healing; dedupe by id).
+# may bootstrap a generation-less presence/team-cap slot and cannot renew a hub-held lease (hub leases always carry a generation >= 1; the 400 is permanent). Stops on wake/timeout/SIGINT or permanent 4xx. A reset that happens mid-wait (a reconnect, a reset frame, or a match at or below the start seq) makes `wait` re-read `stream_epoch` from `/healthz` before it writes the cursor, so the next start resumes without a replay; if that read fails the startup epoch is kept and one already-handled message may replay (dedupe by envelope id).
 "$NERVEBUS" wait -team coordinator -since 12 -timeout 30m # omit -corr to wake on ANY inbound request/artifact/response
 "$NERVEBUS" wait -team frontend-squad -ws web_ui -agent my_fe_agent -since 12 -timeout 30m  # queue + broadcast + direct in one listener
 "$NERVEBUS" wait -agent-team frontend-squad -ws web_ui -agent my_fe_agent -since 12 -timeout 30m  # direct only (no whoami team needed)
@@ -128,7 +128,7 @@ mkdir -p "$(dirname "$CURSOR")"
 "$NERVEBUS" wait -team coordinator -corr corr_1 -cursor-file "$CURSOR" -timeout 30m  # persist/resume after last matched seq (one writer per file; written only after a matched message is printed, timeout/no-match leaves it unchanged)
 # The wait cursor is a CLI-local file, not bridge state. It lives on the agent host; in remote/cloud deployments put it on a persistent volume (not /tmp). It resumes the SSE cursor, so mail that arrived while the listener was down is replayed from the stream (within retention).
 
-# Reply (reads target/trace/corr from flags, MSGBUS_* env, or -stdin envelope JSON)
+# Reply (reads target/trace/corr from flags, MSGBUS_* env, or -stdin: a bare envelope or one-message wait output)
 # Default route: reply_to.mode if the request had reply_to, else the request's delivery back to
 # the sender (direct -> the sender agent, queue -> the sender's team queue, broadcast -> direct to
 # the sender agent, or the sender's team queue when ws/agent are unknown; a broadcast is never echoed).
@@ -137,6 +137,13 @@ mkdir -p "$(dirname "$CURSOR")"
 # Pass them only to override the route on purpose, as here (answer the team queue):
 "$NERVEBUS" reply -delivery queue -to-team frontend-squad -corr corr_1 -trace trc_1 "Implemented on feat/orders-v2"
 echo "$ENVELOPE_JSON" | "$NERVEBUS" reply -stdin "Done, see branch feat/orders-v2"
+# -stdin also takes a captured wait output file as is (no jq):
+"$NERVEBUS" reply -stdin "Done, see branch feat/orders-v2" < <wait-output-file>
+# It accepts a bare envelope or wait output with exactly one message, and ignores leading/trailing blank
+# lines and lines starting with "warning: ", "hint: " or "notice: " (LF or CRLF), which a host that merges
+# stderr into stdout writes around the JSON. It fails closed (no reply is sent) on any other text, truncated
+# or concatenated JSON, zero or more than one message (pick one with jq -c '.messages[N].envelope') and input
+# over 128 KiB.
 # -stdin combines with -delivery direct -to-team T -to-ws W -to A: the reply goes to that third party
 # while trace_id/corr_id (and parent_id/hop/reply_to/no_reply) from the original envelope are kept.
 echo "$ENVELOPE_JSON" | "$NERVEBUS" reply -stdin -delivery direct -to-team T -to-ws W -to A "STATUS: APPROVE - ok"

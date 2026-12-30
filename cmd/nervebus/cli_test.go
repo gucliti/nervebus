@@ -119,8 +119,8 @@ func TestLoadReplyOrigin(t *testing.T) {
 	}
 
 	// Oversized -stdin reports explicit limit error instead of truncated JSON syntax error.
-	oversized := `{"summary":"` + strings.Repeat("x", 64*1024+16) + `"}`
-	if _, err := loadReplyOrigin(replyFlags{readStdin: true}, strings.NewReader(oversized)); err == nil || !strings.Contains(err.Error(), "exceeds 65536 byte limit") {
+	oversized := `{"summary":"` + strings.Repeat("x", 128*1024+16) + `"}`
+	if _, err := loadReplyOrigin(replyFlags{readStdin: true}, strings.NewReader(oversized)); err == nil || !strings.Contains(err.Error(), "exceeds 131072 byte limit") {
 		t.Fatalf("expected explicit stdin limit error, got %v", err)
 	}
 }

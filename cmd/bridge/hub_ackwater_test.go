@@ -389,7 +389,7 @@ func TestRestartHeldDirect(t *testing.T) {
 	const key = "team-a.ws.a0"
 	a := st2.hub.getOrCreate(key, "team-a", "a0")
 	a.mu.Lock()
-	recordHoleLocked(a, 1, "") // an older unresolved item: the replay copy is held behind it
+	st2.hub.recordHoleLocked(a, 1, "") // an older unresolved item: the replay copy is held behind it
 	a.mu.Unlock()
 	s2 := openHubStream(t, st2.ts.URL, opts.agents[0].token)
 	testutil.WaitUntil(t, 5*time.Second, "replay copy held", func() bool {

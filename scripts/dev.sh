@@ -6,7 +6,7 @@
 #   - Token auth is the default (./auth.example.json); --no-auth is an explicit,
 #     loopback-only, non-production Board/producer mode with no hub (Pi/DSH/runner) access
 #   - Admit agents into a running stack without a restart: "reload" and "add-agent" subcommands
-#     (the bridge also polls its auth sources every 2s and reloads on SIGHUP)
+#     (the bridge also polls its auth sources every 10s and reloads on SIGHUP)
 set -euo pipefail
 umask 077
 
@@ -473,6 +473,17 @@ check_prereqs_and_ports() {
   [ -z "$AUTH_FILE" ] || [ -f "$AUTH_FILE" ] || { echo "ERROR: auth file not found: $AUTH_FILE" >&2; exit 1; }
 
   BRIDGE_BIN="$ROOT/bin/bus-bridge"
+  # A binary built without the Makefile version stamp (a plain `go build`) reports the bare
+  # version "dev", which then shows in /healthz and the Board. In a source checkout rebuild it
+  # through make, which stamps the same version as `make build-go`.
+  if [ "$FORCE_BUILD" -eq 0 ] && [ -x "$BRIDGE_BIN" ] && [ -f "$ROOT/go.mod" ] && command -v make >/dev/null 2>&1; then
+    case "$("$BRIDGE_BIN" -version 2>/dev/null)" in
+      "bus-bridge dev "*)
+        echo "==> $BRIDGE_BIN reports version dev (no version stamp); rebuilding via make build-go"
+        FORCE_BUILD=1
+        ;;
+    esac
+  fi
   if [ "$FORCE_BUILD" -eq 1 ] || [ ! -x "$BRIDGE_BIN" ]; then
     if [ -f "$ROOT/go.mod" ] && command -v make >/dev/null 2>&1; then
       echo "==> Building Go binaries via make build-go..."
@@ -536,7 +547,7 @@ do_add_agent() {
   "$cli" "${args[@]}"
   local pid
   if pid="$(running_bridge_pid 2>/dev/null)"; then
-    kill -HUP "$pid" && echo "==> bus-bridge (pid $pid) told to reload; it also polls every 2s" >&2
+    kill -HUP "$pid" && echo "==> bus-bridge (pid $pid) told to reload; it also polls every 10s" >&2
   else
     echo "==> no running stack found; start it, or it reloads on its next poll" >&2
   fi

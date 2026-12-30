@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/gucliti/nervebus/internal/testutil"
 )
@@ -13,6 +14,8 @@ var fullHubScale = os.Getenv("MSGBUS_SCALE") == "1"
 
 func TestMain(m *testing.M) {
 	testutil.ClearTestEnv()
+	// Keep the caught-up Board reader re-checking the stream quickly, as stream reset tests expect.
+	sseIdleNextWait = 500 * time.Millisecond
 	code := m.Run()
 	testutil.CleanupTestArtifacts()
 	testutil.LeakCheckedExit(code)

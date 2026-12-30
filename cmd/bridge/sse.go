@@ -17,7 +17,7 @@ import (
 const (
 	defaultLastN    uint64 = 200
 	maxLastN        uint64 = 2000
-	heartbeatPeriod        = 15 * time.Second
+	heartbeatPeriod        = 30 * time.Second
 )
 
 func detectStreamGap(state jetstream.StreamState, hasSinceSeq bool, sinceSeq uint64) *api.StreamResetEvent {
@@ -230,6 +230,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal 
 			if err := write(func() error { return writeSSEBatch(w, flusher, &frameBuf, batch, teamFilter, wsFilter) }); err != nil {
 				return
 			}
+			// A data frame is itself proof of life: the ping only fills real silence.
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(heartbeatPeriod)
 		}
 	}
 }

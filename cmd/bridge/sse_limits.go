@@ -16,10 +16,15 @@ import (
 )
 
 const (
-	// defaultOrderedConsumerInactiveTTL is 2x the nats.go default pull Expires (30s), so an idle
-	// but live ordered consumer is never reaped while a leaked one disappears within a minute.
-	defaultOrderedConsumerInactiveTTL = 60 * time.Second
-	defaultMaxSSEPerPrincipal         = 16
+	// defaultOrderedConsumerInactiveTTL is 2x the ordered consumers' pull expiry
+	// (orderedPullExpiry), so an idle but live ordered consumer is never reaped between pulls
+	// while a leaked one disappears within three minutes.
+	defaultOrderedConsumerInactiveTTL = 180 * time.Second
+	// orderedPullExpiry and orderedPullHeartbeat shape the Board reader's long pull: the
+	// request is renewed every expiry and the server heartbeats every heartbeat when idle.
+	orderedPullExpiry         = 90 * time.Second
+	orderedPullHeartbeat      = 30 * time.Second
+	defaultMaxSSEPerPrincipal = 16
 	// defaultBodySlots bounds concurrent body reads per principal so slow
 	// POSTs cannot pin unlimited connections; generous so normal clients never see it.
 	defaultBodySlots             = 64

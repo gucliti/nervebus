@@ -13,6 +13,10 @@ import (
 // there is no per-agent identity to bind a hub stream to, and none is synthesized.
 const hubAuthRequiredMessage = "hub v2 requires token authentication; restart with -auth-file"
 
+// hubTouchInterval renews an admitted hub stream's presence lease; it stays well under
+// bus.PresenceMaxAge so one missed touch never expires the lease.
+const hubTouchInterval = 90 * time.Second
+
 // hubAuthed wraps a hub route so it is served only when token authentication is on.
 func (s *Server) hubAuthed(fn authedHandler) http.HandlerFunc {
 	return s.guarded(func(*Principal) error {
@@ -78,7 +82,7 @@ func (s *Server) handleHubAgent(w http.ResponseWriter, r *http.Request, p *Princ
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
-		t := time.NewTicker(60 * time.Second)
+		t := time.NewTicker(hubTouchInterval)
 		defer t.Stop()
 		for {
 			select {

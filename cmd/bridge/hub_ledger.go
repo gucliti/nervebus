@@ -32,6 +32,7 @@ type ledger struct {
 	ch      chan commitReq
 	f       *os.File
 	window  time.Duration
+	timer   *time.Timer // group-window timer, owned by run()
 	fsyncs  atomic.Int64
 	batches atomic.Int64
 	records atomic.Int64
@@ -105,8 +106,19 @@ func (l *ledger) run() {
 func (l *ledger) collectBatch(first commitReq) ([]commitReq, int, bool) {
 	batch := []commitReq{first}
 	nrec := len(first.recs)
-	deadline := time.Now().Add(l.window)
-	// group window: collect concurrent commits for a short slice of time
+	// group window: collect concurrent commits for a short slice of time. The timer is
+	// reused across batches (stopped and drained before Reset) instead of spinning on sleep.
+	if l.timer == nil {
+		l.timer = time.NewTimer(l.window)
+	} else {
+		if !l.timer.Stop() {
+			select {
+			case <-l.timer.C:
+			default:
+			}
+		}
+		l.timer.Reset(l.window)
+	}
 	for nrec < 4000 {
 		select {
 		case <-l.stop:
@@ -114,11 +126,8 @@ func (l *ledger) collectBatch(first commitReq) ([]commitReq, int, bool) {
 		case r := <-l.ch:
 			batch = append(batch, r)
 			nrec += len(r.recs)
-		default:
-			if time.Now().After(deadline) {
-				return batch, nrec, false
-			}
-			time.Sleep(100 * time.Microsecond)
+		case <-l.timer.C:
+			return batch, nrec, false
 		}
 	}
 	return batch, nrec, false

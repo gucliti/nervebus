@@ -587,6 +587,91 @@ func applySendRelayEnv(f *sendFlags, hasHop, hasMaxHops bool) {
 	}
 }
 
+// maxReplyStdinBytes bounds reply -stdin input. It leaves room for a maximum-size (64 KiB)
+// envelope inside pretty-printed wait output plus diagnostic lines.
+const maxReplyStdinBytes = 128 * 1024
+
+// replyDiagPrefixes mark the stderr diagnostics the CLI prints (for example a wait cursor reset
+// warning) that a host merging stderr into stdout puts around the JSON in a captured file.
+var replyDiagPrefixes = [][]byte{[]byte("warning: "), []byte("hint: "), []byte("notice: ")}
+
+// stripReplyDiagnostics removes leading and trailing blank and diagnostic lines (LF or CRLF).
+// Lines between the first and last JSON line are never touched.
+func stripReplyDiagnostics(raw []byte) []byte {
+	noise := func(line []byte) bool {
+		line = bytes.TrimRight(line, "\r")
+		if len(bytes.TrimSpace(line)) == 0 {
+			return true
+		}
+		for _, p := range replyDiagPrefixes {
+			if bytes.HasPrefix(line, p) {
+				return true
+			}
+		}
+		return false
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	start, end := 0, len(lines)
+	for start < end && noise(lines[start]) {
+		start++
+	}
+	for end > start && noise(lines[end-1]) {
+		end--
+	}
+	return bytes.Join(lines[start:end], []byte("\n"))
+}
+
+// parseReplyStdin reads exactly one envelope from reply -stdin input: either a bare envelope
+// or `nervebus wait` output holding a single message. Anything else fails closed.
+func parseReplyStdin(raw []byte) (bus.Envelope, error) {
+	var env bus.Envelope
+	body := stripReplyDiagnostics(raw)
+	if len(bytes.TrimSpace(body)) == 0 {
+		return env, errors.New("no JSON found (input is empty or only warning:/hint:/notice: lines)")
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	var doc json.RawMessage
+	if err := dec.Decode(&doc); err != nil {
+		return env, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return env, errors.New("unexpected data after the first JSON document; pass exactly one envelope")
+	}
+	obj, err := replyJSONObject(doc)
+	if err != nil {
+		return env, err
+	}
+	if _, isWait := obj["messages"]; isWait {
+		var res waitResult
+		if err := json.Unmarshal(doc, &res); err != nil {
+			return env, err
+		}
+		if len(res.Messages) != 1 {
+			return env, fmt.Errorf("wait output holds %d messages; pass exactly one envelope (for example jq -c '.messages[0].envelope')", len(res.Messages))
+		}
+		doc = res.Messages[0].Envelope
+		if _, err := replyJSONObject(doc); err != nil {
+			return env, fmt.Errorf("messages[0].envelope: %w", err)
+		}
+	}
+	if err := json.Unmarshal(doc, &env); err != nil {
+		return env, err
+	}
+	return env, nil
+}
+
+// replyJSONObject checks that doc is a JSON object and returns its top-level keys.
+func replyJSONObject(doc json.RawMessage) (map[string]json.RawMessage, error) {
+	var obj map[string]json.RawMessage
+	if t := bytes.TrimSpace(doc); len(t) == 0 || t[0] != '{' {
+		return nil, errors.New("expected a JSON object")
+	}
+	if err := json.Unmarshal(doc, &obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
 func loadReplyOrigin(f replyFlags, stdin io.Reader) (bus.Envelope, error) {
 	orig := bus.Envelope{
 		ID:      os.Getenv("MSGBUS_EVENT_ID"),
@@ -615,16 +700,15 @@ func loadReplyOrigin(f replyFlags, stdin io.Reader) (bus.Envelope, error) {
 	if !f.readStdin {
 		return orig, nil
 	}
-	const maxStdinBytes = 64 * 1024
-	raw, err := io.ReadAll(io.LimitReader(stdin, maxStdinBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxReplyStdinBytes+1))
 	if err != nil {
 		return orig, err
 	}
-	if len(raw) > maxStdinBytes {
-		return orig, fmt.Errorf("parse -stdin envelope: exceeds %d byte limit", maxStdinBytes)
+	if len(raw) > maxReplyStdinBytes {
+		return orig, fmt.Errorf("parse -stdin envelope: exceeds %d byte limit", maxReplyStdinBytes)
 	}
-	var parsed bus.Envelope
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	parsed, err := parseReplyStdin(raw)
+	if err != nil {
 		return orig, fmt.Errorf("parse -stdin envelope: %w", err)
 	}
 	orig.ID = firstNonEmpty(orig.ID, parsed.ID)
@@ -682,7 +766,7 @@ func cmdReplyFrom(ctx context.Context, args []string, stdin io.Reader) error {
 	fs.StringVar(&f.corrID, "corr", "", "Correlation ID (defaults to MSGBUS_CORR_ID or MSGBUS_EVENT_ID)")
 	fs.StringVar(&f.traceID, "trace", "", "Trace ID (defaults to MSGBUS_TRACE_ID)")
 	fs.StringVar(&f.payloadJSON, "payload", "", "Optional JSON payload")
-	fs.BoolVar(&f.readStdin, "stdin", false, "Read original envelope JSON from stdin")
+	fs.BoolVar(&f.readStdin, "stdin", false, "Read the original message from stdin: a bare envelope JSON or one-message `wait` output (a captured file may keep leading/trailing warning:/hint:/notice: lines; max 128 KiB)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -880,7 +964,15 @@ func waitViaSSE(ctx context.Context, cli *client.Client, q waitTarget, corr stri
 	return waitViaSSESince(ctx, cli, q, corr, sinceSeq, time.Time{})
 }
 
-func waitViaSSESince(ctx context.Context, cli *client.Client, q waitTarget, corr string, sinceSeq uint64, minTS time.Time) (waitResult, error) {
+// waitStreamInfo reports what the stream follower went through before wait returned.
+type waitStreamInfo struct {
+	reconnects int
+	resets     int
+}
+
+// waitViaSSESince follows the stream from sinceSeq until a message matches. An optional
+// info receives the follower's reconnect and reset counts.
+func waitViaSSESince(ctx context.Context, cli *client.Client, q waitTarget, corr string, sinceSeq uint64, minTS time.Time, info ...*waitStreamInfo) (waitResult, error) {
 	var matched *waitItem
 	f := newStreamFollower(cli, client.StreamCursor{SinceSeq: &sinceSeq})
 	err := f.run(ctx, func(fr client.StreamFrame, _ *api.StreamResetEvent) (bool, error) {
@@ -897,6 +989,9 @@ func waitViaSSESince(ctx context.Context, cli *client.Client, q waitTarget, corr
 		matched = &waitItem{Seq: fr.Seq, Envelope: fr.Data}
 		return true, nil
 	})
+	if len(info) > 0 && info[0] != nil {
+		*info[0] = waitStreamInfo{reconnects: f.reconnects, resets: f.resets}
+	}
 	if matched != nil {
 		return waitResult{Messages: []waitItem{*matched}}, nil
 	}
@@ -1116,6 +1211,7 @@ func waitPresenceLoop(ctx context.Context, cli *client.Client, q waitTarget, int
 	var (
 		mu      sync.Mutex
 		wg      sync.WaitGroup
+		once    sync.Once
 		stopped bool
 		timer   *time.Timer
 	)
@@ -1138,14 +1234,16 @@ func waitPresenceLoop(ctx context.Context, cli *client.Client, q waitTarget, int
 	timer = time.AfterFunc(0, tick) // first heartbeat at startup, then every interval
 	mu.Unlock()
 	return func() {
-		cancel()
-		mu.Lock()
-		stopped = true
-		if timer != nil && timer.Stop() {
-			wg.Done()
-		}
-		mu.Unlock()
-		wg.Wait()
+		once.Do(func() {
+			cancel()
+			mu.Lock()
+			stopped = true
+			if timer != nil && timer.Stop() {
+				wg.Done()
+			}
+			mu.Unlock()
+			wg.Wait()
+		})
 	}, nil
 }
 
@@ -1233,14 +1331,19 @@ func cmdWait(ctx context.Context, args []string) error {
 		return err
 	}
 	defer stopHB()
-	res, err := waitViaSSESince(ctx, cli, q, w.corr, startSeq, minTS)
+	var info waitStreamInfo
+	res, err := waitViaSSESince(ctx, cli, q, w.corr, startSeq, minTS, &info)
 	if err != nil {
 		return err
 	}
+	// Stop the heartbeats before printing so their stderr lines cannot interleave with the JSON
+	// when a host merges stderr into stdout; the deferred stopHB covers the error paths.
+	stopHB()
 	if err := printJSON(res); err != nil {
 		return err
 	}
 	// Persist only after the matched message was printed; timeout/no-match never touches the file.
+	epoch = epochAfterWait(ctx, cli, w.cursorFile, epoch, startSeq, res, info)
 	return saveWaitMatchCursor(w.cursorFile, epoch, res)
 }
 

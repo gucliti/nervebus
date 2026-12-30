@@ -12,7 +12,7 @@ Admitting an agent into a running bridge (operator task, offline file edit, no r
 "$NERVEBUS" auth undo -file auth.json     # swap with auth.json.prev
 ```
 
-The bridge polls its auth sources (`-auth-file`, `-auth-dir`) every `-auth-reload-interval` (default 2s) and applies a valid batch without disturbing unchanged agents; a bad batch is rejected whole. Mount the auth directory (not single files) under Docker. Token values never go on a command line or into a log.
+The bridge polls its auth sources (`-auth-file`, `-auth-dir`) every `-auth-reload-interval` (default 10s) and applies a valid batch without disturbing unchanged agents; a bad batch is rejected whole. Mount the auth directory (not single files) under Docker. Token values never go on a command line or into a log.
 
 Admitting an agent over HTTPS without shell access (`-auth-source=kv` bridge; an `admin` token reaches only `/api/admin/*`, `/api/whoami`, `/healthz`, never data routes). The code goes through a file or stdin, never an argument:
 

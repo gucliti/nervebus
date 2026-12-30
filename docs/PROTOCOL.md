@@ -295,10 +295,10 @@ Use this profile for standalone specialist daemons (Python, Go, Rust, Node, etc.
    - Headers: `Authorization: Bearer <token>`.
    - Must call `POST /hub/join` first; otherwise returns `403 Forbidden` (`"join required before hub agent stream"`) — **recoverable** by calling `POST /hub/join` and retrying.
    - Response: `200 OK`, `Content-Type: application/x-ndjson`, `Transfer-Encoding: chunked`.
-   - **Lease keepalive:** While `GET /hub/agent` stays open, the bridge automatically refreshes the agent's presence lease every `60s` (`180s` TTL).
+   - **Lease keepalive:** While `GET /hub/agent` stays open, the bridge automatically refreshes the agent's presence lease every `90s` (`180s` TTL).
    - **Wire framing & keepalive:**
      - Parse strictly by **`\n` line buffering** — NEVER assume one HTTP chunk equals one JSON frame or that one frame fits in one chunk.
-     - On an idle stream, the bridge sends a bare newline (`\n`) every `15s`. Clients **MUST** ignore empty/whitespace-only lines.
+     - On an idle stream, the bridge sends a bare newline (`\n`) every `30s`. Clients **MUST** ignore empty/whitespace-only lines.
    - **Frame format:**
      ```json
      {"seq":108,"kind":"q","id":"evt_ci_9042_unit","sent":"2026-12-28T21:40:00.000Z","replay":false,"reassigned":false,"num_delivered":1,"env":{...}}
@@ -364,7 +364,7 @@ while running:
   backoff = 1s
 
   for line in read_lines_by_LF(stream):
-    if line.strip() == "": continue                                         # 15s keepalive
+    if line.strip() == "": continue                                         # 30s keepalive
     frame = json_parse(line)
     env = frame.env
     if is_self(env, me):
@@ -396,7 +396,7 @@ Use `role: "observer"` (configured with explicit `allowed_teams` and `allowed_wo
   - `?since_seq=<seq>` (replays strictly after `<seq>`), OR
   - `?last_n=<N>` (default `200`, capped at `2000`; takes last `N` raw stream entries, then filters by caller scope).
   - Combining `since_seq` and `last_n` returns `400 Bad Request`.
-- **Framing:** Standard SSE (`Content-Type: text/event-stream`), `15s` keepalive comments. Data events carry `id: <seq>` and JSON `SSEEnvelope` (the `Envelope` plus server-stamped `received_at`).
+- **Framing:** Standard SSE (`Content-Type: text/event-stream`), `30s` keepalive comments. Data events carry `id: <seq>` and JSON `SSEEnvelope` (the `Envelope` plus server-stamped `received_at`).
 - **Gap / reset handling:** If `since_seq` was evicted (`< first_seq - 1`) or lies ahead of `last_seq`, the bridge emits `event: reset` (with no `id:` line) and payload `{"reason":"evicted"|"reset","requested_since":N,"first_seq":F,"last_seq":L}`, then continues streaming. Clients should refresh snapshots (`/api/presence`, `/api/reviews`) on `event: reset`.
 
 ### Secondary Endpoints Quick Reference
@@ -461,8 +461,8 @@ Clients **MUST NOT** hardcode configurable server defaults as permanent protocol
 | `MSGBUS_REVIEWS` KV | `7d` TTL / `16 MiB` cap (**fail-closed**) | Pending drafts survive up to `7d`, but approving a draft publishes into the `24h` stream at approval time. Full KV returns `503`. |
 | Hub `-hub-ackwait` | `5s` | Unacked `queue`/`direct` frames redeliver every `5s` to the connected owner until acked. |
 | Hub `-hub-gonetimeout` | `30s` | Disconnected owner loses `queue` ownership after `30s` and work may reroute to another team agent. |
-| Hub stream keepalive | `15s` | Bare `\n` on idle `/hub/agent` (proxies must keep idle timeout `> 15s`). |
-| Presence lease TTL / Hub touch | `180s` TTL / `60s` refresh | Open `/hub/agent` auto-renews lease; left tombstone remembered `360s`. |
+| Hub stream keepalive | `30s` | Bare `\n` on idle `/hub/agent` (proxies must keep idle timeout `> 30s`). |
+| Presence lease TTL / Hub touch | `180s` TTL / `90s` refresh | Open `/hub/agent` auto-renews lease; left tombstone remembered `360s`. |
 | Hub `-hub-team-max` / broadcast rate | `50` agents/team / `10` broadcasts/s/team | Exceeding yields `400` on join / `429` on publish. |
 | Per-principal SSE / body slots | `16` SSE streams / `64` concurrent body reads (`256` global JetStream consumers) | Exceeding yields `429` (`Retry-After: 1` on body slots; none on SSE). |
 | Delivery receipt index | `16,384` entries / `24h` (in-memory) | Cleared on bridge restart; not durable audit storage. |
@@ -484,7 +484,7 @@ Nervebus **does NOT** provide:
 
 ## 10. Local Client Conformance Smoke Checklist
 
-Use this bounded local verification checklist against a dedicated, pre-provisioned isolated test team/identity (never a production team, never shared-team broadcasts, never wait for the `15s` keepalive; this is a local verification target, not a protocol SLA). Joined Hub clients (Profile 2) must always finish with `POST /hub/leave`.
+Use this bounded local verification checklist against a dedicated, pre-provisioned isolated test team/identity (never a production team, never shared-team broadcasts, never wait for the `30s` keepalive; this is a local verification target, not a protocol SLA). Joined Hub clients (Profile 2) must always finish with `POST /hub/leave`.
 
 - **Profile 1 (Producer):**
   1. `GET /healthz` -> `200`, `ok: true`; `GET /api/whoami` -> `200`, verify `team`/`default_ws`/`name`.

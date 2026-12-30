@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
+
+	"github.com/gucliti/nervebus/internal/client"
 )
 
 // readWaitCursor returns the stream epoch (empty for a legacy file) and the persisted stream
@@ -92,4 +96,25 @@ func writeWaitCursor(path, epoch string, seq uint64) error {
 		return fmt.Errorf("close cursor dir: %w", closeErr)
 	}
 	return nil
+}
+
+// epochAfterWait returns the stream epoch to stamp on the cursor of a matched wait. After a
+// reconnect, a reset frame or a match at or below the start seq, AGENTS_STREAM may have been
+// recreated while waiting, so the startup epoch could be stale and the next start would
+// replay from 0 once more: the epoch is read again from /healthz, and the startup epoch is
+// kept when that fails. Without -cursor-file or a match nothing is read.
+func epochAfterWait(ctx context.Context, cli *client.Client, cursorFile, startEpoch string, startSeq uint64, res waitResult, info waitStreamInfo) string {
+	if cursorFile == "" || len(res.Messages) == 0 {
+		return startEpoch
+	}
+	if info.reconnects == 0 && info.resets == 0 && res.Messages[0].Seq > startSeq {
+		return startEpoch
+	}
+	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	health, err := cli.Health(hctx)
+	if err != nil || health.StreamEpoch == "" {
+		return startEpoch
+	}
+	return health.StreamEpoch
 }

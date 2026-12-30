@@ -148,21 +148,7 @@ func TestWaitRejoinFlagValidation(t *testing.T) {
 // reply -stdin with a direct target override keeps the incoming trace_id and corr_id.
 func TestReplyStdinIDs(t *testing.T) {
 	var got bus.Envelope
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/whoami":
-			_, _ = io.WriteString(w, `{"role":"agent","name":"me","team":"me-team","allowed_workspaces":["mw"],"default_ws":"mw"}`)
-		case "/api/events":
-			raw, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(raw, &got)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = io.WriteString(w, `{"id":"evt_reply","subject":"s","seq":9}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
+	srv := newReplyCaptureServer(t, &got)
 	for _, k := range []string{"MSGBUS_TRACE_ID", "MSGBUS_CORR_ID", "MSGBUS_EVENT_ID", "MSGBUS_FROM_TEAM", "MSGBUS_FROM_WS", "MSGBUS_FROM", "MSGBUS_DELIVERY", "MSGBUS_REPLY_TO_MODE"} {
 		t.Setenv(k, "")
 	}

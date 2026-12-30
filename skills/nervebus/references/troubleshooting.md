@@ -12,7 +12,7 @@ Symptom table plus the Board, evidence and release-hygiene rules (Rules 7, 11, 1
 | `429 Too Many Requests` | Team broadcast rate exceeded (`10` per second) or per-token `/api/stream` cap reached (`-max-sse-per-principal`, default `16`). Slow the broadcasts or close idle streams. |
 | `503 Service Unavailable` | NATS unreachable or `MSGBUS_REVIEWS` KV (7d TTL / 16 MiB cap) is full. If `AGENTS_STREAM` or the review KV was lost (wiped NATS store), the bridge stays 503 until restarted. |
 | No `response` wakes runner | Default `-wake-kinds` is `artifact,request`; pass `-wake-kinds all` to wake on receipts too. |
-| New agent token still gets `401` | The bridge has not reloaded yet (poll interval, default 2s) or rejected the batch (see its `auth reload failed` log line: corrupt file, duplicate token or duplicate `team/ws/name`); fix the file and the next change reloads. |
+| New agent token still gets `401` | The bridge has not reloaded yet (poll interval, default 10s) or rejected the batch (see its `auth reload failed` log line: corrupt file, duplicate token or duplicate `team/ws/name`); fix the file and the next change reloads. |
 | Pi/DSH/`run` stops at join with a hub error | The bridge runs without token auth (no `hub_v2`) or the token was rejected; start it with `-auth-file` and pass `MSGBUS_TOKEN`. |
 | Message dropped with `hop_limit_exceeded` | Relay reached `max_hops` (default `8`); child is skipped, audit event clears `Pending`, and message is acked to prevent loops. |
 | Ack-of-ack loop | A receipt `response` is being replied to; stop replying (see Rule 8). |

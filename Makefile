@@ -8,7 +8,7 @@ MSGBUS_URL  ?= http://$(BRIDGE_ADDR)
 AUTH_FILE   ?= ./auth.example.json
 HUB_LEDGER  ?= ./jetstream/hub-ledger.log
 SIM_INTERVAL ?= 4s
-BASE_VERSION := $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.2.2)
+BASE_VERSION := $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.2.3)
 EXACT_TAG    := $(shell git describe --tags --exact-match 2>/dev/null || true)
 GIT_SHA      := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 VERSION      ?= $(if $(EXACT_TAG),$(EXACT_TAG),v$(BASE_VERSION)-dev+$(GIT_SHA))
@@ -143,11 +143,11 @@ drill-backup: ## Optional cold backup/restore drill on a throwaway stack (not in
 test-observer: ## Optional end-to-end test of examples/observer-tools on a throwaway stack (not in gate; needs nats-server, go or bin binaries)
 	@python3 scripts/observer-tools-test.py
 
-review-digest: ## Print the exact-digest block for a review request (HEAD, status, diff and untracked sha256; optional REVIEW_EXCLUDE=<regex> excludes extra local files)
+review-digest: ## Print the exact-digest block for a review request (HEAD, status, diff and untracked sha256; optional REVIEW_EXCLUDE=<regex> excludes extra local files; it matches the path, without the status prefix)
 	@echo "HEAD: $$(git rev-parse HEAD) ($$(git rev-parse --short HEAD))"; \
 	echo "STATUS:"; \
 	if [ -n "$(REVIEW_EXCLUDE)" ]; then \
-		git status -s | grep -vE '$(REVIEW_EXCLUDE)' || true; \
+		git status -s | while IFS= read -r l; do printf '%s\n' "$${l#???}" | grep -qE '$(REVIEW_EXCLUDE)' || printf '%s\n' "$$l"; done; \
 	else \
 		git status -s; \
 	fi; \

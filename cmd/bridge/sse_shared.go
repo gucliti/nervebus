@@ -22,7 +22,12 @@ const (
 	sseClientQueueBytes  = 2 << 20
 	sseReconnectBase     = 50 * time.Millisecond
 	sseReconnectMax      = 2 * time.Second
+	sseBackfillNextWait  = 500 * time.Millisecond
 )
+
+// sseIdleNextWait is how long the caught-up Board reader waits for a message before it
+// re-checks the stream. Tests shorten it in TestMain.
+var sseIdleNextWait = 60 * time.Second
 
 // sseEvent is one decoded, sanitized envelope. The payload is the fully rendered
 // SSEEnvelope JSON, so one envelope decode and one marshal serve every Board client.
@@ -63,14 +68,16 @@ type sseShared struct {
 	readyOnce sync.Once
 	ready     chan struct{}
 	cancel    context.CancelFunc
+	idleWait  time.Duration // Next wait once caught up (sseIdleNextWait)
 }
 
 func newSSEShared(s *Server) *sseShared {
 	return &sseShared{
-		s:       s,
-		ring:    make([]*sseEvent, sseRingEvents),
-		clients: map[*sseClient]struct{}{},
-		ready:   make(chan struct{}),
+		s:        s,
+		ring:     make([]*sseEvent, sseRingEvents),
+		clients:  map[*sseClient]struct{}{},
+		ready:    make(chan struct{}),
+		idleWait: sseIdleNextWait,
 	}
 }
 
@@ -177,16 +184,26 @@ func (h *sseShared) readLoop(ctx context.Context) error {
 	defer deleteOrderedConsumer(st, cons)
 	doneOrdered := h.s.metrics.trackOrdered()
 	defer doneOrdered()
-	iter, err := cons.Messages()
+	iter, err := cons.Messages(jetstream.PullExpiry(orderedPullExpiry), jetstream.PullHeartbeat(orderedPullHeartbeat))
 	if err != nil {
 		return err
 	}
 	defer iter.Stop()
+	// Next waits up to the idle wait; stop the iterator on cancel so a long idle wait
+	// still ends promptly.
+	stopOnCancel := context.AfterFunc(ctx, iter.Stop)
+	defer stopOnCancel()
 	if target == 0 {
 		h.markReady()
 	}
 	for {
-		msg, err := iter.Next(jetstream.NextMaxWait(500 * time.Millisecond))
+		// Backfill polls fast; once caught up, the reader waits longer between stream
+		// checks, which cuts idle st.Info() calls.
+		wait := h.idleWait
+		if target > 0 || wait <= 0 {
+			wait = sseBackfillNextWait
+		}
+		msg, err := iter.Next(jetstream.NextMaxWait(wait))
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

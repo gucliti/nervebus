@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	defaultAuthReloadInterval = 2 * time.Second
+	defaultAuthReloadInterval = 10 * time.Second
 	auditListMax              = 20 // identities named per category in one audit line
 )
 

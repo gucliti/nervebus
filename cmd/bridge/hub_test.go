@@ -382,14 +382,14 @@ func TestHubDirectNakBounded(t *testing.T) {
 // TestHoleKeepsTimestamp: re-recording a hole (a redelivery) must not reset its age.
 func TestHoleKeepsTimestamp(t *testing.T) {
 	a := &agent{holeIDs: map[uint64]string{}}
-	recordHoleLocked(a, 7, "evt_a")
+	(&hub{}).recordHoleLocked(a, 7, "evt_a")
 	first := a.holes[7]
 	time.Sleep(5 * time.Millisecond)
-	recordHoleLocked(a, 7, "evt_a")
+	(&hub{}).recordHoleLocked(a, 7, "evt_a")
 	if !a.holes[7].Equal(first) {
 		t.Fatalf("hole timestamp reset: %v -> %v", first, a.holes[7])
 	}
-	recordHoleLocked(a, 8, "evt_b")
+	(&hub{}).recordHoleLocked(a, 8, "evt_b")
 	if len(a.holes) != 2 || a.holeIDs[8] != "evt_b" || !a.holes[8].After(first) {
 		t.Fatalf("a new seq must get its own fresh entry: %v %v", a.holes, a.holeIDs)
 	}

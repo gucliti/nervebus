@@ -39,6 +39,9 @@ type reviewState struct {
 	reconcileAt   map[string]*outboxBackoff
 	outboxPending map[string]outboxEntry
 	outboxRetry   map[string]outboxEntry
+	// outboxWake (cap 1, set by startOutboxRetryLoop) wakes the idle retry loop when an
+	// entry is added to outboxRetry.
+	outboxWake    chan struct{}
 	outboxRunning bool
 	reconcileWG   sync.WaitGroup
 	publishFn     func(context.Context, jetstream.JetStream, *bus.Envelope) (string, *jetstream.PubAck, error)

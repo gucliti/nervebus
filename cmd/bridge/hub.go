@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"net"
 	"net/http"
@@ -92,6 +93,9 @@ type agent struct {
 	// durable copy may already be acked and never come back); it only keeps the watermark
 	// below the seq until that seq is acked.
 	unsettled map[uint64]struct{}
+	// markCkpt tells the hub that a checkpointed mark (lastDelivered, ackedDirect) advanced;
+	// nil on agents built without a hub (tests).
+	markCkpt func()
 }
 
 // noteDirectAckedLocked records an acked direct seq and advances the watermark over the
@@ -126,6 +130,9 @@ func (a *agent) noteDirectAckedLocked(seq uint64) {
 	}
 	if w > a.ackedDirect {
 		a.ackedDirect = w
+		if a.markCkpt != nil {
+			a.markCkpt()
+		}
 	}
 }
 
@@ -173,6 +180,18 @@ type hub struct {
 	rebuiltCur int
 	ledgerPath string
 
+	// ackNotify (cap 1) wakes the ack loop when ackPend, a hole or the held list changes;
+	// activeHoles counts open holes across agents so the idle sweep touches no agent lock.
+	ackNotify   chan struct{}
+	activeHoles atomic.Int64
+	// ckptDirty/ckptNotify wake the checkpoint loop when a mark advanced; an idle hub
+	// takes no checkpoint wakeup at all.
+	ckptDirty  atomic.Bool
+	ckptNotify chan struct{}
+	// ackWakes and ckptWakes count loop wakeups (idle hubs keep them at zero; tests read them).
+	ackWakes  atomic.Int64
+	ckptWakes atomic.Int64
+
 	// direct/broadcast lazy per-agent cursor checkpoint (no fsync on the delivery path)
 	checkpointPath     string
 	processedPath      string
@@ -184,7 +203,11 @@ type hub struct {
 	checkpointWrites   atomic.Int64
 	checkpointNanos    atomic.Int64
 	checkpointBytes    atomic.Int64
+	ckptWriteMu        sync.Mutex // serializes checkpoint file writes and guards lastCkpt
+	lastCkpt           []byte     // bytes of the last checkpoint written to disk
 	processedSeq       atomic.Uint64
+	processedMu        sync.Mutex // guards processedF
+	processedF         *os.File   // kept open; rewritten in place at offset 0
 	oldProcessed       uint64
 
 	// restart replay of direct/broadcast from checkpoints, in stream order
@@ -265,7 +288,7 @@ func (h *hub) getOrCreate(key, team, name string) *agent {
 	if a := h.agents[key]; a != nil {
 		return a
 	}
-	a := &agent{key: key, team: team, name: name, pending: map[string]*item{}, holes: map[uint64]time.Time{}, holeIDs: map[uint64]string{}, assignedQ: map[uint64]bool{}}
+	a := &agent{key: key, team: team, name: name, pending: map[string]*item{}, holes: map[uint64]time.Time{}, holeIDs: map[uint64]string{}, assignedQ: map[uint64]bool{}, markCkpt: h.markCkptDirty}
 	h.ckptMu.Lock()
 	if c := h.checkpoints[key]; c > 0 {
 		a.lastDelivered = c
@@ -319,7 +342,7 @@ func (a *agent) hasHoleBelow(seq uint64) bool {
 func (h *hub) offer(a *agent, it *item) {
 	if _, ok := a.pending[it.id]; ok {
 		if it.kind != 'b' {
-			delete(a.holes, it.seq)
+			h.delHoleLocked(a, it.seq)
 		}
 		if a.routable() {
 			h.push(a, renderLine(it, true, false))
@@ -329,7 +352,7 @@ func (h *hub) offer(a *agent, it *item) {
 	}
 	if !it.reassigned {
 		if _, ok := a.holes[it.seq]; ok && it.kind != 'b' {
-			delete(a.holes, it.seq)
+			h.delHoleLocked(a, it.seq)
 		}
 		if a.hasHoleBelow(it.seq) {
 			h.hold(a, it)
@@ -353,9 +376,10 @@ func (h *hub) offer(a *agent, it *item) {
 	if it.kind != 'b' {
 		a.pending[it.id] = it
 	}
-	delete(a.holes, it.seq)
+	h.delHoleLocked(a, it.seq)
 	if it.seq > a.lastDelivered {
 		a.lastDelivered = it.seq
+		h.markCkptDirty()
 	}
 	h.push(a, it.line)
 }
@@ -366,6 +390,7 @@ func (h *hub) hold(a *agent, it *item) {
 	copy(a.held[idx+1:], a.held[idx:])
 	a.held[idx] = it
 	h.heldEvents.Add(1)
+	h.signalAck()
 }
 
 func (h *hub) flushHeld(a *agent) {
@@ -378,7 +403,7 @@ func (h *hub) flushHeld(a *agent) {
 			return
 		}
 		if it.kind != 'b' {
-			delete(a.holes, it.seq)
+			h.delHoleLocked(a, it.seq)
 		}
 		a.held = a.held[1:]
 		if _, ok := a.pending[it.id]; ok {
@@ -389,6 +414,7 @@ func (h *hub) flushHeld(a *agent) {
 		}
 		if it.seq > a.lastDelivered {
 			a.lastDelivered = it.seq
+			h.markCkptDirty()
 		}
 		h.push(a, it.line)
 		h.heldFlushed.Add(1)
@@ -414,15 +440,91 @@ func isAgentRoutable(a *agent) bool {
 	return a.routable()
 }
 
-func recordHoleLocked(a *agent, seq uint64, id string) {
+func (h *hub) recordHoleLocked(a *agent, seq uint64, id string) {
 	if a.holes == nil {
 		a.holes = map[uint64]time.Time{}
 	}
 	// A redelivery keeps the first timestamp so the hole's age (oldest_hole_ms) is real.
 	if _, ok := a.holes[seq]; !ok {
-		a.holes[seq] = time.Now()
+		h.addHoleLocked(a, seq, time.Now())
 	}
 	a.holeIDs[seq] = id
+}
+
+// addHoleLocked opens an ordering hole and counts it in activeHoles, which lets the ack
+// loop's ghost-hole sweep skip every agent lock while no hole exists.
+func (h *hub) addHoleLocked(a *agent, seq uint64, at time.Time) {
+	if a.holes == nil {
+		a.holes = map[uint64]time.Time{}
+	}
+	if _, ok := a.holes[seq]; !ok {
+		h.activeHoles.Add(1)
+	}
+	a.holes[seq] = at
+	h.signalAck()
+}
+
+// delHoleLocked resolves an ordering hole. Held deliveries behind it may now flow, so the
+// ack loop is woken to flush them.
+func (h *hub) delHoleLocked(a *agent, seq uint64) {
+	if _, ok := a.holes[seq]; !ok {
+		return
+	}
+	delete(a.holes, seq)
+	h.activeHoles.Add(-1)
+	h.signalAck()
+}
+
+// signalAck wakes the ack loop without blocking; pending signals coalesce into one.
+func (h *hub) signalAck() { poke(h.ackNotify) }
+
+// poke wakes a loop through its cap-1 channel without blocking; pokes that find one pending
+// coalesce into it. A nil channel (a hub built without loops, in tests) is ignored.
+func poke(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// idleTimer is a reusable one-shot timer that costs nothing while disarmed: C is nil until
+// arm and again after disarm or after it fired and was consumed through fired.
+type idleTimer struct {
+	t *time.Timer
+	C <-chan time.Time
+}
+
+// arm starts the timer for d unless it is already armed.
+func (i *idleTimer) arm(d time.Duration) {
+	if i.C != nil {
+		return
+	}
+	if i.t == nil {
+		i.t = time.NewTimer(d)
+	} else {
+		i.t.Reset(d)
+	}
+	i.C = i.t.C
+}
+
+// fired marks the timer consumed after a receive from C.
+func (i *idleTimer) fired() { i.C = nil }
+
+// disarm stops an armed timer and drains its channel.
+func (i *idleTimer) disarm() {
+	if i.C == nil {
+		return
+	}
+	if !i.t.Stop() {
+		select {
+		case <-i.t.C:
+		default:
+		}
+	}
+	i.C = nil
 }
 
 func (h *hub) pickCandidates(team, prefer, exclude string) []*agent {
@@ -507,7 +609,7 @@ func (h *hub) dropAgentItemLocked(a *agent, it *item) {
 		a.unsettled[it.seq] = struct{}{}
 	case it.kind == 'q' && !h.ownsQueueItem(a, it):
 	default:
-		recordHoleLocked(a, it.seq, it.id)
+		h.recordHoleLocked(a, it.seq, it.id)
 	}
 }
 
@@ -577,6 +679,7 @@ func (h *hub) Close() error {
 		close(h.stopCh)
 		h.wg.Wait()
 		h.writeCheckpoint()
+		h.closeProcessed()
 		if h.led != nil {
 			h.closeErr = h.led.Close()
 		}
@@ -632,6 +735,21 @@ func (h *hub) waitAgentsReconnect() {
 	}
 }
 
+// hubPullMax bounds the messages the hub prefetches and hands to one processBatch. It stays
+// far below the durable's MaxAckPending (100000), and a batch is processed as soon as one
+// message is there, so prefetched messages wait well under AckWait.
+const hubPullMax = 500
+
+// The long pull is renewed every hubPullExpiry and the server sends an idle heartbeat every
+// hubPullHeartbeat; the expiry stays at least twice the heartbeat (a nats.go requirement).
+const (
+	hubPullExpiry    = 90 * time.Second
+	hubPullHeartbeat = 30 * time.Second
+)
+
+// fetchLoop streams the durable consumer with a long-lived pull (heartbeated server-side
+// expiry) instead of polling Fetch, so an idle hub costs no request round trips. On a pull
+// error it backs off for -hub-fetchmax and opens a new iterator.
 func (h *hub) fetchLoop(cons jetstream.Consumer) {
 	for {
 		select {
@@ -639,25 +757,88 @@ func (h *hub) fetchLoop(cons jetstream.Consumer) {
 			return
 		default:
 		}
-		wait := h.fetchMaxWait
-		if wait <= 0 {
-			wait = 50 * time.Millisecond
+		iter, err := cons.Messages(
+			jetstream.PullMaxMessages(hubPullMax),
+			jetstream.PullExpiry(hubPullExpiry),
+			jetstream.PullHeartbeat(hubPullHeartbeat),
+			jetstream.WithMessagesErrOnMissingHeartbeat(false),
+		)
+		if err == nil && h.consumeIter(iter, func(msgs []jetstream.Msg) { h.processBatch(msgs, false) }) {
+			return
 		}
-		batch, err := cons.Fetch(500, jetstream.FetchMaxWait(wait))
 		if err != nil {
-			time.Sleep(20 * time.Millisecond)
-			continue
-		}
-		var msgs []jetstream.Msg
-		for m := range batch.Messages() {
-			msgs = append(msgs, m)
+			bridgeLog().Warn("hub.pull_failed", errAttr(err))
 		}
 		select {
 		case <-h.stopCh:
 			return
+		case <-time.After(h.fetchMaxWait):
+		}
+	}
+}
+
+// consumeIter feeds iter into process in batches: it blocks for the first message, then
+// takes whatever else is already buffered (up to hubPullMax) without waiting for more.
+// It returns true when the hub stopped; buffered messages are then left unacked for
+// redelivery. It returns false when the iterator failed and must be reopened.
+func (h *hub) consumeIter(iter jetstream.MessagesContext, process func([]jetstream.Msg)) bool {
+	ch := make(chan jetstream.Msg, hubPullMax)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer close(ch)
+		for {
+			m, err := iter.Next()
+			if err != nil {
+				if !errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+					bridgeLog().Warn("hub.pull_next_failed", errAttr(err))
+				}
+				return
+			}
+			select {
+			case ch <- m:
+			case <-h.stopCh:
+				return
+			}
+		}
+	}()
+	stop := func() bool {
+		iter.Stop()
+		<-done
+		return true
+	}
+	for {
+		var first jetstream.Msg
+		select {
+		case <-h.stopCh:
+			return stop()
+		case m, ok := <-ch:
+			if !ok {
+				iter.Stop()
+				<-done
+				return false
+			}
+			first = m
+		}
+		msgs := []jetstream.Msg{first}
+	drain:
+		for len(msgs) < hubPullMax {
+			select {
+			case m, ok := <-ch:
+				if !ok {
+					break drain
+				}
+				msgs = append(msgs, m)
+			default:
+				break drain
+			}
+		}
+		select {
+		case <-h.stopCh:
+			return stop()
 		default:
 		}
-		h.processBatch(msgs, false)
+		process(msgs)
 	}
 }
 
@@ -841,7 +1022,7 @@ func (h *hub) handleDirectMsg(m jetstream.Msg, md *jetstream.MsgMetadata, p []st
 	// remember the pending direct seq so newer deliveries to this agent are
 	// held until the redelivery is delivered in order
 	a.mu.Lock()
-	recordHoleLocked(a, it.seq, it.id)
+	h.recordHoleLocked(a, it.seq, it.id)
 	retrySoon := a.connected // connected yet unroutable means slow
 	a.mu.Unlock()
 	if retrySoon {
@@ -849,8 +1030,8 @@ func (h *hub) handleDirectMsg(m jetstream.Msg, md *jetstream.MsgMetadata, p []st
 		return
 	}
 	// Nobody is connected (offline or SSE-only): redriveHoles delivers this the moment the
-	// agent joins, so redelivery only needs to be a slow safety net, not a 200ms loop.
-	plan.nak(h, m, h.ownerlessNakDelay)
+	// agent joins, so redelivery only needs to be a slow safety net, backing off per redelivery.
+	plan.nak(h, m, ownerlessNakBackoff(h.ownerlessNakDelay, it.deliveries))
 }
 
 // settleDirectRedelivery resolves a durable delivery that needs no routing: one the agent
@@ -916,8 +1097,26 @@ func (h *hub) routeQueueItem(it *item, m jetstream.Msg, team string, replay bool
 	h.handleOwnedQueue(it, m, team, rec, replay, plan)
 }
 
+// ownerlessNakBackoffMax caps the redelivery delay of mail nobody can receive yet.
+const ownerlessNakBackoffMax = 10 * time.Minute
+
+// ownerlessNakBackoff is the NAK delay for the delivered-th delivery of mail with no
+// reachable recipient: base for the first, then doubling per redelivery (at most 2^6) up to
+// max(ownerlessNakBackoffMax, base). Delivery on join does not wait for it (redriveHoles).
+func ownerlessNakBackoff(base time.Duration, delivered uint64) time.Duration {
+	if delivered <= 1 || base <= 0 {
+		return base
+	}
+	limit := max(ownerlessNakBackoffMax, base)
+	shift := min(delivered-1, 6)
+	if limit>>shift < base {
+		return limit
+	}
+	return base << shift
+}
+
 func (h *hub) parkOwnerless(it *item, m jetstream.Msg, team string, plan *batchPlan) {
-	delay := h.ownerlessNakDelay
+	delay := ownerlessNakBackoff(h.ownerlessNakDelay, it.deliveries)
 	h.naks.Add(1)
 	plan.naks = append(plan.naks, func() { _ = m.NakWithDelay(delay) })
 	if it.id == "" {
@@ -1082,7 +1281,7 @@ func (h *hub) handleOwnedQueue(it *item, m jetstream.Msg, team string, rec ownRe
 	routable := !lft && isAgentRoutable(a)
 	if a != nil && !routable && rec.State == "owned" && !lft {
 		a.mu.Lock()
-		recordHoleLocked(a, it.seq, it.id)
+		h.recordHoleLocked(a, it.seq, it.id)
 		a.mu.Unlock()
 	}
 	if routable {
@@ -1112,7 +1311,7 @@ func (h *hub) reassignQueue(it *item, m jetstream.Msg, team, owner string, rec o
 	}
 	if oa := h.get(owner); oa != nil {
 		oa.mu.Lock()
-		delete(oa.holes, rec.Seq)
+		h.delHoleLocked(oa, rec.Seq)
 		delete(oa.assignedQ, rec.Seq)
 		h.flushHeld(oa)
 		oa.mu.Unlock()
@@ -1524,6 +1723,7 @@ func (h *hub) ackPendingItem(a *agent, it *item) {
 			h.ackPend = append(h.ackPend, ackItem{id: it.id, seq: it.seq, owner: a.key, msg: h.msgs[it.id]})
 		}
 		h.om.Unlock()
+		h.signalAck()
 		return
 	}
 	// direct: no ledger fsync on the ack/delivery path; ack JetStream now
@@ -1561,7 +1761,7 @@ func (h *hub) ackRetainedMsg(key, id string) bool {
 		h.ackedD.Add(1)
 		if oa := h.get(key); oa != nil {
 			oa.mu.Lock()
-			delete(oa.holes, seq)
+			h.delHoleLocked(oa, seq)
 			oa.noteDirectAckedLocked(seq)
 			h.flushHeld(oa)
 			oa.mu.Unlock()
@@ -1572,6 +1772,7 @@ func (h *hub) ackRetainedMsg(key, id string) bool {
 		rec.State = "acking"
 		h.ackPend = append(h.ackPend, ackItem{id: id, seq: rec.Seq, owner: rec.Owner, msg: sm})
 		h.om.Unlock()
+		h.signalAck()
 		return true
 	}
 	h.om.Unlock()
@@ -1590,7 +1791,7 @@ func (h *hub) serveAck(w http.ResponseWriter, r *http.Request, key string) {
 		for _, id := range ids {
 			if it := a.pending[id]; it != nil {
 				delete(a.pending, id)
-				delete(a.holes, it.seq)
+				h.delHoleLocked(a, it.seq)
 				h.ackPendingItem(a, it)
 				applied = append(applied, id)
 			}
@@ -1636,13 +1837,13 @@ func (h *hub) wasAckedLocked(id string) bool {
 
 // releaseAcks commits ack records, and only after the commit succeeds releases ownership
 // (acks JetStream), updates state and lets held deliveries through.
-func (h *hub) releaseAcks() {
+func (h *hub) releaseAcks() bool {
 	h.om.Lock()
 	pend := h.ackPend
 	h.ackPend = nil
 	h.om.Unlock()
 	if len(pend) == 0 {
-		return
+		return true
 	}
 	recs := make([]ledgerRec, 0, len(pend))
 	for _, it := range pend {
@@ -1653,7 +1854,7 @@ func (h *hub) releaseAcks() {
 		h.om.Lock()
 		h.ackPend = append(pend, h.ackPend...)
 		h.om.Unlock()
-		return
+		return false
 	}
 	touched := map[*agent]bool{}
 	for _, it := range pend {
@@ -1679,7 +1880,7 @@ func (h *hub) releaseAcks() {
 		h.om.Unlock()
 		if oa := h.get(it.owner); oa != nil {
 			oa.mu.Lock()
-			delete(oa.holes, it.seq)
+			h.delHoleLocked(oa, it.seq)
 			delete(oa.assignedQ, it.seq)
 			oa.mu.Unlock()
 			touched[oa] = true
@@ -1690,27 +1891,68 @@ func (h *hub) releaseAcks() {
 		h.flushHeld(a)
 		a.mu.Unlock()
 	}
+	return true
 }
 
-// ackLoop flushes acked ownership records to the ledger every 20ms.
+// ackRetryDelay spaces the retries of a failed ledger commit.
+const ackRetryDelay = 50 * time.Millisecond
+
+// ackSweepMax caps the sweep period so a large -hub-ackwait cannot stall ghost-hole pruning.
+const ackSweepMax = 5 * time.Second
+
+// ackLoop commits acked ownership to the ledger and flushes held deliveries as soon as
+// ackNotify fires. A failed commit is retried after ackRetryDelay. While at least one hole
+// is open a sweep timer (ackWait/2, at most ackSweepMax) prunes ghost holes; with no hole
+// there is no timer and the loop sleeps until the next signal.
 func (h *hub) ackLoop() {
-	t := time.NewTicker(20 * time.Millisecond)
-	defer t.Stop()
+	var sweep idleTimer
+	defer sweep.disarm()
+	var retry <-chan time.Time
 	for {
 		select {
 		case <-h.stopCh:
 			return
-		case <-t.C:
-		}
-		for _, a := range h.snapshotAgents() {
-			a.mu.Lock()
-			if len(a.holes) > 0 || len(a.held) > 0 {
-				h.pruneGhostHolesLocked(a, time.Now())
-				h.flushHeld(a)
+		case <-h.ackNotify:
+			h.ackWakes.Add(1)
+			h.flushAllHeld(false)
+		case <-sweep.C:
+			h.ackWakes.Add(1)
+			sweep.fired()
+			if h.activeHoles.Load() > 0 {
+				h.flushAllHeld(true)
 			}
-			a.mu.Unlock()
+		case <-retry:
+			h.ackWakes.Add(1)
 		}
-		h.releaseAcks()
+		retry = nil
+		if !h.releaseAcks() {
+			retry = time.After(ackRetryDelay)
+		}
+		if h.activeHoles.Load() > 0 {
+			sweep.arm(h.ackSweepInterval())
+		} else {
+			sweep.disarm()
+		}
+	}
+}
+
+// ackSweepInterval is the ghost-hole sweep period: ackWait/2 within [10ms, ackSweepMax].
+func (h *hub) ackSweepInterval() time.Duration {
+	return min(max(h.ackWait/2, 10*time.Millisecond), ackSweepMax)
+}
+
+// flushAllHeld lets held deliveries through for every agent with holes or held items;
+// prune also drops ghost holes older than ackWait.
+func (h *hub) flushAllHeld(prune bool) {
+	for _, a := range h.snapshotAgents() {
+		a.mu.Lock()
+		if len(a.holes) > 0 || len(a.held) > 0 {
+			if prune {
+				h.pruneGhostHolesLocked(a, time.Now())
+			}
+			h.flushHeld(a)
+		}
+		a.mu.Unlock()
 	}
 }
 
@@ -1730,7 +1972,7 @@ func (h *hub) pruneGhostHolesLocked(a *agent, now time.Time) {
 		ghost := msg == nil && (rec == nil || rec.State == "acked" || rec.State == "released")
 		h.om.Unlock()
 		if ghost {
-			delete(a.holes, seq)
+			h.delHoleLocked(a, seq)
 			delete(a.holeIDs, seq)
 			changed = true
 		}
@@ -1747,7 +1989,7 @@ func (h *hub) clearAgentQueueHoles(agentKey string, release []ownRec, dropAssign
 	}
 	a.mu.Lock()
 	for _, rec := range release {
-		delete(a.holes, rec.Seq)
+		h.delHoleLocked(a, rec.Seq)
 		if dropAssigned {
 			delete(a.assignedQ, rec.Seq)
 		}
@@ -1955,7 +2197,7 @@ func (h *hub) rebuildAgentHoles(now time.Time) {
 		}
 		// at-risk holes are rebuilt for every unacked message; after restart the recorded
 		// owner is waited for (no reroute at restart).
-		a.holes[o.Seq] = now
+		h.addHoleLocked(a, o.Seq, now)
 		a.holeIDs[o.Seq] = o.ID
 		a.mu.Unlock()
 	}
@@ -1964,7 +2206,7 @@ func (h *hub) rebuildAgentHoles(now time.Time) {
 const (
 	defaultHubTeamCap        = 50
 	defaultHubBroadcastRate  = 10.0
-	defaultHubKeepalive      = 15 * time.Second
+	defaultHubKeepalive      = 30 * time.Second
 	defaultOwnerlessNakDelay = 30 * time.Second
 	defaultReconnectWait     = 8 * time.Second
 	ownerlessParkCap         = 4096
@@ -2049,6 +2291,8 @@ func newHub(s *Server, cfg hubConfig) (*hub, error) {
 		parked:       map[string]*parkedTeam{},
 		parkDraining: map[string]bool{},
 		stopCh:       make(chan struct{}),
+		ackNotify:    make(chan struct{}, 1),
+		ckptNotify:   make(chan struct{}, 1),
 	}
 	if err := h.loadCheckpoints(); err != nil {
 		return nil, err
@@ -2143,6 +2387,12 @@ func (h *hub) snapshotMarks(store *map[string]uint64, mark func(*agent) uint64) 
 }
 
 func (h *hub) writeCheckpoint() {
+	h.writeCheckpointMaybe(true)
+}
+
+// writeCheckpointMaybe writes the merged checkpoint; unless force is set it skips the disk
+// write when the bytes equal the last write, so an idle hub does no checkpoint I/O.
+func (h *hub) writeCheckpointMaybe(force bool) {
 	cursors := h.snapshotCheckpoints()
 	acked := h.snapshotMarks(&h.ackedCkpt, func(a *agent) uint64 { return a.ackedDirect })
 	m := make(map[string]uint64, len(cursors)+len(acked))
@@ -2158,26 +2408,50 @@ func (h *hub) writeCheckpoint() {
 	if err != nil {
 		return
 	}
+	h.ckptWriteMu.Lock()
+	defer h.ckptWriteMu.Unlock()
+	if !force && h.lastCkpt != nil && bytes.Equal(b, h.lastCkpt) {
+		return
+	}
 	t0 := time.Now()
 	tmp := h.checkpointPath + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err == nil {
-		_ = os.Rename(tmp, h.checkpointPath)
+		if os.Rename(tmp, h.checkpointPath) == nil {
+			h.lastCkpt = b
+		}
 	}
 	h.checkpointWrites.Add(1)
 	h.checkpointNanos.Add(time.Since(t0).Nanoseconds())
 	h.checkpointBytes.Store(int64(len(b)))
 }
 
+// markCkptDirty records that a checkpointed mark advanced and wakes the checkpoint loop; a
+// mark that is already pending costs only the atomic swap.
+func (h *hub) markCkptDirty() {
+	if !h.ckptDirty.Swap(true) {
+		poke(h.ckptNotify)
+	}
+}
+
+// checkpointLoop writes the checkpoint at most once per checkpointInterval, and only after a
+// mark advanced: a wakeup arms one coalescing timer, the dirty flag is cleared before the
+// snapshot so an advance during the write marks it again. An idle hub does nothing.
 func (h *hub) checkpointLoop() {
-	t := time.NewTicker(h.checkpointInterval)
-	defer t.Stop()
+	var window idleTimer
+	defer window.disarm()
 	for {
 		select {
 		case <-h.stopCh:
 			return
-		case <-t.C:
+		case <-h.ckptNotify:
+			h.ckptWakes.Add(1)
+			window.arm(h.checkpointInterval)
+		case <-window.C:
+			h.ckptWakes.Add(1)
+			window.fired()
+			h.ckptDirty.Store(false)
+			h.writeCheckpointMaybe(false)
 		}
-		h.writeCheckpoint()
 	}
 }
 
@@ -2186,23 +2460,70 @@ func (h *hub) loadProcessed() {
 	if err != nil {
 		return
 	}
-	if n, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64); err == nil {
+	if n, ok := parseProcessed(b); ok {
 		h.processedSeq.Store(n)
 		h.oldProcessed = n
 	}
 }
 
+// parseProcessed reads the processed watermark file. A current record is
+// "%020d %08x\n" (digits, CRC-32 of the digits) and is accepted only when the CRC matches,
+// so a write torn by a crash reads as invalid (the watermark restarts at 0, as if the file
+// were missing) instead of a number above what was written. A legacy record (plain digits,
+// no CRC) is still accepted.
+func parseProcessed(b []byte) (uint64, bool) {
+	s := strings.TrimSpace(string(b))
+	digits, sum, hasSum := strings.Cut(s, " ")
+	if hasSum {
+		want, err := strconv.ParseUint(sum, 16, 32)
+		if err != nil || len(digits) != 20 || len(sum) != 8 || want != uint64(crc32.ChecksumIEEE([]byte(digits))) {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseUint(digits, 10, 64)
+	return n, err == nil
+}
+
 // noteProcessed persists a cheap global processed-stream watermark (no fsync). It lets
 // restart replay tell whether a queue message was never processed pre-crash (seq above
 // the old watermark) or is an out-of-order redelivery of an older processed message.
+// It stays synchronous (written before the batch returns) and rewrites one kept-open
+// file in place with a fixed-width "%020d %08x\n" record: a uint64 has at most 20 digits, so
+// each write covers the whole previous content (also a legacy unpadded value) and no
+// temp file or rename is needed per batch. The CRC lets load reject a torn write.
 func (h *hub) noteProcessed(seq uint64) {
 	if seq == 0 || seq <= h.processedSeq.Load() {
 		return
 	}
+	h.processedMu.Lock()
+	defer h.processedMu.Unlock()
+	if seq <= h.processedSeq.Load() {
+		return
+	}
 	h.processedSeq.Store(seq)
-	tmp := h.processedPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.FormatUint(seq, 10)), 0o600); err == nil {
-		_ = os.Rename(tmp, h.processedPath)
+	if h.processedF == nil {
+		f, err := os.OpenFile(h.processedPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			bridgeLog().Warn("hub.processed_open_failed", errAttr(err))
+			return
+		}
+		h.processedF = f
+	}
+	digits := fmt.Sprintf("%020d", seq)
+	rec := fmt.Sprintf("%s %08x\n", digits, crc32.ChecksumIEEE([]byte(digits)))
+	if _, err := h.processedF.WriteAt([]byte(rec), 0); err != nil {
+		bridgeLog().Warn("hub.processed_write_failed", errAttr(err))
+	}
+}
+
+// closeProcessed releases the processed watermark file.
+func (h *hub) closeProcessed() {
+	h.processedMu.Lock()
+	f := h.processedF
+	h.processedF = nil
+	h.processedMu.Unlock()
+	if f != nil {
+		_ = f.Close()
 	}
 }
 
