@@ -1,5 +1,5 @@
 import React, { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
-import { StreamStatus } from './api';
+import { StreamStatus, type WhoAmI } from './api';
 import {
   computeMetrics,
   observedTeams,
@@ -46,11 +46,12 @@ export const App: React.FC = () => {
     return <AdminConsole key={state.ready.token} token={state.ready.token} who={state.ready.who} onSignOut={signOut} />;
   }
   const deliveryEnabled = state.ready.who.capabilities?.includes('delivery_v1') ?? false;
-  return <Board token={state.ready.token} draftToken={draft} onDraftToken={typeToken} deliveryEnabled={deliveryEnabled} />;
+  return <Board token={state.ready.token} identity={state.ready.who} draftToken={draft} onDraftToken={typeToken} deliveryEnabled={deliveryEnabled} />;
 };
 
-const Board: React.FC<{ token: string; draftToken: string; onDraftToken: (t: string) => void; deliveryEnabled: boolean }> = ({
+const Board: React.FC<{ token: string; identity: WhoAmI; draftToken: string; onDraftToken: (t: string) => void; deliveryEnabled: boolean }> = ({
   token,
+  identity,
   draftToken,
   onDraftToken,
   deliveryEnabled,
@@ -160,6 +161,7 @@ const Board: React.FC<{ token: string; draftToken: string; onDraftToken: (t: str
             teamFocus={teamFocus || undefined}
             nowMs={nowMs}
             operatorToken={operatorToken}
+            identity={identity}
             deliveryEnabled={deliveryEnabled}
             onNotice={setNotice}
             onReviewsChanged={() => refreshReviews(operatorToken)}

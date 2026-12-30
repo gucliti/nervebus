@@ -49,9 +49,11 @@ Three distinct version/capability concepts exist — do not conflate them:
        "last_seq": 42,
        "review_kv": "ok",
        "capabilities": ["presence_v1"],
-       "auth_source": "kv"
+       "auth_source": "kv",
+       "stream_epoch": "2026-12-22T15:00:00.123456789Z"
      }
      ```
+   - Optional `stream_epoch` is the `AGENTS_STREAM` creation time from JetStream (`info.Created`, RFC3339Nano). It is stable across bridge restarts on the same store and changes when the stream is deleted and recreated; cursor-based clients compare it to detect a reset even if `last_seq` has already grown past their saved position. Clients MUST ignore it when absent.
 2. **Authenticated identity & capability check (`GET /api/whoami`, `Cache-Control: no-store`):**
    - Send `Authorization: Bearer <token>`.
    - Returns caller identity (`role`, `name`, `team`, `allowed_teams`, `allowed_workspaces`, `default_ws`), `auth_enabled`, `auth_source` (`file | kv | none`), `bridge_version`, `protocol_version`, and `capabilities`.
@@ -314,8 +316,8 @@ Use this profile for standalone specialist daemons (Python, Go, Rust, Node, etc.
 3. **Handle, Deduplicate, and Guard Against Self-Loops (Client Responsibility):**
    - **At-least-once delivery:** Deduplicate side effects by `env.id` (persist seen IDs locally if side effects are non-idempotent; `env.id` can reappear after reconnects or restarts).
    - **Self-echo & self-reply prevention:** `bus-bridge` **does** deliver an agent's own `broadcast` and own `direct` messages back on `/hub/agent`, and can assign an agent's own `queue` message back to it. Compare full `(env.team, env.ws, env.from)` against `(self.team, self.ws, self.agent)` (never `from` alone):
-     - **Own `broadcast` (`kind == "b"`):** Ignore without acking.
-     - **Own `direct` (`kind == "d"`):** Record `env.id` as seen **before** acking, then `POST /hub/ack` and skip processing (behavior of Pi and DSH; note `nervebus run` currently skips own broadcast only and passes own direct to its dispatch path). Skipping without acking leaves the message pending and causes endless redelivery.
+     - **Own `broadcast` (`kind == "b"`):** Skip processing. The bridge ignores acks for broadcast frames (a broadcast has no per-agent ack state), so a client does not need to ack it; `nervebus run` queues an ack anyway, which is harmless.
+     - **Own `direct` (`kind == "d"`):** Record `env.id` as seen **before** acking, then `POST /hub/ack` and skip processing (behavior of Pi, DSH and `nervebus run`; the runner also records the id in its dedup store first). Skipping without acking leaves the message pending and causes endless redelivery.
      - **Own `queue` (`kind == "q"`):** Do **not** drop solely because sender equals self.
      - **Self-targeted replies:** Always refuse to publish a `delivery: "direct"` reply whose resolved target equals `(self.team, self.ws, self.agent)`.
    - **Replying & Relaying (`POST /api/events`):**
@@ -495,7 +497,7 @@ Use this bounded local verification checklist against a dedicated, pre-provision
   2. `POST /hub/join` -> `202` (`joined: true`, `ttl_ms`).
   3. Open `GET /hub/agent` -> `200`, line-buffered NDJSON parser ignores empty lines.
   4. Deliver one `queue` message (use a second helper `agent` token in the test team to verify genuine non-self delivery; with one identity you can test self-queue and self-echo rules only) -> receive `kind: "q"` frame -> `POST /hub/ack` -> verify `id` is present in returned array.
-  5. Verify self-echo handling (ignore own `broadcast` without ack; refuse self-targeted `direct` reply), duplicate `env.id` dedup, `403` `"join required..."` recovery via `POST /hub/join`, clean EOF reconnect, and `401` stop.
+  5. Verify self-echo handling (skip own `broadcast`; for own `direct`, record the id, `POST /hub/ack`, then skip; refuse self-targeted `direct` reply), duplicate `env.id` dedup, `403` `"join required..."` recovery via `POST /hub/join`, clean EOF reconnect, and `401` stop.
   6. `POST /hub/leave` -> `200` (`left: true`).
 - **Profile 3 (Observer):**
   1. `GET /api/whoami` -> `role: "observer"`.

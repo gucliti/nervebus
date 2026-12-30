@@ -18,6 +18,16 @@ fi
 for f in bin/bus-bridge bin/nats-server web/dist/index.html; do
   [ -e "$ROOT/$f" ] || { echo "smoke-board: $f is missing; run 'make build' first" >&2; exit 2; }
 done
+# Refuse a stale Board build: it would test old markup and fail on checks for new controls.
+WEB_SOURCES=("$ROOT/web/src" "$ROOT/web/index.html" "$ROOT/web/package.json")
+for f in "$ROOT"/web/tsconfig*.json "$ROOT"/web/vite.config.*; do
+  [ -e "$f" ] && WEB_SOURCES+=("$f")
+done
+STALE="$(find "${WEB_SOURCES[@]}" -newer "$ROOT/web/dist/index.html" -print -quit 2>/dev/null || true)"
+if [ -n "$STALE" ]; then
+  echo "smoke-board: web/dist is older than $STALE; run 'make build-web' (or 'make build') first" >&2
+  exit 1
+fi
 command -v node >/dev/null || { echo "smoke-board: node (22+) is required" >&2; exit 2; }
 
 TMP="$(mktemp -d)"

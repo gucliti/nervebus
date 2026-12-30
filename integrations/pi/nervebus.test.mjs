@@ -547,6 +547,9 @@ async function testQueueDedupRetry() {
 		await waitFor(() => sent.length >= 2);
 		await new Promise((r) => setTimeout(r, 100)); // a duplicate, if any, would land here
 		assert.equal(sent.length, 2, `expected 2 unique wakeups, got ${sent.length}`);
+		assert.match(sent[0].msg.content, /^\[Nervebus\] from \S+ -> you \(team-a\/ws-a\/pi_a\) \(id=evt_msg_1/);
+		assert.match(sent[0].msg.content, /\(TOKEN: APPROVE\|REQUEST_CHANGES\|PASS\|FAIL\|DONE\|BLOCKED\|INFO\); <=12 logical lines/);
+		assert.doesNotMatch(sent[0].msg.content, /review:APPROVE|task:DONE/);
 		assert.match(sent[0].msg.content, /id=evt_msg_1/);
 		assert.match(sent[0].msg.content, /Format: `STATUS: <TOKEN> - <headline>`/);
 		assert.match(sent[1].msg.content, /id=evt_msg_2/);

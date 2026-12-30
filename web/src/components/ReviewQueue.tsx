@@ -1,70 +1,122 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useSyncExternalStore } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
   ShieldAlert,
+  Undo2,
   XCircle,
 } from 'lucide-react';
 import { ReviewRecord } from '../types';
-import { approveReview, rejectReview } from '../api';
+import type { WhoAmI } from '../api';
 import { safeHref } from '../safeUrl';
 import { safeFormatJSON } from '../safeJson';
-import { withBusy, withFeedback, withoutFeedback, type BusySet, type FeedbackMap } from '../reviewState';
+import { ReviewController, reviewPermissions, type ReviewPermissions, type ReviewState } from '../reviewController';
 
 interface Props {
   reviews: ReviewRecord[];
   operatorToken?: string;
+  /** Verified identity; without it every action is offered, as in --no-auth mode. */
+  identity?: WhoAmI;
   onNotice: (msg: string) => void;
   onChanged: () => void;
 }
 
-export const ReviewQueue: React.FC<Props> = ({
-  reviews,
-  operatorToken,
-  onNotice,
-  onChanged,
-}) => {
-  const [rejectDraftId, setRejectDraftId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<FeedbackMap>({});
-  const [busy, setBusy] = useState<BusySet>(new Set());
+function useReviewController(props: Props): [ReviewController, ReviewState] {
+  const hooks = useRef({ notice: props.onNotice, changed: props.onChanged });
+  hooks.current = { notice: props.onNotice, changed: props.onChanged };
+  const ctl = useMemo(
+    () => new ReviewController(props.operatorToken, { notice: (m) => hooks.current.notice(m), changed: () => hooks.current.changed() }),
+    [props.operatorToken],
+  );
+  return [ctl, useSyncExternalStore(ctl.subscribe, ctl.getState, ctl.getState)];
+}
 
-  const sorted = [...reviews].sort((a, b) => {
+function sortReviews(reviews: ReviewRecord[]): ReviewRecord[] {
+  return [...reviews].sort((a, b) => {
     if (a.status === 'pending' && b.status !== 'pending') return -1;
     if (a.status !== 'pending' && b.status === 'pending') return 1;
     return b.draft.ts.localeCompare(a.draft.ts);
   });
+}
 
-  const handleApprove = async (rec: ReviewRecord) => {
-    setBusy((b) => withBusy(b, rec.draftId, true));
-    try {
-      const res = await approveReview(rec.draftId, operatorToken);
-      onNotice(
-        `Approved by ${res.approved_by} & forwarded to ${rec.draft.to_team || rec.draft.to_ws || rec.draft.ws}`,
-      );
-    } catch (err) {
-      onNotice(`Approve failed: ${(err as Error).message}`);
-    } finally {
-      setBusy((b) => withBusy(b, rec.draftId, false));
-      onChanged();
-    }
-  };
+interface ActionsProps {
+  rec: ReviewRecord;
+  perms: ReviewPermissions;
+  ctl: ReviewController;
+  st: ReviewState;
+}
 
-  const handleReject = async (rec: ReviewRecord) => {
-    const text = (feedback[rec.draftId] ?? '').trim();
-    if (!text) return;
-    setBusy((b) => withBusy(b, rec.draftId, true));
-    try {
-      await rejectReview(rec.draftId, text, operatorToken);
-      setFeedback((f) => withoutFeedback(f, rec.draftId));
-      setRejectDraftId((cur) => (cur === rec.draftId ? null : cur));
-      onNotice(`Rejected draft & notified ${rec.draft.from}`);
-    } catch (err) {
-      onNotice(`Reject failed: ${(err as Error).message}`);
-    } finally {
-      setBusy((b) => withBusy(b, rec.draftId, false));
-      onChanged();
-    }
-  };
+const ReviewActions: React.FC<ActionsProps> = ({ rec, perms, ctl, st }) => {
+  const id = rec.draftId;
+  const busy = st.busy.has(id);
+  const expired = rec.expired === true;
+  if (!perms.canApprove && !perms.canReject && !perms.canWithdraw) return null;
+  return (
+    <div className="mt-3 space-y-2">
+      <div className="flex gap-2">
+        {perms.canApprove && (
+          <button
+            disabled={busy || expired}
+            title={expired ? 'Draft expired: reject or withdraw it to clear' : undefined}
+            onClick={() => ctl.approve(rec)}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+          >
+            <CheckCircle2 className="h-4 w-4" />
+            Approve & Forward
+          </button>
+        )}
+        {perms.canReject && (
+          <button
+            disabled={busy}
+            onClick={() => ctl.toggleReject(id)}
+            className="flex items-center justify-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-sm font-medium text-rose-700 hover:bg-rose-100"
+          >
+            <XCircle className="h-4 w-4" />
+            Reject
+          </button>
+        )}
+        {perms.canWithdraw && (
+          <button
+            disabled={busy}
+            title="Withdraw this draft without notifying anyone"
+            onClick={() => ctl.withdraw(rec)}
+            className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+          >
+            <Undo2 className="h-4 w-4" />
+            Withdraw
+          </button>
+        )}
+      </div>
+      {perms.canReject && st.rejectDraftId === id && <RejectForm rec={rec} ctl={ctl} st={st} />}
+    </div>
+  );
+};
+
+const RejectForm: React.FC<Omit<ActionsProps, 'perms'>> = ({ rec, ctl, st }) => {
+  const id = rec.draftId;
+  const text = st.feedback[id] ?? '';
+  return (
+    <div className="flex gap-2">
+      <input
+        value={text}
+        onChange={(e) => ctl.setFeedback(id, e.target.value)}
+        placeholder="Revision feedback for local agent..."
+        className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-rose-500 focus:outline-none"
+      />
+      <button
+        disabled={!text.trim() || st.busy.has(id)}
+        onClick={() => ctl.reject(rec)}
+        className="rounded-lg bg-rose-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+      >
+        Send
+      </button>
+    </div>
+  );
+};
+
+export const ReviewQueue: React.FC<Props> = (props) => {
+  const [ctl, st] = useReviewController(props);
+  const sorted = sortReviews(props.reviews);
 
   if (sorted.length === 0) {
     return (
@@ -172,49 +224,12 @@ export const ReviewQueue: React.FC<Props> = ({
             )}
 
             {isPending && (
-              <div className="mt-3 space-y-2">
-                <div className="flex gap-2">
-                  <button
-                    disabled={busy.has(rec.draftId) || isExpired}
-                    title={isExpired ? 'Draft expired: reject it to clear' : undefined}
-                    onClick={() => handleApprove(rec)}
-                    className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-                  >
-                    <CheckCircle2 className="h-4 w-4" />
-                    Approve & Forward
-                  </button>
-                  <button
-                    disabled={busy.has(rec.draftId)}
-                    onClick={() =>
-                      setRejectDraftId(
-                        rejectDraftId === rec.draftId ? null : rec.draftId,
-                      )
-                    }
-                    className="flex items-center justify-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-sm font-medium text-rose-700 hover:bg-rose-100"
-                  >
-                    <XCircle className="h-4 w-4" />
-                    Reject
-                  </button>
-                </div>
-
-                {rejectDraftId === rec.draftId && (
-                  <div className="flex gap-2">
-                    <input
-                      value={feedback[rec.draftId] ?? ''}
-                      onChange={(e) => setFeedback((f) => withFeedback(f, rec.draftId, e.target.value))}
-                      placeholder="Revision feedback for local agent..."
-                      className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-rose-500 focus:outline-none"
-                    />
-                    <button
-                      disabled={!(feedback[rec.draftId] ?? '').trim() || busy.has(rec.draftId)}
-                      onClick={() => handleReject(rec)}
-                      className="rounded-lg bg-rose-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-rose-700 disabled:opacity-50"
-                    >
-                      Send
-                    </button>
-                  </div>
-                )}
-              </div>
+              <ReviewActions
+                rec={rec}
+                perms={reviewPermissions(props.identity, rec)}
+                ctl={ctl}
+                st={st}
+              />
             )}
           </div>
         );

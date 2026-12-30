@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   dispatchSSEFrame,
   parseSSEFrame,
   PostEventResponse,
   StreamResetInfo,
+  withdrawReview,
 } from './api';
 import { PresenceSnapshot } from './types';
 import apiContract from '../../internal/api/testdata/api_contract.json';
@@ -70,5 +71,46 @@ describe('parseSSEFrame', () => {
     const crlf = parseSSEFrame('id: 77\r\nevent: msg\r\ndata: {"id":"evt_77",\r\ndata: "ts":"2026-12-22T15:00:00Z","ws":"w","from":"a","kind":"event","state":"idle"}');
     expect(crlf.id).toBe('77');
     expect(crlf.env?.id).toBe('evt_77');
+  });
+});
+
+describe('withdrawReview', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const stub = (status: number, body: unknown) => {
+    const fn = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify(body), { status }));
+    vi.stubGlobal('fetch', fn);
+    return fn;
+  };
+
+  it('sends DELETE to the escaped path with Bearer auth and no Content-Type', async () => {
+    const ok = { ok: true, draft_id: 'd/1', status: 'withdrawn', withdrawn_by: 'pi_fe', withdrawn_at: '2026-01-01T00:00:00Z' };
+    const fn = stub(200, ok);
+    await expect(withdrawReview('d/1', 'tok')).resolves.toEqual(ok);
+    const [url, init] = fn.mock.calls[0];
+    expect(url).toBe('/api/reviews/d%2F1');
+    expect(init?.method).toBe('DELETE');
+    expect(init?.headers).toEqual({ Authorization: 'Bearer tok' });
+    expect(init?.body).toBeUndefined();
+  });
+
+  it('omits Authorization without a token', async () => {
+    const fn = stub(200, {});
+    await withdrawReview('d1');
+    expect(fn.mock.calls[0][1]?.headers).toEqual({});
+  });
+
+  it.each([
+    [403, 'forbidden: out of scope'],
+    [409, 'review draft was already approved'],
+    [404, 'review draft not found'],
+    [503, 'review withdraw failed'],
+  ])('surfaces the JSON error of a %i', async (status, error) => {
+    stub(status, { error });
+    await expect(withdrawReview('d1', 't')).rejects.toThrow(error);
+  });
+
+  it('falls back to the status code when the error body is not JSON', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('boom', { status: 502 })));
+    await expect(withdrawReview('d1', 't')).rejects.toThrow('HTTP 502');
   });
 });

@@ -1,4 +1,4 @@
-.PHONY: help build build-go build-web dist test test-race test-web test-pi test-dsh vet staticcheck lint-go lint-sh check gate audit smoke-board hygiene dev dev-web run-nats run-bridge run-bridge-auth run-sim run-web demo-pingpong clean clean-data
+.PHONY: help build build-go build-web dist test test-race test-web test-pi test-dsh test-conformance vet staticcheck lint-go lint-sh lint-skill check gate audit smoke-board drill-backup test-observer review-digest hygiene dev dev-web run-nats run-bridge run-bridge-auth run-sim run-web demo-pingpong clean clean-data
 
 NATS_ADDR   ?= 127.0.0.1:4222
 NATS_URL    ?= nats://$(NATS_ADDR)
@@ -8,7 +8,7 @@ MSGBUS_URL  ?= http://$(BRIDGE_ADDR)
 AUTH_FILE   ?= ./auth.example.json
 HUB_LEDGER  ?= ./jetstream/hub-ledger.log
 SIM_INTERVAL ?= 4s
-BASE_VERSION := $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.2.0)
+BASE_VERSION := $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.2.2)
 EXACT_TAG    := $(shell git describe --tags --exact-match 2>/dev/null || true)
 GIT_SHA      := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 VERSION      ?= $(if $(EXACT_TAG),$(EXACT_TAG),v$(BASE_VERSION)-dev+$(GIT_SHA))
@@ -45,6 +45,12 @@ test-pi: ## Run Pi extension regression tests (skips if Pi is not installed)
 test-dsh: ## Run DeepSeek Harness plugin regression tests
 	timeout 60 node integrations/dsh/nervebus.test.mjs
 
+test-conformance: ## Black-box conformance: PROTOCOL section 10 on a real temp bridge, then the reference shim behind a fault-injecting proxy (needs python3 >= 3.8, go and nats-server)
+	@command -v python3 >/dev/null 2>&1 || { echo "test-conformance: python3 (>= 3.8) not found"; exit 1; }
+	@python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || { echo "test-conformance: python3 >= 3.8 required"; exit 1; }
+	@command -v "$(NATS_BIN)" >/dev/null 2>&1 || { echo "test-conformance: nats-server not found ($(NATS_BIN))"; exit 1; }
+	@NATS_SERVER_BIN="$(NATS_BIN)" python3 scripts/conformance-test.py
+
 vet: ## Run go vet across all Go packages
 	go vet ./...
 
@@ -56,7 +62,7 @@ staticcheck: ## Run staticcheck across all Go packages (if installed)
 		exit 1; \
 	fi
 
-check: vet staticcheck ## Run Go vet, staticcheck, then race tests, Vitest, Pi/DSH tests, golangci-lint and shellcheck in parallel
+check: vet staticcheck ## Run Go vet, staticcheck, then race tests, Vitest, Pi/DSH tests, golangci-lint and shellcheck in parallel, then test-conformance serially (SKIP when python3 or nats-server is missing)
 	@set -u; \
 	LOGDIR=$$(mktemp -d); pids=""; done=0; \
 	tree() { command -v pgrep >/dev/null 2>&1 || return 0; for c in $$(pgrep -P "$$1" 2>/dev/null); do tree "$$c"; echo "$$c"; done; }; \
@@ -64,16 +70,22 @@ check: vet staticcheck ## Run Go vet, staticcheck, then race tests, Vitest, Pi/D
 		kill -TERM $$all 2>/dev/null; sleep 0.5; kill -KILL $$all 2>/dev/null; true; }; \
 	trap '[ "$$done" = 1 ] || reap; rm -rf "$$LOGDIR"' EXIT; \
 	trap 'exit 130' INT; trap 'exit 143' TERM; \
-	for t in test-race test-web test-pi test-dsh lint-go lint-sh; do \
+	for t in test-race test-web test-pi test-dsh lint-go lint-sh lint-skill; do \
 		( $(MAKE) --no-print-directory $$t > "$$LOGDIR/$$t.log" 2>&1; echo $$? > "$$LOGDIR/$$t.rc" ) & \
 		pids="$$pids $$!"; \
 	done; \
 	wait; done=1; \
 	rc=0; \
-	for t in test-race test-web test-pi test-dsh lint-go lint-sh; do \
+	for t in test-race test-web test-pi test-dsh lint-go lint-sh lint-skill; do \
 		echo "==> $$t (exit $$(cat "$$LOGDIR/$$t.rc"))"; cat "$$LOGDIR/$$t.log"; \
 		[ "$$(cat "$$LOGDIR/$$t.rc")" = 0 ] || rc=1; \
 	done; \
+	if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' && command -v "$(NATS_BIN)" >/dev/null 2>&1; then \
+		echo "==> test-conformance (serial, after the parallel jobs)"; \
+		$(MAKE) --no-print-directory test-conformance || rc=1; \
+	else \
+		echo "==> test-conformance (SKIP: python3 >= 3.8 or nats-server not found)"; \
+	fi; \
 	exit $$rc
 
 gate: check ## Full shift-left quality gate (check + ripwire lint, quality-delta & doc-drift)
@@ -125,6 +137,30 @@ audit: ## Optional deep audit (not in gate): vet, staticcheck and any installed 
 smoke-board: ## Optional local browser smoke of the built Board in blood-browser (not in gate; needs make build and blood-browser on PATH, in ~/.local/bin or via BLOOD_BROWSER)
 	@./scripts/smoke-board.sh
 
+drill-backup: ## Optional cold backup/restore drill on a throwaway stack (not in gate; needs nats-server and bin/bus-bridge or go)
+	@python3 scripts/backup-restore-drill.py
+
+test-observer: ## Optional end-to-end test of examples/observer-tools on a throwaway stack (not in gate; needs nats-server, go or bin binaries)
+	@python3 scripts/observer-tools-test.py
+
+review-digest: ## Print the exact-digest block for a review request (HEAD, status, diff and untracked sha256; optional REVIEW_EXCLUDE=<regex> excludes extra local files)
+	@echo "HEAD: $$(git rev-parse HEAD) ($$(git rev-parse --short HEAD))"; \
+	echo "STATUS:"; \
+	if [ -n "$(REVIEW_EXCLUDE)" ]; then \
+		git status -s | grep -vE '$(REVIEW_EXCLUDE)' || true; \
+	else \
+		git status -s; \
+	fi; \
+	echo "GIT_DIFF_SHA256: $$(git diff | sha256sum | awk '{print $$1}')"; \
+	echo "UNTRACKED_SHA256:"; \
+	( if [ -n "$(REVIEW_EXCLUDE)" ]; then \
+		git ls-files --others --exclude-standard | grep -vE '$(REVIEW_EXCLUDE)' || true; \
+	else \
+		git ls-files --others --exclude-standard; \
+	fi ) | LC_ALL=C sort | while IFS= read -r f; do \
+		[ -n "$$f" ] && echo "$$f $$(sha256sum "$$f" | awk '{print $$1}')"; \
+	done
+
 lint-go: ## Run golangci-lint with .golangci.yml (skipped when not installed; fails when built with an older Go than go.mod)
 	@if command -v golangci-lint >/dev/null 2>&1; then \
 		./scripts/tool-fresh.sh "$$(command -v golangci-lint)" || { echo "lint-go: rebuild golangci-lint"; exit 1; }; \
@@ -140,19 +176,28 @@ lint-sh: ## Run shellcheck on scripts/*.sh (skipped when not installed)
 		echo "shellcheck not found on PATH"; \
 	fi
 
-hygiene: ## Scan HEAD filenames + pending added lines for secret shapes, internal doc names/IDs and unintended new .md (opt-in; not in gate)
+lint-skill: ## Lint skills/nervebus (size budget, frontmatter, references links, no orphans)
+	@./scripts/lint-skill.sh
+
+hygiene: ## Scan every commit in $(HYGIENE_BASE)..HEAD plus worktree/untracked for secret shapes, internal doc names/IDs and unintended new .md (opt-in; not in gate; base defaults to origin/main, fail-closed)
 	@set -eu; \
 	REPO="$${HYGIENE_REPO:-.}"; \
-	echo "==> hygiene: filenames"; \
-	PENDING_NEW=$$(git -C "$$REPO" diff --name-only --diff-filter=A HEAD; git -C "$$REPO" ls-files --others --exclude-standard); \
-	HEAD_NEW=$$(git -C "$$REPO" diff-tree --root --no-commit-id --name-only --diff-filter=A -r HEAD); \
-	BAD_MD=$$(printf '%s\n' "$$PENDING_NEW" "$$HEAD_NEW" | grep -E '[.]md$$' | grep -vE '(^|/)README[.]md$$|^docs/PROTOCOL[.]md$$' || true); \
+	BASE="$${HYGIENE_BASE:-origin/main}"; \
+	if ! git -C "$$REPO" rev-parse --verify --quiet "$$BASE^{commit}" >/dev/null; then \
+		echo "hygiene: cannot resolve base '$$BASE' (fetch origin or set HYGIENE_BASE=<rev>); refusing to scan less than the full range"; exit 1; \
+	fi; \
+	echo "==> hygiene: filenames ($$BASE..HEAD, worktree, untracked)"; \
+	RANGE_ADDED=$$(git -C "$$REPO" log --format= -m --name-only --diff-filter=A --no-renames "$$BASE..HEAD"); \
+	RANGE_ALL=$$(git -C "$$REPO" log --format= -m --name-only --no-renames "$$BASE..HEAD"); \
+	PENDING_NEW=$$(git -C "$$REPO" diff --no-renames --name-only --diff-filter=A HEAD; git -C "$$REPO" ls-files --others --exclude-standard); \
+	BAD_MD=$$(printf '%s\n' "$$PENDING_NEW" "$$RANGE_ADDED" | grep -E '[.]md$$' | grep -vE '(^|/)README[.]md$$|^docs/PROTOCOL[.]md$$|^skills/nervebus/references/[a-z0-9_-]+[.]md$$' || true); \
 	if [ -n "$$BAD_MD" ]; then echo "hygiene: unintended new markdown: $$BAD_MD"; exit 1; fi; \
-	CHANGED=$$(git -C "$$REPO" diff --name-only HEAD; git -C "$$REPO" diff-tree --root --no-commit-id --name-only -r HEAD; printf '%s\n' "$$PENDING_NEW"); \
+	CHANGED=$$(git -C "$$REPO" diff --name-only HEAD; printf '%s\n' "$$RANGE_ALL" "$$PENDING_NEW"); \
 	BAD_NAME=$$(printf '%s\n' "$$CHANGED" | grep -E 'TECH[_]DEBT|CHANGE[L]OG|REVIEW-[0-9]{4}|PLAN[_]ONBOARDING|[.]adr/|[.]env$$|auth[.]json$$|[.](pem|key)$$' || true); \
 	if [ -n "$$BAD_NAME" ]; then echo "hygiene: internal doc or secret-shaped filename: $$BAD_NAME"; exit 1; fi; \
-	echo "==> hygiene: added lines"; \
-	HITS=$$( { git -C "$$REPO" diff --no-color --unified=0 HEAD | awk '/^diff --git /{h=0; next} /^@@/{h=1; next} h && /^\+/{print substr($$0,2)}'; \
+	echo "==> hygiene: added lines (each commit in range, then worktree and untracked)"; \
+	HITS=$$( { git -C "$$REPO" log --format='commit %H' --no-color --unified=0 -p -m --no-renames "$$BASE..HEAD" | awk '/^(commit |diff --git )/{h=0; next} /^@@/{h=1; next} h && /^\+/{print substr($$0,2)}'; \
+	  git -C "$$REPO" diff --no-color --unified=0 HEAD | awk '/^diff --git /{h=0; next} /^@@/{h=1; next} h && /^\+/{print substr($$0,2)}'; \
 	  (cd "$$REPO" && git ls-files -z --others --exclude-standard | xargs -0 -r sed 's/^/+/'); } | \
 	  grep -nE 'TECH[_]DEBT|CHANGE[L]OG|REVIEW-[0-9]{4}|PLAN[_]ONBOARDING|[.]adr/|ADR-[0-9]{4}|(^|[^[:alnum:]_])B[1-6]([^[:alnum:]_]|$$)|Lead[e]rs|BEGIN[[:space:]]+(RSA|EC|OPENSSH|DSA)[[:space:]]+PRIVATE|nats://[[:alnum:]_]+:[^@[:space:]]+@|Bearer[[:space:]]+[A-Za-z0-9._-]{20,}|(passw(or)?d|secr[e]t|api[_-]key|access[_-]token)[[:space:]]*[:=][[:space:]]*[^[:space:],;]{8,}' || true); \
 	if [ -n "$$HITS" ]; then echo "hygiene: leaked secrets / internal references in added lines:"; echo "$$HITS"; exit 1; fi; \

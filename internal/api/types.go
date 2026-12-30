@@ -47,6 +47,9 @@ type HealthResponse struct {
 	ReviewKV        string   `json:"review_kv,omitempty"`
 	Capabilities    []string `json:"capabilities,omitempty"`
 	AuthSource      string   `json:"auth_source,omitempty"` // file | kv | none
+	// StreamEpoch is the JetStream stream creation time: it changes when AGENTS_STREAM
+	// is deleted and recreated, even if last_seq later grows past an old cursor.
+	StreamEpoch string `json:"stream_epoch,omitempty"`
 }
 
 // DeliveryItem represents a single delivered hub frame handed to the runner's dispatch path.

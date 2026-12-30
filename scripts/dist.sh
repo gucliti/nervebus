@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${DIST_DIR:-$ROOT/dist}"
 TARGETOS="${TARGETOS:-linux}"
 TARGETARCH="${TARGETARCH:-amd64}"
-BASE_VERSION="$(tr -d '[:space:]' <"$ROOT/VERSION" 2>/dev/null || echo 0.2.0)"
+BASE_VERSION="$(tr -d '[:space:]' <"$ROOT/VERSION" 2>/dev/null || echo 0.2.2)"
 EXACT_TAG="$(git -C "$ROOT" describe --tags --exact-match 2>/dev/null || true)"
 GIT_SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)"
 VERSION="${VERSION:-${EXACT_TAG:-v${BASE_VERSION}-dev+${GIT_SHA}}}"
@@ -80,7 +80,7 @@ BUNDLE_NAME="nervebus-${VERSION}-${TARGETOS}-${TARGETARCH}"
 TARBALL="${BUNDLE_NAME}.tar.gz"
 STAGE="$DIST_DIR/$BUNDLE_NAME"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/bin" "$STAGE/web" "$STAGE/scripts" "$STAGE/docs" "$STAGE/skills/nervebus" "$STAGE/integrations/pi" "$STAGE/integrations/dsh/locale" "$DIST_DIR"
+mkdir -p "$STAGE/bin" "$STAGE/web" "$STAGE/scripts" "$STAGE/docs" "$STAGE/skills/nervebus" "$STAGE/integrations/pi" "$STAGE/integrations/dsh/locale" "$STAGE/examples/reference-shim" "$STAGE/examples/observer-tools" "$DIST_DIR"
 
 echo "==> Building static Go binaries (${TARGETOS}/${TARGETARCH}, version=${VERSION})..."
 CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -ldflags="$GO_LDFLAGS" -o "$STAGE/bin/bus-bridge" "$ROOT/cmd/bridge"
@@ -95,7 +95,7 @@ chmod 0755 "$STAGE/scripts/dev.sh"
 cp "$ROOT/auth.example.json" "$STAGE/auth.example.json"
 cp "$ROOT/hub.env.example" "$STAGE/hub.env.example"
 cp "$ROOT/docs/PROTOCOL.md" "$STAGE/docs/PROTOCOL.md"
-cp "$ROOT/skills/nervebus/SKILL.md" "$STAGE/skills/nervebus/SKILL.md"
+cp -R "$ROOT/skills/nervebus/." "$STAGE/skills/nervebus/"
 cp "$ROOT/integrations/pi/nervebus.ts" "$STAGE/integrations/pi/nervebus.ts"
 cp "$ROOT/integrations/dsh/package.json" \
    "$ROOT/integrations/dsh/index.js" \
@@ -104,6 +104,10 @@ cp "$ROOT/integrations/dsh/package.json" \
    "$ROOT/integrations/dsh/README.md" \
    "$STAGE/integrations/dsh/"
 cp "$ROOT/integrations/dsh/locale/"*.json "$STAGE/integrations/dsh/locale/"
+cp "$ROOT/examples/reference-shim/nervebus_shim.py" "$ROOT/examples/reference-shim/README.md" "$STAGE/examples/reference-shim/"
+cp "$ROOT/examples/observer-tools/nervebus_notify.py" "$ROOT/examples/observer-tools/nervebus_digest.py" \
+   "$ROOT/examples/observer-tools/README.md" "$STAGE/examples/observer-tools/"
+chmod 0755 "$STAGE/examples/observer-tools/nervebus_notify.py" "$STAGE/examples/observer-tools/nervebus_digest.py"
 
 cat >"$STAGE/nervebus-up.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -130,9 +134,11 @@ with zero glibc/Go/Node/Docker dependencies (tested for RHEL 8+ / Ubuntu).
 
 - Letting an AI agent install this server? Hand it ./AGENT_INSTALL.md.
 - External HTTP wire contract (agents/CI): ./docs/PROTOCOL.md
-- Bundled agent skill (offline):           ./skills/nervebus/SKILL.md
+- Bundled agent skill (offline):           ./skills/nervebus/ (SKILL.md + references/)
 - Bundled Pi extension:                    ./integrations/pi/nervebus.ts
 - Bundled DeepSeek Harness (DSH) plugin:   ./integrations/dsh/
+- Python reference shim (not an SDK):      ./examples/reference-shim/ (stdlib only, Python 3.8+)
+- Read-only observer alerts and digest:   ./examples/observer-tools/ (stdlib only, Python 3.8+)
 
 1. Quick Start (Demo / Local Loopback)
    ./nervebus-up.sh
@@ -142,8 +148,9 @@ with zero glibc/Go/Node/Docker dependencies (tested for RHEL 8+ / Ubuntu).
 2. Recommended Setup (Private KV Auth + Structured JSON Logs)
    # Shared host: the MSGBUS_AUTH KV stores tokens in plaintext inside the JetStream data dir, so keep it private.
    umask 077
-   mkdir -p ~/.config/nervebus/agents ~/.local/share/nervebus/jetstream ~/.local/state/nervebus
-   chmod 700 ~/.config/nervebus ~/.config/nervebus/agents ~/.local/share/nervebus ~/.local/share/nervebus/jetstream ~/.local/state/nervebus
+   DATA="\${XDG_DATA_HOME:-\$HOME/.local/share}/nervebus/jetstream"
+   mkdir -p ~/.config/nervebus/agents "\$DATA" ~/.local/state/nervebus
+   chmod 700 ~/.config/nervebus ~/.config/nervebus/agents "\$DATA" "\$(dirname "\$DATA")" ~/.local/state/nervebus
    ./bin/nervebus auth add -file ~/.config/nervebus/auth.json -role admin    -name ops_admin -out ~/.config/nervebus/agents/admin.env
    ./bin/nervebus auth add -file ~/.config/nervebus/auth.json -role operator -name human_ops -ws "*" -out ~/.config/nervebus/agents/operator.env
    chmod 600 ~/.config/nervebus/auth.json ~/.config/nervebus/agents/*.env
@@ -390,7 +397,9 @@ Report back to the user:
 - Confirm \`~/.agents/skills/nervebus\` is symlinked to \`\$OPT_DIR/current/skills/nervebus\` (and note Pi/DSH plugin paths under \`\$OPT_DIR/current/integrations/\` if used).
 
 ## Recovery & Upgrades
-- **Upgrade**: unpack new tarball beside old -> stop Hub cleanly (\`SIGTERM\`) -> back up JetStream dir -> repoint \`current\` symlink -> restart -> verify \`nervebus health\`.
+- **Backup and upgrade state is four pieces, taken together with the Hub stopped (\`SIGTERM\`; a live copy is not consistent)**: the JetStream dir \`\$DATA\` (streams, \`MSGBUS_REVIEWS\` and the plaintext-token \`MSGBUS_AUTH\` KV), \`hub-ledger.log\` and \`hub-ledger.log.ckpt\` (both inside \`\$DATA\` by default) and \`auth.json\` (plus any \`-auth-dir\`). Never mix an old ledger with a different JetStream store. Work under \`umask 077\`: archive \`0600\` in a \`0700\` dir, record a \`SHA256SUMS\` file and verify it before any restore.
+- **Upgrade**: unpack new tarball beside old -> stop Hub cleanly -> cold backup of all four pieces -> repoint \`current\` symlink -> restart -> verify \`nervebus health\`. Rollback repoints \`current\`; restore the matched backup only if the old version cannot open the store.
+- **Exact fail-fast commands** (backup, upgrade, restore, rollback, report template): \`./skills/nervebus/references/backup-restore.md\`. Prove the cycle on a scratch stack from a repo checkout with \`make drill-backup\`.
 - **Lost every admin token**: stop Hub -> delete \`MSGBUS_AUTH/auth.entries\` (if the \`nats\` CLI is installed: \`nats kv del MSGBUS_AUTH auth.entries\`; otherwise wipe \`\$DATA\` if history is disposable) -> put a new admin in \`auth.json\` -> restart once to reseed.
 EOF
 

@@ -10,26 +10,44 @@ import (
 	"syscall"
 )
 
-// readWaitCursor returns the persisted stream sequence from path.
-// found is false when the file does not exist (caller falls back to -since-ago/0).
-func readWaitCursor(path string) (seq uint64, found bool, err error) {
+// readWaitCursor returns the stream epoch (empty for a legacy file) and the persisted stream
+// sequence from path. Accepted forms: "<seq>" (legacy) and "<epoch> <seq>". found is false
+// when the file does not exist (caller falls back to -since-ago/0).
+func readWaitCursor(path string) (epoch string, seq uint64, found bool, err error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, false, nil
+			return "", 0, false, nil
 		}
-		return 0, false, fmt.Errorf("read cursor file %s: %w", path, err)
+		return "", 0, false, fmt.Errorf("read cursor file %s: %w", path, err)
 	}
 	s := strings.TrimSpace(string(raw))
-	v, err := strconv.ParseUint(s, 10, 64)
-	if err != nil {
-		return 0, false, fmt.Errorf("invalid cursor file %s: %q is not a stream sequence", path, s)
+	fields := strings.Fields(s)
+	switch len(fields) {
+	case 1:
+		seq, err = strconv.ParseUint(fields[0], 10, 64)
+	case 2:
+		epoch = fields[0]
+		seq, err = strconv.ParseUint(fields[1], 10, 64)
+	default:
+		err = fmt.Errorf("want \"<seq>\" or \"<epoch> <seq>\"")
 	}
-	return v, true, nil
+	if err != nil {
+		return "", 0, false, fmt.Errorf("invalid cursor file %s: %q is not a stream cursor", path, s)
+	}
+	return epoch, seq, true, nil
 }
 
-// writeWaitCursor atomically replaces path with seq (temp file + fsync + rename + dir fsync).
-func writeWaitCursor(path string, seq uint64) error {
+// writeWaitCursor atomically replaces path with the cursor (temp file + fsync + rename + dir
+// fsync). With an epoch it writes "<epoch> <seq>"; without one it writes the legacy "<seq>".
+func writeWaitCursor(path, epoch string, seq uint64) error {
+	if strings.ContainsAny(epoch, " \t\r\n") {
+		return fmt.Errorf("invalid stream epoch %q", epoch)
+	}
+	text := strconv.FormatUint(seq, 10)
+	if epoch != "" {
+		text = epoch + " " + text
+	}
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
@@ -46,7 +64,7 @@ func writeWaitCursor(path string, seq uint64) error {
 		_ = f.Close()
 		return fmt.Errorf("chmod cursor temp file: %w", err)
 	}
-	if _, err := f.WriteString(strconv.FormatUint(seq, 10) + "\n"); err != nil {
+	if _, err := f.WriteString(text + "\n"); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("write cursor temp file: %w", err)
 	}

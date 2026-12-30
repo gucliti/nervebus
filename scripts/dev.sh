@@ -8,6 +8,7 @@
 #   - Admit agents into a running stack without a restart: "reload" and "add-agent" subcommands
 #     (the bridge also polls its auth sources every 2s and reloads on SIGHUP)
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -607,6 +608,8 @@ main() {
   elif [ ! -d "$STORE_DIR" ]; then
     STORE_MODE="new store"
   fi
+  # Tokens live in plaintext in the MSGBUS_AUTH KV inside the store; chmod only the store dir, never its parent.
+  mkdir -p "$STORE_DIR" && chmod 700 "$STORE_DIR"
 
   NATS_LOG="$(mktemp -t nervebus-nats-XXXXXX.log)"
   trap cleanup EXIT

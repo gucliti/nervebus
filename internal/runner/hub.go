@@ -57,7 +57,7 @@ func (r *Runner) dispatchHubFrame(ctx context.Context, frame api.AgentFrame) {
 		n = 1
 	}
 	item := api.DeliveryItem{Seq: frame.Seq, NumDelivered: n, AckToken: frame.ID, Envelope: frame.Envelope}
-	if frame.Kind == "b" && r.skipOwnBroadcast(item) {
+	if r.skipOwnEcho(frame.Kind, item) {
 		return
 	}
 	r.dispatchItem(ctx, item, 0)

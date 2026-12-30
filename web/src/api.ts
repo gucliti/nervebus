@@ -39,11 +39,13 @@ function authHeaders(token?: string, json = true): Record<string, string> {
   return headers;
 }
 
-async function postJSON<T>(url: string, payload: unknown, token?: string): Promise<T> {
+// One JSON request. A body adds Content-Type; a bodiless call (DELETE) sends none.
+async function requestJSON<T>(method: string, url: string, payload: unknown, token?: string): Promise<T> {
+  const hasBody = payload !== undefined;
   const res = await fetch(url, {
-    method: 'POST',
-    headers: authHeaders(token, true),
-    body: JSON.stringify(payload),
+    method,
+    headers: authHeaders(token, hasBody),
+    ...(hasBody ? { body: JSON.stringify(payload) } : {}),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -52,16 +54,24 @@ async function postJSON<T>(url: string, payload: unknown, token?: string): Promi
   return body as T;
 }
 
+function postJSON<T>(url: string, payload: unknown, token?: string): Promise<T> {
+  return requestJSON<T>('POST', url, payload, token);
+}
+
 export function postEvent(env: Partial<Envelope>, token?: string): Promise<PostEventResponse> {
   const body = env.id ? env : { ...env, id: generateEventId() };
   return postJSON<PostEventResponse>('/api/events', body, token);
+}
+
+function reviewUrl(draftId: string, action = ''): string {
+  return `/api/reviews/${encodeURIComponent(draftId)}${action}`;
 }
 
 export function approveReview(
   draftId: string,
   token?: string,
 ): Promise<PostEventResponse & { approved_by: string }> {
-  return postJSON(`/api/reviews/${encodeURIComponent(draftId)}/approve`, {}, token);
+  return postJSON(reviewUrl(draftId, '/approve'), {}, token);
 }
 
 export function rejectReview(
@@ -69,7 +79,20 @@ export function rejectReview(
   feedback: string,
   token?: string,
 ): Promise<PostEventResponse & { rejected_by: string }> {
-  return postJSON(`/api/reviews/${encodeURIComponent(draftId)}/reject`, { feedback }, token);
+  return postJSON(reviewUrl(draftId, '/reject'), { feedback }, token);
+}
+
+export interface WithdrawReviewResponse {
+  ok: boolean;
+  draft_id: string;
+  status: 'withdrawn';
+  withdrawn_by: string;
+  withdrawn_at: string;
+}
+
+/** DELETE /api/reviews/{draftId}: an empty body, so no Content-Type header is sent. */
+export function withdrawReview(draftId: string, token?: string): Promise<WithdrawReviewResponse> {
+  return requestJSON('DELETE', reviewUrl(draftId), undefined, token);
 }
 
 export interface WhoAmI {

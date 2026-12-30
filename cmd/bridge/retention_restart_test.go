@@ -128,8 +128,8 @@ func TestRetentionRestart(t *testing.T) {
 			Command:   []string{"sh", "-c", fmt.Sprintf("echo ran >> %q", marker)},
 			WakeKinds: []string{bus.KindRequest}, MaxConcurrency: 1, MaxRetries: 3,
 			DeterministicExitCode: 2, HTTPTimeout: 2 * time.Second,
-			RunTimeout: 5 * time.Second, HeartbeatInterval: 200 * time.Millisecond,
-			DedupFile: filepath.Join(t.TempDir(), "w1-dedup.jsonl"), DedupLimit: 100, DisablePresence: true,
+			RunTimeout: 5 * time.Second,
+			DedupFile:  filepath.Join(t.TempDir(), "w1-dedup.jsonl"), DedupLimit: 100,
 		}
 	}
 	startRunner := func(cfg runner.Config, out *logSink) func() {

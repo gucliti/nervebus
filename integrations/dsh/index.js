@@ -284,7 +284,11 @@ function replyToElsewhere(env) {
   return rt.team !== env.team || (!!rt.ws && rt.ws !== env.ws) || (!!rt.agent && rt.agent !== env.from)
 }
 
-function formatIncoming(env) {
+function formatHeader(src, self, meta) {
+  return self ? `[Nervebus] from ${src} -> you (${self}) (${meta})` : `[Nervebus] ${src} (${meta})`
+}
+
+function formatIncoming(env, self) {
   const src = [env.team, env.ws, env.from].filter(Boolean).join('/')
   const meta = [
     env.id ? `id=${env.id}` : '',
@@ -297,12 +301,12 @@ function formatIncoming(env) {
     env.no_reply ? 'no_reply' : '',
   ].filter(Boolean).join(' ')
   const lines = [
-    `[Nervebus] ${src} (${meta})`,
+    formatHeader(src, self, meta),
     env.summary || '(no summary)',
   ]
   if (env.refs?.length) lines.push(`refs: ${env.refs.map((ref) => ref.uri).join(', ')}`)
   if (env.payload !== undefined) lines.push(...formatPayloadBlock(env.payload))
-  const formatBody = '`STATUS: <TOKEN> - <headline>` (review:APPROVE|REQUEST_CHANGES test:PASS|FAIL task:DONE|BLOCKED info:INFO); <=12 logical lines; <=1200 chars; details in flat payload (<=64 KiB).'
+  const formatBody = '`STATUS: <TOKEN> - <headline>` (TOKEN: APPROVE|REQUEST_CHANGES|PASS|FAIL|DONE|BLOCKED|INFO); <=12 logical lines; <=1200 chars; details in flat payload (<=64 KiB).'
   if (env.no_reply) {
     lines.push('No reply expected (no_reply): do not call nervebus_reply for this message.')
   } else if (env.kind === 'response' || env.kind === 'event') {
@@ -709,7 +713,7 @@ async function handleIncomingMessage(ctx, conn, item) {
   const message = {
     id: randomUUID(),
     role: 'user',
-    content: [{ type: 'text', text: formatIncoming(env) }],
+    content: [{ type: 'text', text: formatIncoming(env, [conn.team, conn.ws, conn.agentName].filter(Boolean).join('/')) }],
     source: { kind: 'nervebus' },
   }
   const { rollback, evicted } = queueForReply(conn, env)

@@ -38,6 +38,12 @@ jobs:
       - name: Build static Go binaries
         run: make build-go
 
+      - name: Conformance (real bridge and reference shim)
+        run: make test-conformance
+
+      - name: Lint skill
+        run: make lint-skill
+
   web:
     name: Web Vitest & production build
     runs-on: ubuntu-latest

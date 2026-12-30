@@ -36,7 +36,8 @@
     "capabilities": [
       "presence_v1"
     ],
-    "auth_source": "file"
+    "auth_source": "file",
+    "stream_epoch": "2026-01-01T00:00:00Z"
   },
   "presence": {
     "server_ts": "2026-12-22T15:00:05.000Z",

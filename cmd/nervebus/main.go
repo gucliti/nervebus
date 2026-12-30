@@ -104,12 +104,14 @@ Commands:
   presence    List live agent leases (/api/presence; scoped to the token's workspaces)
   state       Report agent state (idle|working|blocked|done|error|offline)
   heartbeat   Emit a liveness heartbeat (idle|working; routes to /api/presence)
+  rejoin      Reopen the presence lease after a leave; prints the seq to pass as -gen / -presence-gen
   leave       Mark this agent offline on the Board (alias for state offline)
   send        Send a request or artifact (intra-team or cross-team)
   reply       Reply to an incoming message (flags, MSGBUS_* env, or -stdin envelope)
   watch       Tail stream events as NDJSON over read-only SSE (no durable consumer)
   wait        Block (zero LLM tokens) until a matching message arrives
   run         Run pull-based agent wakeup daemon (nervebus run [flags] -- <cmd>)
+  review      Review drafts: withdraw <draftId> (nervebus review)
   auth        Edit a bridge auth file offline: add|rm|list|undo (nervebus auth help)
   admin       Manage principals and enrollment codes on a kv-mode bridge (nervebus admin)
   enroll      Redeem a one-time enrollment code for a credential (-code-file / -code-stdin)
@@ -129,12 +131,14 @@ var commands = map[string]cmdFunc{
 	"presence":  cmdPresence,
 	"state":     cmdState,
 	"heartbeat": cmdHeartbeat,
+	"rejoin":    cmdRejoin,
 	"leave":     cmdLeave,
 	"send":      cmdSend,
 	"reply":     cmdReply,
 	"watch":     cmdWatch,
 	"wait":      cmdWait,
 	"run":       cmdRun,
+	"review":    cmdReview,
 	"auth":      cmdAuth,
 	"admin":     cmdAdmin,
 	"enroll":    cmdEnroll,

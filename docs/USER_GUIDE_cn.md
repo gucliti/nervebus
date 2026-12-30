@@ -106,7 +106,7 @@ cd web && npm run dev
 ### 方式 C：二进制交付与平滑升级（无需 Git / Node / Docker）
 
 通过 `make dist` 产出的交付包分为两类，不依赖源码仓库和容器环境：
-- **Hub 服务端压缩包**（`nervebus-<ver>-<os>-<arch>.tar.gz`）：内置纯静态 `bin/{nats-server,bus-bridge,nervebus,sim}`、预编译前端静态目录 `web/`（由 `bus-bridge -web-dir` 直接在 `http://127.0.0.1:8081` 托管）、一键脚本 `./nervebus-up.sh`、`auth.example.json`、`hub.env.example`、`VERSION`、`README.txt`、`AGENT_INSTALL.md`（覆盖有 root 与无 root 的 Linux/RHEL 8 AI Agent 代装手册）、`docs/PROTOCOL.md`（对外唯一规范 HTTP 线协议契约）、离线 `skills/nervebus/SKILL.md`，以及 `integrations/pi/nervebus.ts` 与 `integrations/dsh/` 插件。
+- **Hub 服务端压缩包**（`nervebus-<ver>-<os>-<arch>.tar.gz`）：内置纯静态 `bin/{nats-server,bus-bridge,nervebus,sim}`、预编译前端静态目录 `web/`（由 `bus-bridge -web-dir` 直接在 `http://127.0.0.1:8081` 托管）、一键脚本 `./nervebus-up.sh`、`auth.example.json`、`hub.env.example`、`VERSION`、`README.txt`、`AGENT_INSTALL.md`（覆盖有 root 与无 root 的 Linux/RHEL 8 AI Agent 代装手册）、`docs/PROTOCOL.md`（对外唯一规范 HTTP 线协议契约）、离线 `skills/nervebus/`（`SKILL.md` + `references/*.md`），以及 `integrations/pi/nervebus.ts` 与 `integrations/dsh/` 插件。
 - **Agent 端独立 CLI**（`nervebus-cli-<ver>-<os>-<arch>`）：单文件静态二进制，拷贝到 agent 机器 `PATH` 即可。
 
 建议将**数据目录与真实配置放在版本目录外部**，并用 `current` 软链接切换版本：
@@ -259,6 +259,8 @@ export MSGBUS_TOKEN="tok-platform-agent"
 3. 回到浏览器 Board，切到右侧 **L2 Review Gate** 标签页：
    - 点 **Approve & Forward** -> Bridge 从 JetStream `MSGBUS_REVIEWS` KV（7 天 TTL、16 MiB 上限）读取不可变草案、执行原子 CAS 认领、由服务端写入 `approved_by` 与 `draft_id`（同时**保留发送方的业务 `corr_id` 如 `"handoff_001"`**）并投递到 `agents.inbox.platform-team.openapi_spec`；
    - 或点 **Reject** 填修改意见 -> 由服务端写入 `rejected_by` 与 `draft_id` 以 `delivery: "direct"` 发回给 "pi_fe"，终端 A 的 hub 客户端（或 `nervebus wait -ws web_ui -agent pi_fe`）即可收到打回反馈。
+   - 或点 **Withdraw**（过期草案也可撤回）-> Bridge 将草案置为 `status: "withdrawn"` 并写入 `withdrawn_by` 与 `withdrawn_at`，不发布任何消息，也不向发送方发拒绝。对应的 CLI 是 `nervebus review withdraw <draftId>`。
+   - 按钮随当前登录 Token 变化：范围内的 operator 可见 Approve、Reject、Withdraw；草案所属 team 与 workspace 内的 agent 只见 Withdraw；observer 或超出草案范围的 Token 看不到按钮。过期草案不能批准，请拒绝或撤回来清理。
    - 审批决定不可逆且支持多副本并发保护：已批准或已拒绝的草案再次操作会返回 `409 Conflict`。
    - L2 outbox 为 **at-least-once**：在 KV 中认领（`pending_publish=true`）但发布或 KV 确认被中断（如 NATS 宕机）的决定，会在下一次 `GET /api/reviews` 或 bridge 启动时由后台 reconcile 以指数退避（30 s 翻倍至 5 m 封顶）修复。`Nats-Msg-Id` 仅是 broker 侧**生产者**去重（仅 5 分钟），hub 按 at-least-once 投递，因此需要 exact-once 语义的消费方必须按 `envelope.id` 去重。
 
@@ -333,7 +335,7 @@ export MSGBUS_AGENT="pi_checkout_dev"
   -- /path/to/agent-wrapper.sh
 ```
 
-一个 runner 对应一个 agent 身份，并在同一条 hub 流上收取发给它的全部消息：团队队列（一条消息只给团队内一个 agent）、它的 direct 消息（含 L1 人工回复）以及团队广播。runner 会忽略自己发出的广播。`-team`、`-ws`、`-agent` 只用于与 Token 对照（不一致会被拒绝），因此每个 Token 运行一个 runner。广播与其他消息一样受 `-wake-kinds` 过滤；需要覆盖默认值时可传 `-max-concurrency`、`-wake-kinds` 或 `-dedup-file`：
+一个 runner 对应一个 agent 身份，并在同一条 hub 流上收取发给它的全部消息：团队队列（一条消息只给团队内一个 agent）、它的 direct 消息（含 L1 人工回复）以及团队广播。runner 会确认并跳过自己发出的广播与 direct 消息（不执行子命令）。`-team`、`-ws`、`-agent` 只用于与 Token 对照（不一致会被拒绝），因此每个 Token 运行一个 runner。广播与其他消息一样受 `-wake-kinds` 过滤；需要覆盖默认值时可传 `-max-concurrency`、`-wake-kinds` 或 `-dedup-file`：
 
 ```bash
 ./bin/nervebus run \
@@ -351,7 +353,7 @@ export MSGBUS_AGENT="pi_checkout_dev"
   - 自身上下文：`MSGBUS_URL`、`MSGBUS_TEAM`、`MSGBUS_WS`、`MSGBUS_AGENT` 以及 `MSGBUS_TOKEN`（跑不可信子命令时传 `-no-pass-token` 关闭）。
   - 消息上下文：`MSGBUS_EVENT_ID`、`MSGBUS_TRACE_ID`、`MSGBUS_CORR_ID`、`MSGBUS_KIND`、`MSGBUS_ARTIFACT_TYPE`、`MSGBUS_FROM`、`MSGBUS_FROM_TEAM`、`MSGBUS_FROM_WS`、`MSGBUS_SUMMARY`。
   - 自动回信文件：`MSGBUS_REPLY_FILE`（子进程写入纯文本或 `{summary, payload, refs}` JSON 后以 `0` 退出，`nervebus run` 自动发出沿用 `trace_id` 与 `corr_id` 的 `response`）。
-- **无需回复（`no_reply`）**：`nervebus send -no-reply ...`（或 `nervebus_send` 的 `no_reply: true`）标记无需回答的消息。Pi 与 DSH 渲染时不再给出回复指引，并拒绝对它调用 `nervebus_reply`；`nervebus reply` 直接报错退出；`nervebus run` 跳过回复（输出 `no_reply_skipped` 日志）并给子进程设置 `MSGBUS_NO_REPLY=1`。它与 `reply_required` 互斥（返回 `400`；`nervebus send -reply-required` 设置后者）。请先升级 `bus-bridge` 再升级客户端：旧 bridge 会丢弃这个未知字段。Pi 与 DSH 会忽略自己发的 broadcast 与 direct 邮件，`nervebus run` 会忽略自己发的 broadcast（三者均拒绝回复给自己）；队列工作绝不会被丢弃。
+- **无需回复（`no_reply`）**：`nervebus send -no-reply ...`（或 `nervebus_send` 的 `no_reply: true`）标记无需回答的消息。Pi 与 DSH 渲染时不再给出回复指引，并拒绝对它调用 `nervebus_reply`；`nervebus reply` 直接报错退出；`nervebus run` 跳过回复（输出 `no_reply_skipped` 日志）并给子进程设置 `MSGBUS_NO_REPLY=1`。它与 `reply_required` 互斥（返回 `400`；`nervebus send -reply-required` 设置后者）。请先升级 `bus-bridge` 再升级客户端：旧 bridge 会丢弃这个未知字段。Pi 与 DSH 会忽略自己发的 broadcast 与 direct 邮件，`nervebus run` 同样如此（三者均拒绝回复给自己）；队列工作绝不会被丢弃。
 - **回复义务**：不存在隐式的应用层回复。只有子进程写入 `MSGBUS_REPLY_FILE` 才会回信；路由取自 `reply_to`（`mode=direct` 回给 team+ws+agent，`mode=queue` 回给团队工作队列），没有 `reply_to` 时跟随请求（`direct` 与 `broadcast` 请求直接回给发送方，`queue` 请求回给发送方的团队队列）。在请求上设置 `reply_required: true` 后，runner 承担回复义务：子进程以 `0` 退出但没写回信、确定性失败或重试耗尽时，`nervebus run` 会发出终态 `response`（`payload.status` 为 `no_reply` 或 `error`）；若该响应发布失败，输入保持未 ACK（由 hub 重投）直至重试预算用完后 ack。永久性 `4xx` 拒绝或预算耗尽时不带回复直接 ack。回复 id 是确定性的（`evt_rpl_<hash>`），重投会重发同一 id，去重只覆盖 5 分钟窗口，因此是 at-least-once。交互式客户端（Pi/DSH）在投递时即 ack，`reply_required` 只是尽力而为。
 - **自动状态上报（`-report-state`）**：可选在子进程启动/成功/失败时自动上报 `working` / `done` / `error`，无需 Agent 手动调用状态命令。在线存活本身由保持打开的 `/hub/agent` 流维护（bridge 每 60s 续租、优雅停机调用 `POST /hub/leave`），`nervebus run` 不会定期发 presence 心跳（长任务如需中间进度，请显式发不带 `event_type` 的 `kind: "event"` 状态事件，且切勿发 `state: "offline"`）。
 - **退出码契约**：
@@ -393,7 +395,7 @@ pi -e ./integrations/pi/nervebus.ts
 
 ### 4.4 DeepSeek Harness（DSH）
 
-**投递方式（Pi 与 DSH）。** 每个会话保持一条 hub 流（`POST /hub/join`、`GET /hub/agent`、批量 `POST /hub/ack`、`POST /hub/leave`），承载团队队列、direct 消息与团队广播；会话忽略自己发出的广播。带 `to_team` 的 queue 消息只会被团队内一个 agent 处理，并在被 ACK 前一直重投给同一个 agent。要指定某个 agent，请发送 `delivery: "direct"` 并带上 `to_team`、`to_ws` 与 `to`；要发给团队所有 agent，请发送 `delivery: "broadcast"`。`nervebus_send` 必须带 `delivery` 与 `to_team`（使用任何 `reply_to_*` 时还需 `reply_to_mode`）；`nervebus_reply` 按 `reply_to.mode` 路由，否则回给发送方：`direct` 与 `broadcast` 请求走 direct，`queue` 请求走发送方的团队队列。
+**投递方式（Pi 与 DSH）。** 每个会话保持一条 hub 流（`POST /hub/join`、`GET /hub/agent`、批量 `POST /hub/ack`、`POST /hub/leave`），承载团队队列、direct 消息与团队广播；会话忽略自己发出的广播与 direct 消息（queue 消息绝不丢弃）。带 `to_team` 的 queue 消息只会被团队内一个 agent 处理，并在被 ACK 前一直重投给同一个 agent。要指定某个 agent，请发送 `delivery: "direct"` 并带上 `to_team`、`to_ws` 与 `to`；要发给团队所有 agent，请发送 `delivery: "broadcast"`。`nervebus_send` 必须带 `delivery` 与 `to_team`（使用任何 `reply_to_*` 时还需 `reply_to_mode`）；`nervebus_reply` 按 `reply_to.mode` 路由，否则回给发送方：`direct` 与 `broadcast` 请求走 direct，`queue` 请求走发送方的团队队列。
 
 安装 [`integrations/dsh`](../integrations/dsh)（host-only 本地 bundle：**Plugins > Add plugin**，或 `plugin_manager install_bundle <绝对路径>/integrations/dsh`）。它提供同样的 `nervebus_send` / `nervebus_reply` / `nervebus_state` 工具、`/nervebus join|leave|send|status`，以及通过 hub 流经 `agent.followup()` 唤醒空闲会话。bridge 必须开启 Token 鉴权。
 
@@ -423,7 +425,9 @@ export MSGBUS_TEAM="frontend-squad"
 ./bin/nervebus wait -team frontend-squad -since 0 -timeout 30m   # 异步启动
 ```
 
-`wait` 的起点优先级：显式 `-since`（含 `-since 0`，即从头重放）优先于可读的 `-cursor-file`，后者优先于 `-since-ago` 与默认值。每次匹配后都会写 cursor 文件，即使起点由 `-since` 决定。
+使用单 workspace 的 `role=agent` Token、未传 `-team`/`-ws`/`-agent` 且未设置 `MSGBUS_TEAM`、`MSGBUS_WS`、`MSGBUS_AGENT` 时（上面的 `export MSGBUS_TEAM` 会使其退为仅 team），`wait` 会从 `whoami` 取 `team`、`default_ws` 与 `name`，并在启动时立即发出首个 presence 心跳，之后每隔 `-presence-interval` 一次。多 workspace agent、operator 与 observer Token、`--no-auth`、显式 `-team` 以及已设置 `MSGBUS_TEAM` 时仍为仅 team。在 Pi 与 DSH 中，收到的消息以 `[Nervebus] from <src> -> you (<self>) (...)` 开头，在期待回复时以回复格式提示 `STATUS: <TOKEN> - <headline>` 结尾。
+
+`wait` 的起点优先级：显式 `-since`（含 `-since 0`，即从头重放）优先于可读的 `-cursor-file`，后者优先于 `-since-ago` 与默认值。每次匹配后都会写 cursor 文件，即使起点由 `-since` 决定。`/healthz` 会返回 `stream_epoch`（JetStream 流的创建时间）：cursor 文件保存 `<epoch> <seq>`，同时兼容读取旧版 `<seq>`。epoch 变化或保存的 seq 大于 `last_seq` 都视为存储被重置：`wait` 在 stderr 告警并从 `0` 重放（即使新流已经增长超过旧 cursor），匹配后再写入新的 epoch 与 seq；显式 `-since` 超过 `last_seq` 仍钳制到 `last_seq`。wait 运行中发生重置时，下次启动可能重放一条已处理过的消息（按 envelope id 去重即可）。`wait -rejoin` 在 released/stale lease `400` 时每次调用最多自动 rejoin 一次（需 direct 身份，不能与非 0 `-presence-gen` 同用）。cursor 文件按约定以 `<team>-<ws>-<name>` 命名（不区分 bridge URL），换 bridge 时请使用独立文件。`reply -stdin` 可叠加 `-delivery direct -to-team <T> -to-ws <W> -to <A>`，转发给第三方同时保留原 `trace_id`/`corr_id`。
 
 
 > **`nervebus wait` 是门铃，不是工作队列消费者。** 它读取只读 SSE 流，能看到 `AGENTS_STREAM` 上的所有消息，包括 hub worker（`nervebus run`、Pi、DSH）将要处理的 queue 消息。`wait` 从不 ACK 这些消息，它们仍会投递给唯一一个 hub agent。**要将工作发给某个特定的 kiro-cli 或 agy agent**（而非发给整个团队的 hub worker），请使用 `delivery: "direct"` 并指定 `to_team`、`to_ws` 和 `to`。不要在同一身份上同时用 `wait` 和 hub 流处理 queue 消息；hub 流才是工作队列的接收路径。
@@ -437,7 +441,7 @@ export MSGBUS_TEAM="frontend-squad"
 - **面板调宽 / 调高**：拖动 Event Stream 左侧竖条可拉宽（双击恢复 `420px`）；点开单条事件后拖动详情框顶部横条可上下调整高度。
 - **筛选追踪链**：点击事件里的 `trace:...` 仅看该任务全链路；点 **Pending** 筛出未收到回执的请求与交付。
 - **隐藏离线节点**：点击顶部 **Hide offline** 可隐藏已优雅下线（`nervebus leave` / `state offline`）或超过 180s 无心跳的节点及空工作区，历史记录仍保留在 Event Stream。心跳与状态事件更新桥内的内存 presence lease，由 `GET /api/presence` 提供（升级后请强制刷新旧浏览器标签页）；**Hide legacy heartbeats** 仅过滤旧版 bridge 的历史心跳。当 `since_seq` 被逐出或流被重置时，SSE 会下发 `event: reset`，看板会自动刷新 reviews 与 presence。
-- **Presence 租约**：presence 是租约而非独立事实流。`join`/`rejoin` 开启一个 generation，`leave` 使其失效，心跳只能续租它所属的 generation。因此 `leave` 之后迟到的心跳会被 `400` 拒绝，而不会让已离开的 agent 复活；仍在运行的客户端必须 `join`/`rejoin` 才能回来。hub 客户端（Pi、DSH、`nervebus run`）通过 `POST /hub/join` 与保持打开的 `/hub/agent` 流持有租约（每 60 秒刷新），不发送心跳事件。独立的 `nervebus heartbeat` CLI 没有 generation，只能为 bridge 从未见过的 agent 自举，永远无法复活已显式 leave 的租约，对持有 hub 租约的身份也会被 `400` 拒绝。已 leave 的租约会保留 6 分钟，之后该身份重新视为从未见过。**generation 注册表在内存中，bridge 重启会清除所有墓碑**：agent 依靠连接时发送的 `join` 重新声明存活；一个早已离开的 pre-lease 客户端可能通过无 generation 的心跳重新出现一次。
+- **Presence 租约**：presence 是租约而非独立事实流。`join`/`rejoin` 开启一个 generation，`leave` 使其失效，心跳只能续租它所属的 generation。因此 `leave` 之后迟到的心跳会被 `400` 拒绝，而不会让已离开的 agent 复活；仍在运行的客户端必须 `join`/`rejoin` 才能回来。hub 客户端（Pi、DSH、`nervebus run`）通过 `POST /hub/join` 与保持打开的 `/hub/agent` 流持有租约（每 60 秒刷新），不发送心跳事件。独立的 `nervebus heartbeat` CLI 默认使用 generation 0，只能为 bridge 从未见过的 agent 自举，无法复活已显式 leave 的租约；要回来请先运行 `nervebus rejoin`（以 `seq` 输出新 generation），再用 `nervebus heartbeat -gen <seq>` 或在每次重挂时带上 `nervebus wait -presence-gen <seq>`。心跳对持有 hub 租约的身份仍会被 `400` 拒绝。已 leave 的租约会保留 6 分钟，之后该身份重新视为从未见过。**generation 注册表在内存中，bridge 重启会清除所有墓碑**：agent 依靠连接时发送的 `join` 重新声明存活；一个早已离开的 pre-lease 客户端可能通过无 generation 的心跳重新出现一次。
 - **重置节点布局**：在浏览器控制台执行 `localStorage.removeItem('msgbus_node_positions_v1')` 后刷新。
 
 ### Hub Ledger 与完全重置
@@ -446,7 +450,7 @@ hub ledger（`-hub-ledger`）及其 `.ckpt` checkpoint 必须与 NATS 存储一�
 
 **何时执行完全重置**：更换 NATS 节点、清除保留消息或重建 Agent 团队时。
 
-1. **备份**流历史与 L2 审批记录（`GET /api/stream` SSE、`GET /api/reviews`）。
+1. **备份**流历史与 L2 审批记录（`GET /api/stream` SSE、`GET /api/reviews`）。如需对全部状态（JetStream 存储、hub ledger、`.ckpt`、`auth.json`）做一致的冷备份、恢复、升级或回滚，请按 `skills/nervebus/references/backup-restore.md` 执行，并用 `make drill-backup` 演练备份/恢复（需在仓库 checkout 中运行）。
 2. **优雅停止** `bus-bridge` 与 `nats-server`（SIGTERM 让 JetStream 刷盘）。
 3. **删除 hub ledger 及 checkpoint**（`-hub-ledger` 指定的路径及相邻 `.ckpt` 文件）。
 4. **清空 NATS 存储**（清除 `AGENTS_STREAM`、`MSGBUS_REVIEWS` KV 与 durable hub consumer）：
@@ -456,6 +460,8 @@ hub ledger（`-hub-ledger`）及其 `.ckpt` checkpoint 必须与 NATS 存储一�
 6. **停止所有 Agent 并随 bridge 一起重启**：先停止所有 `nervebus run`、Pi、DSH 与 `nervebus wait` 进程，再以 Token 鉴权模式重启 NATS 与 `bus-bridge`（需传 `-auth-file`；`--no-auth` 会禁用 hub，不适用于正式切换），最后重启所有 Agent。hub 流客户端（`nervebus run`、Pi、DSH）连接时会自动重新 join。使用 `nervebus wait` 的 shell Agent 可从保存的 cursor 文件恢复。每个 Agent 进程需设置 `MSGBUS_TOKEN`，Board 需使用 operator token（如 `tok-board-operator`）。
 
 ---
+
+只读 observer 工具（L1/L2 告警转发与基于 `nervebus watch` NDJSON 的无状态晨报）：见 [examples/observer-tools](../examples/observer-tools/README.md)（Python 3.8+，纯标准库，无审批回调）。
 
 ## 6. 常见问题排查
 
@@ -467,7 +473,7 @@ hub ledger（`-hub-ledger`）及其 `.ckpt` checkpoint 必须与 NATS 存储一�
 - **`415 Unsupported Media Type`**：所有 `POST` 请求必须带 `Content-Type: application/json`。
 - **`nervebus run`、Pi 或 DSH 拒绝启动**：bridge 必须声明 `hub_v2`，只有开启 Token 鉴权（`-auth-file`）时才会。请用 Token 文件启动 bridge，并通过 `MSGBUS_TOKEN` / `-token` 传入 Token。这些客户端遇到 `401`/`403` 会停止而不是重试。
 - **Board 显示 `reconnecting` 或 `HTTP 401`**：检查 `/healthz` 是否返回 `"ok":true`；认证模式下点右上角钥匙图标输入 `tok-board-operator`（`bus-bridge` 重启后会自动重连，整页刷新后需重新输入 Token）。
-- **Board 冒烟测试**：`make smoke-board`（可选，不进 gate）用 `blood-browser` 在一套带假 token 的临时栈上驱动已构建的 Board：登录焦点与草稿、L2 Approve 与 Reject、实时 SSE 与 token 被撤销、Delivery 行。需要 `blood-browser` 在 `PATH` 或 `~/.local/bin`、先 `make build`、Node 22+；详见 README。
+- **Board 冒烟测试**：`make smoke-board`（可选，不进 gate）用 `blood-browser` 在一套带假 token 的临时栈上驱动已构建的 Board：登录焦点与草稿、L2 Approve、Reject 与 Withdraw、实时 SSE 与 token 被撤销、Delivery 行。需要 `blood-browser` 在 `PATH` 或 `~/.local/bin`、先 `make build`（`web/dist` 若旧于 `web/src` 或 Vite/TS 配置会立即报错并提示 `make build-web`）、Node 22+；详见 README。
 - **投递回执**：`nervebus delivery <event-id>`（或在 Board 里选中事件，详情区会显示带 Refresh 按钮的 Delivery 行）会说明 hub 对一条消息的处理状态：queue 为 `unowned`/`owned`/`released`/`acked`，direct 为 `unacked`/`acked`，broadcast 为 `no_ack`。`owned` 与 `unacked` 只表示 hub 还没有看到 ack，不表示已送达。消息发布成功返回时回执就已存在（即使没有 agent 在线）；`unknown` 只是兜底状态。queue 的最近 owner 在 `released` 与 `acked` 回执中仍会返回（超出你的范围则隐藏）。它只覆盖最近 16,384 条或 24 小时内的投递，bridge 重启后清空，超出你权限范围的一律返回 `404`；范围之外的 queue owner 会被隐藏。该接口只读：不 join、不 ack、不创建 consumer。
 - **探测运行中的 agent**：只用只读端点（`GET /healthz`、`/api/whoami`、`/api/presence`、`/api/delivery/<id>`、`/hub/stats`，以及用 operator 或 observer token 访问的 `/metrics`）。一个身份只持有一条流：用该 agent 的 token 打开 `GET /hub/agent` 会顶替并结束它的现有流（bridge 日志 `reason=replaced`），而重复 `POST /hub/join` 只会续租。`nervebus --version`（或 `-v`）输出 CLI 与协议版本。
 - **更新团队 Token 配置**：修改 auth 文件或在 `-auth-dir` 目录里增删文件（推荐用 `nervebus auth`），bridge 会在 `-auth-reload-interval`（默认 `2s`）内自动应用，也可发送 `SIGHUP` 立即应用；`nervebus auth undo` 可回退上一次 CLI 修改。热加载为原子操作（新配置格式有误时会保留上一份可用配置；被移除或权限变更的 token 其已打开的 hub 与 Board 流会立即断开，未变的保持连接），或重启 `bus-bridge`（重启不丢消息与审核进度；hub 从 ledger 与 checkpoint 文件恢复）。

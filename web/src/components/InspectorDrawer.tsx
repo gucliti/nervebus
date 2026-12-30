@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { BusState, EdgeFilter, Envelope, EnvelopeKind } from '../types';
 import { matchesEventFilter, pendingCorrKey } from '../filters';
-import { postEvent } from '../api';
+import { postEvent, type WhoAmI } from '../api';
 import { buildL1Reply, l1ReplyTarget } from '../reply';
 import { EventBadges } from './EventBadges';
 import { ReviewQueue } from './ReviewQueue';
@@ -434,6 +434,7 @@ interface Props {
   teamFocus?: string;
   nowMs: number;
   operatorToken?: string;
+  identity?: WhoAmI;
   deliveryEnabled?: boolean;
   onNotice: (msg: string) => void;
   onReviewsChanged: () => void;
@@ -733,6 +734,7 @@ export const InspectorDrawer: React.FC<Props> = (props) => {
             <ReviewQueue
               reviews={visibleReviews}
               operatorToken={operatorToken}
+              identity={props.identity}
               onNotice={onNotice}
               onChanged={props.onReviewsChanged}
             />

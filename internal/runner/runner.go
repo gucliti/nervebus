@@ -662,9 +662,16 @@ func (r *Runner) reportAutoReplyFailure(orig *bus.Envelope, ws string, pubErr er
 		"auto_reply_report_error")
 }
 
-// skipOwnBroadcast acks and drops a broadcast this runner sent itself (broadcast reaches every
-// agent of the team including the sender) and reports whether it did.
-func (r *Runner) skipOwnBroadcast(item api.DeliveryItem) bool {
+// skipOwnEcho acks and drops a broadcast ("b") or direct ("d") frame this runner sent itself and
+// reports whether it did. The bridge echoes an agent's own broadcast and direct mail back on its
+// stream; the full (team, ws, from) identity must match, and queue frames are never skipped.
+// An own direct is recorded in the dedup store before its ack is queued, so a redelivery after
+// a lost ack is a dedup hit rather than a fresh run. The bridge ignores acks for broadcast
+// frames, so the broadcast ack is only local bookkeeping.
+func (r *Runner) skipOwnEcho(kind string, item api.DeliveryItem) bool {
+	if kind != "b" && kind != "d" {
+		return false
+	}
 	var env bus.Envelope
 	if json.Unmarshal(item.Envelope, &env) != nil {
 		return false
@@ -672,8 +679,17 @@ func (r *Runner) skipOwnBroadcast(item api.DeliveryItem) bool {
 	if env.Team != r.selfTeam() || env.WS != r.selfWS() || env.From != r.selfAgent() {
 		return false
 	}
+	event := "own_broadcast_skipped"
+	if kind == "d" {
+		event = "own_direct_skipped"
+		if r.dedup != nil {
+			if err := r.dedup.MarkDone(env.ID); err != nil {
+				r.LogJSON("dedup_mark_error", map[string]any{"id": env.ID, "error": err.Error()})
+			}
+		}
+	}
 	r.queueHubAck(item.AckToken)
-	r.LogJSON("own_broadcast_skipped", map[string]any{"id": env.ID})
+	r.LogJSON(event, map[string]any{"id": env.ID})
 	return true
 }
 

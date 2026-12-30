@@ -448,6 +448,9 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	base.Stream = info.Config.Name
 	base.Msgs = &msgs
 	base.LastSeq = &lastSeq
+	if !info.Created.IsZero() {
+		base.StreamEpoch = info.Created.UTC().Format(time.RFC3339Nano)
+	}
 	base.Capabilities = []string{"presence_v1"}
 	if s.reviewKV != nil {
 		if _, err := s.reviewKV.Status(ctx); err != nil {

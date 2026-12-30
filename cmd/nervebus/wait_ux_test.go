@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -37,7 +36,7 @@ func runWithStderrFile(t *testing.T, fn func()) string {
 	return buf.String()
 }
 
-// TestWaitStartupClamp covers Gap 2: startup clamp of future -since / cursor to /healthz last_seq.
+// TestWaitStartupClamp covers Gap 2: startup clamp of a future -since to /healthz last_seq.
 func TestWaitStartupClamp(t *testing.T) {
 	f := newWaitFixture(t, msgEvent(5, "e5"), msgEvent(11, "e11"))
 	f.lastSeq = 10
@@ -55,21 +54,7 @@ func TestWaitStartupClamp(t *testing.T) {
 		t.Fatalf("clamped wait must skip e5 and return e11, got:\n%s", out)
 	}
 
-	// Cursor file > last_seq also clamps and warns.
-	f2 := newWaitFixture(t, msgEvent(5, "e5"), msgEvent(11, "e11"))
-	f2.lastSeq = 10
-	cur := filepath.Join(t.TempDir(), "cursor")
-	if err := os.WriteFile(cur, []byte("99\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	stderr2 := runWithStderrFile(t, func() {
-		out = captureStdout(t, func() error {
-			return cmdWait(context.Background(), []string{"-url", f2.URL, "-team", "team-a", "-corr", "c1", "-cursor-file", cur, "-timeout", "2s"})
-		})
-	})
-	if !strings.Contains(stderr2, "clamping to 10") || !strings.Contains(f2.streamQuery(), "since_seq=10") || !strings.Contains(out, "e11") {
-		t.Fatalf("cursor clamp failed: stderr=%q query=%q out=%s", stderr2, f2.streamQuery(), out)
-	}
+	// A cursor file > last_seq is a store reset: see TestWaitCursorStoreReset.
 
 	// Missing last_seq or /healthz error fails before SSE.
 	var sawStream bool

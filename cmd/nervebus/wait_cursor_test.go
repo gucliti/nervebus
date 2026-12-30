@@ -26,6 +26,7 @@ type waitFixture struct {
 	queries []string
 	events  []waitEvent
 	lastSeq uint64
+	epoch   string
 }
 
 func newWaitFixture(t *testing.T, events ...waitEvent) *waitFixture {
@@ -37,11 +38,15 @@ func newWaitFixture(t *testing.T, events ...waitEvent) *waitFixture {
 		if r.URL.Path == "/api/stream" {
 			f.queries = append(f.queries, r.URL.RawQuery)
 		}
-		lastSeq := f.lastSeq
+		lastSeq, epoch := f.lastSeq, f.epoch
 		f.mu.Unlock()
 		switch r.URL.Path {
 		case "/healthz":
-			_, _ = w.Write([]byte(`{"ok":true,"last_seq":` + strconv.FormatUint(lastSeq, 10) + `}`))
+			epochJSON := ""
+			if epoch != "" {
+				epochJSON = `,"stream_epoch":"` + epoch + `"`
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"last_seq":` + strconv.FormatUint(lastSeq, 10) + epochJSON + `}`))
 		case "/api/stream":
 			w.Header().Set("Content-Type", "text/event-stream")
 			since := uint64(0)

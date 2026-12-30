@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gucliti/nervebus/internal/api"
 	"github.com/gucliti/nervebus/internal/bus"
 	"github.com/gucliti/nervebus/internal/client"
 	"github.com/gucliti/nervebus/internal/testutil"
@@ -168,7 +169,6 @@ func newHubV2Config(t *testing.T, bridgeURL, script, dedupPath string) Config {
 	t.Helper()
 	cfg := testRunnerConfig(t, bridgeURL, "hub-v2", script)
 	cfg.Team, cfg.WS, cfg.Agent = "", "", ""
-	cfg.HeartbeatInterval = 300 * time.Millisecond
 	cfg.DedupFile = dedupPath
 	if _, err := ResolveIdentity(context.Background(), client.New(cfg.BridgeURL, cfg.Token, 3*time.Second), &cfg); err != nil {
 		t.Fatalf("ResolveIdentity hub: %v", err)
@@ -332,5 +332,69 @@ func TestHubV2Dedup(t *testing.T) {
 	waitHubAcked(t, st.bridgeURL, cfg.Token, 1, 0)
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("child ran for a reloaded dedup ID (err=%v)", err)
+	}
+}
+
+func TestSkipOwnEcho(t *testing.T) {
+	t.Parallel()
+	self := Config{Team: "frontend-squad", WS: "web_ui", Agent: "pi_fe"}
+	item := func(team, ws, from string) api.DeliveryItem {
+		raw, err := json.Marshal(bus.Envelope{ID: "evt_own_1", Team: team, WS: ws, From: from, Kind: bus.KindRequest})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return api.DeliveryItem{AckToken: "ack_own_1", Envelope: raw}
+	}
+	cases := []struct {
+		name     string
+		kind     string
+		it       api.DeliveryItem
+		wantSkip bool
+		wantDone bool // recorded in the dedup store
+	}{
+		{"own direct is acked, skipped and recorded", "d", item("frontend-squad", "web_ui", "pi_fe"), true, true},
+		{"own broadcast is acked and skipped, not recorded", "b", item("frontend-squad", "web_ui", "pi_fe"), true, false},
+		{"own queue still runs", "q", item("frontend-squad", "web_ui", "pi_fe"), false, false},
+		{"peer direct still runs", "d", item("frontend-squad", "web_ui", "pi_other"), false, false},
+		{"peer broadcast still runs", "b", item("frontend-squad", "web_ui", "pi_other"), false, false},
+		{"same name other ws does not match", "d", item("frontend-squad", "other_ws", "pi_fe"), false, false},
+		{"same name other team does not match", "d", item("platform-team", "web_ui", "pi_fe"), false, false},
+		{"malformed envelope is not skipped", "d", api.DeliveryItem{AckToken: "ack_bad", Envelope: json.RawMessage(`{`)}, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dedup, err := OpenDedupStore(filepath.Join(t.TempDir(), "d.jsonl"), 100)
+			if err != nil {
+				t.Fatalf("open dedup: %v", err)
+			}
+			defer func() { _ = dedup.Close() }()
+			r := &Runner{cfg: self, dedup: dedup, logOut: io.Discard}
+			if got := r.skipOwnEcho(tc.kind, tc.it); got != tc.wantSkip {
+				t.Fatalf("skipOwnEcho = %v, want %v", got, tc.wantSkip)
+			}
+			r.hubAckMu.Lock()
+			acks := append([]string(nil), r.hubAckPending...)
+			r.hubAckMu.Unlock()
+			if tc.wantSkip && (len(acks) != 1 || acks[0] != tc.it.AckToken) {
+				t.Fatalf("acks = %v, want [%s]", acks, tc.it.AckToken)
+			}
+			if !tc.wantSkip && len(acks) != 0 {
+				t.Fatalf("unexpected acks %v for a frame that must run", acks)
+			}
+			if got := dedup.Has("evt_own_1"); got != tc.wantDone {
+				t.Fatalf("dedup.Has = %v, want %v", got, tc.wantDone)
+			}
+		})
+	}
+}
+
+// TestOwnEchoNoDedup: without a dedup store an own direct is still acked and skipped.
+func TestOwnEchoNoDedup(t *testing.T) {
+	t.Parallel()
+	r := &Runner{cfg: Config{Team: "t", WS: "w", Agent: "a"}, logOut: io.Discard}
+	raw, _ := json.Marshal(bus.Envelope{ID: "evt_nd", Team: "t", WS: "w", From: "a", Kind: bus.KindRequest})
+	if !r.skipOwnEcho("d", api.DeliveryItem{AckToken: "k", Envelope: raw}) {
+		t.Fatal("own direct must be skipped even without a dedup store")
 	}
 }

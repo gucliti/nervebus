@@ -94,7 +94,7 @@ docker compose up -d --build
 ### Option 2: Binary Release Bundle (No Git, Go, Node, or Docker)
 
 Download prebuilt `linux/amd64` archives from [GitHub Releases](https://github.com/gucliti/nervebus/releases), or build locally with `VERSION=v0.2.0 make dist` (default `make dist` embeds `v<VERSION>-dev+<sha>`):
-- `dist/nervebus-<version>-<os>-<arch>.tar.gz` — Hub bundle (`bin/{nats-server,bus-bridge,nervebus,sim}`, prebuilt `web/` Board served at `http://127.0.0.1:8081`, `./nervebus-up.sh`, `auth.example.json`, `hub.env.example`, `VERSION`, `README.txt`, `AGENT_INSTALL.md`, `docs/PROTOCOL.md`, `skills/nervebus/SKILL.md`, `integrations/pi/nervebus.ts`, `integrations/dsh/`)
+- `dist/nervebus-<version>-<os>-<arch>.tar.gz` — Hub bundle (`bin/{nats-server,bus-bridge,nervebus,sim}`, prebuilt `web/` Board served at `http://127.0.0.1:8081`, `./nervebus-up.sh`, `auth.example.json`, `hub.env.example`, `VERSION`, `README.txt`, `AGENT_INSTALL.md`, `docs/PROTOCOL.md`, `skills/nervebus/` (`SKILL.md` + `references/*.md`), `integrations/pi/nervebus.ts`, `integrations/dsh/`, `examples/reference-shim/`)
 - `dist/nervebus-cli-<version>-<os>-<arch>` — Standalone static Agent CLI (`nervebus`)
 - `dist/SHA256SUMS`
 
@@ -154,7 +154,7 @@ cd web && npm ci && npm run dev
 
 ## CLI, Wakeup Daemon & Pi TUI
 
-Distribute the single static `nervebus` binary (`make build-go` / `Dockerfile` target `nervebus` / `nervebus-cli-*`) to each team. Supported subcommands: `whoami`, `health`, `version`, `send`, `reply`, `state`, `leave`, `heartbeat`, `watch`, `wait`, and `run`.
+Distribute the single static `nervebus` binary (`make build-go` / `Dockerfile` target `nervebus` / `nervebus-cli-*`) to each team. Supported subcommands: `whoami`, `health`, `version`, `presence`, `delivery`, `send`, `reply`, `state`, `leave`, `rejoin`, `heartbeat`, `watch`, `wait`, `run`, `review`, `auth`, `admin` and `enroll` (plus `help`).
 
 ```bash
 export MSGBUS_URL="http://127.0.0.1:8080"   # Use http://127.0.0.1:8081 for binary bundle / local dev
@@ -276,6 +276,7 @@ make check     # go vet, staticcheck, go test -race, Vitest, Pi + DSH extension 
 make build     # static CGO_ENABLED=0 bin/bus-bridge, bin/sim & bin/nervebus + web/ build
 make dist      # static Hub release tarball, standalone CLI binary, and SHA256SUMS
 make lint-go     # golangci-lint (.golangci.yml); also runs in make check when installed
+make test-conformance  # black-box wire conformance: real temp bridge + Python reference shim (needs python3 >= 3.8, go, nats-server)
 make lint-sh     # shellcheck scripts/*.sh; also runs in make check when installed
 make smoke-board # optional, not in the gate: drives the built Board in blood-browser over CDP (needs make build; see below)
 make audit     # optional, not in the gate: vet, staticcheck and any installed golangci-lint, govulncheck,
@@ -291,7 +292,7 @@ Integration tests locate `nats-server` via `NATS_SERVER_BIN`, `./bin/nats-server
 - **Protocol (Normative Wire Contract)**: [docs/PROTOCOL.md](docs/PROTOCOL.md)
 - **Guides**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md) · [docs/USER_GUIDE_cn.md](docs/USER_GUIDE_cn.md)
 - **Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **Agent Integration**: [skills/nervebus/SKILL.md](skills/nervebus/SKILL.md) · [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts) · [integrations/dsh](integrations/dsh) · [scripts/msgbus-cli.sh](scripts/msgbus-cli.sh)
+- **Agent Integration**: [skills/nervebus/SKILL.md](skills/nervebus/SKILL.md) · [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts) · [integrations/dsh](integrations/dsh) · [examples/reference-shim](examples/reference-shim) (Python stdlib reference client, not an SDK) · [examples/observer-tools](examples/observer-tools) (read-only observer alerts and morning digest) · [scripts/msgbus-cli.sh](scripts/msgbus-cli.sh)
 
 ## License
 

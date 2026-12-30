@@ -388,7 +388,11 @@ function replyToElsewhere(env: Envelope): boolean {
 	return rt.team !== env.team || (!!rt.ws && rt.ws !== env.ws) || (!!rt.agent && rt.agent !== env.from);
 }
 
-function formatIncoming(env: Envelope): string {
+function formatHeader(src: string, self: string | undefined, meta: string): string {
+	return self ? `[Nervebus] from ${src} -> you (${self}) (${meta})` : `[Nervebus] ${src} (${meta})`;
+}
+
+function formatIncoming(env: Envelope, self?: string): string {
 	const src = [env.team, env.ws, env.from].filter(Boolean).join("/");
 	const meta = [
 		env.id ? `id=${env.id}` : "",
@@ -402,14 +406,14 @@ function formatIncoming(env: Envelope): string {
 	]
 		.filter(Boolean)
 		.join(" ");
-	const lines = [`[Nervebus] ${src} (${meta})`, env.summary || "(no summary)"];
+	const lines = [formatHeader(src, self, meta), env.summary || "(no summary)"];
 	if (env.refs?.length) {
 		lines.push(`refs: ${env.refs.map((r) => r.uri).join(", ")}`);
 	}
 	if (env.payload !== undefined) {
 		lines.push(...formatPayloadBlock(env.payload));
 	}
-	const formatBody = "`STATUS: <TOKEN> - <headline>` (review:APPROVE|REQUEST_CHANGES test:PASS|FAIL task:DONE|BLOCKED info:INFO); <=12 logical lines; <=1200 chars; details in flat payload (<=64 KiB).";
+	const formatBody = "`STATUS: <TOKEN> - <headline>` (TOKEN: APPROVE|REQUEST_CHANGES|PASS|FAIL|DONE|BLOCKED|INFO); <=12 logical lines; <=1200 chars; details in flat payload (<=64 KiB).";
 	if (env.no_reply) {
 		lines.push("No reply expected (no_reply): do not call nervebus_reply for this message.");
 	} else if (env.kind === "response" || env.kind === "event") {
@@ -773,7 +777,7 @@ async function handleIncomingMessage(pi: ExtensionAPI, c: ConnState, item: Deliv
 	const { rollback, evicted } = queueForReply(c, env);
 	try {
 		pi.sendMessage(
-			{ customType: "nervebus", content: formatIncoming(env), display: true, details: env },
+			{ customType: "nervebus", content: formatIncoming(env, [c.team, c.ws, c.agent].filter(Boolean).join("/")), display: true, details: env },
 			c.busy ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: true },
 		);
 	} catch (err) {

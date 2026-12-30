@@ -552,7 +552,7 @@ try {
     assert.equal(followups.length, 1, 'duplicate envelope must not wake twice')
     assert.equal(followups[0].role, 'user')
     assert.equal(followups[0].source.kind, 'nervebus')
-    assert.match(followups[0].content[0].text, /\[Nervebus\] team-x\/ws-x\/px/)
+    assert.match(followups[0].content[0].text, /\[Nervebus\] from team-x\/ws-x\/px -> you \(team-a\/ws-a\/dsh_test\) \(/)
     await waitFor(() => stack.acks.length >= 2)
     assert.deepEqual(stack.acks.map((entry) => entry.action), ['ack', 'ack'])
 
@@ -1389,6 +1389,9 @@ try {
         assert.match(content, /Put structured JSON in the tool's payload argument, never inside summary/)
         assert.match(content, /\(the body wins over this footer\)/)
         assert.match(content, /^Format: `STATUS: <TOKEN> - <headline>`/m)
+        assert.match(content, /^\[Nervebus\] from \S+ -> you \(\S+\/\S+\/\S+\) \(/m)
+        assert.match(content, /\(TOKEN: APPROVE\|REQUEST_CHANGES\|PASS\|FAIL\|DONE\|BLOCKED\|INFO\); <=12 logical lines/)
+        assert.doesNotMatch(content, /review:APPROVE|task:DONE/)
       } else {
         assert.doesNotMatch(content, /Reply ONCE/, `${kind} must not print Reply ONCE`)
         assert.match(content, /do not reply unless the body asks a question or requests work\/a reply \(Rule 8\)/)

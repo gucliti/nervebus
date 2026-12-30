@@ -15,7 +15,6 @@ import (
 const (
 	DefaultHTTPTimeout           = 45 * time.Second
 	DefaultRunTimeout            = 15 * time.Minute
-	DefaultHeartbeatInterval     = 25 * time.Second
 	DefaultPresenceInterval      = 60 * time.Second
 	defaultMaxBackoff            = 30 * time.Second
 	DefaultMaxConcurrency        = 2
@@ -41,18 +40,15 @@ type Config struct {
 	DeterministicExitCode int
 	HTTPTimeout           time.Duration
 	RunTimeout            time.Duration
-	HeartbeatInterval     time.Duration
 	MaxBackoff            time.Duration
 	DedupFile             string
 	DedupLimit            int
-	NoPassToken           bool          // Opt-out: do not inject MSGBUS_TOKEN into child processes.
-	ReportState           bool          // Auto-publish working/done/error state events around child execution.
-	SkipExpired           bool          // Ack+skip envelopes whose expires_at (RFC3339) has passed.
-	PresenceInterval      time.Duration // Interval for idle presence heartbeats (default 60s, below 180s Board TTL).
-	DisablePresence       bool          // Opt-out: skip start idle, heartbeat, and graceful offline events.
-	DefaultWS             string        // Hint populated by ResolveIdentity when -ws is omitted.
-	DefaultTeam           string        // Hint populated by ResolveIdentity when -team is omitted.
-	IdentityName          string        // Hint populated by ResolveIdentity from /api/whoami.
+	NoPassToken           bool   // Opt-out: do not inject MSGBUS_TOKEN into child processes.
+	ReportState           bool   // Auto-publish working/done/error state events around child execution.
+	SkipExpired           bool   // Ack+skip envelopes whose expires_at (RFC3339) has passed.
+	DefaultWS             string // Hint populated by ResolveIdentity when -ws is omitted.
+	DefaultTeam           string // Hint populated by ResolveIdentity when -team is omitted.
+	IdentityName          string // Hint populated by ResolveIdentity from /api/whoami.
 }
 
 func (c *Config) applyDefaults() {
@@ -77,12 +73,6 @@ func (c *Config) applyDefaults() {
 	}
 	if c.RunTimeout <= 0 {
 		c.RunTimeout = DefaultRunTimeout
-	}
-	if c.HeartbeatInterval <= 0 {
-		c.HeartbeatInterval = DefaultHeartbeatInterval
-	}
-	if !c.DisablePresence && c.PresenceInterval <= 0 {
-		c.PresenceInterval = DefaultPresenceInterval
 	}
 	if c.MaxBackoff <= 0 {
 		c.MaxBackoff = defaultMaxBackoff

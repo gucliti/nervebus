@@ -92,18 +92,29 @@ func cmdHealth(ctx context.Context, args []string) error {
 func cmdDelivery(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("delivery", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
+	return runByID(ctx, fs, opts, args, "usage: nervebus delivery [flags] <event-id>", 10*time.Second,
+		func(ctx context.Context, cli *client.Client, id string) error {
+			_, err := cli.Delivery(ctx, id)
+			return err
+		})
+}
+
+// runByID parses fs, requires exactly one positional id, runs call with a raw sink on ctx and
+// prints the bridge's JSON response unchanged so future fields survive.
+func runByID(ctx context.Context, fs *flag.FlagSet, opts *commonOpts, args []string, usage string, timeout time.Duration,
+	call func(ctx context.Context, cli *client.Client, id string) error) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: nervebus delivery [flags] <event-id>")
+		return errors.New(usage)
 	}
-	cli, err := opts.newClient(10 * time.Second)
+	cli, err := opts.newClient(timeout)
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
-	if _, err := cli.Delivery(client.WithRawSink(ctx, &raw), fs.Arg(0)); err != nil {
+	if err := call(client.WithRawSink(ctx, &raw), cli, fs.Arg(0)); err != nil {
 		return err
 	}
 	return printRawJSON(raw)
@@ -126,7 +137,8 @@ func fetchPresence(ctx context.Context, cli *client.Client) (int, error) {
 	return noProtocolVersion, err
 }
 
-func publishState(ctx context.Context, opts *commonOpts, traceID, state, eventType, summary string) error {
+// publishState sends one presence/state event; gen is the presence lease generation (0 = gen0).
+func publishState(ctx context.Context, opts *commonOpts, traceID, state, eventType, summary string, gen uint64) error {
 	cli, err := opts.newClient(15 * time.Second)
 	if err != nil {
 		return err
@@ -144,6 +156,8 @@ func publishState(ctx context.Context, opts *commonOpts, traceID, state, eventTy
 		EventType: eventType,
 		State:     state,
 		Summary:   summary,
+
+		PresenceGen: gen,
 	}
 	return printBridgeCall(ctx, func(c context.Context) (client.PublishResponse, error) {
 		return cli.PublishEvent(c, env)
@@ -151,13 +165,27 @@ func publishState(ctx context.Context, opts *commonOpts, traceID, state, eventTy
 }
 
 func parseStateFlags(name string, args []string) (*commonOpts, string, []string, error) {
+	opts, traceID, _, pos, err := parseStateFlagsGen(name, args, false)
+	return opts, traceID, pos, err
+}
+
+// parseStateFlagsGen is parseStateFlags plus an optional -gen flag (heartbeat only).
+func parseStateFlagsGen(name string, args []string, withGen bool) (*commonOpts, string, uint64, []string, error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
 	traceID := fs.String("trace", "", "Optional trace_id")
-	if err := fs.Parse(args); err != nil {
-		return nil, "", nil, err
+	var gen *uint64
+	if withGen {
+		gen = fs.Uint64("gen", 0, "Presence lease generation: the seq returned by `nervebus rejoin` (0 = gen0 lease)")
 	}
-	return opts, *traceID, fs.Args(), nil
+	if err := fs.Parse(args); err != nil {
+		return nil, "", 0, nil, err
+	}
+	var g uint64
+	if gen != nil {
+		g = *gen
+	}
+	return opts, *traceID, g, fs.Args(), nil
 }
 
 func cmdState(ctx context.Context, args []string) error {
@@ -172,7 +200,7 @@ func cmdState(ctx context.Context, args []string) error {
 	if pos[0] == bus.StateOffline {
 		eventType = bus.EventTypeLeave
 	}
-	return publishState(ctx, opts, traceID, pos[0], eventType, strings.Join(pos[1:], " "))
+	return publishState(ctx, opts, traceID, pos[0], eventType, strings.Join(pos[1:], " "), 0)
 }
 
 func cmdLeave(ctx context.Context, args []string) error {
@@ -184,7 +212,7 @@ func cmdLeave(ctx context.Context, args []string) error {
 	if summary == "" {
 		summary = "agent offline"
 	}
-	return publishState(ctx, opts, traceID, bus.StateOffline, bus.EventTypeLeave, summary)
+	return publishState(ctx, opts, traceID, bus.StateOffline, bus.EventTypeLeave, summary, 0)
 }
 
 type watchEnvelopeMeta struct {
@@ -318,25 +346,45 @@ func writeCompactLine(raw []byte) error {
 	return permanentStream(writeStdout(buf.Bytes()))
 }
 
-func cmdHeartbeat(ctx context.Context, args []string) error {
-	opts, traceID, pos, err := parseStateFlags("heartbeat", args)
-	if err != nil {
-		return err
-	}
-	state := bus.StateIdle
-	summary := "agent heartbeat"
+// idleWorkingArgs parses `[idle|working] [summary...]` for heartbeat and rejoin.
+func idleWorkingArgs(cmd string, pos []string, defaultSummary string) (state, summary string, err error) {
+	state, summary = bus.StateIdle, defaultSummary
 	if len(pos) > 0 {
 		state = pos[0]
 		if len(pos) > 1 {
 			summary = strings.Join(pos[1:], " ")
-		} else {
+		} else if cmd == "heartbeat" {
 			summary = state + " heartbeat"
 		}
 	}
 	if state != bus.StateIdle && state != bus.StateWorking {
-		return fmt.Errorf("invalid heartbeat state %q (expected idle|working)", state)
+		return "", "", fmt.Errorf("invalid %s state %q (expected idle|working)", cmd, state)
 	}
-	return publishState(ctx, opts, traceID, state, bus.EventTypeHeartbeat, summary)
+	return state, summary, nil
+}
+
+// publishIdleWorking is the shared body of heartbeat and rejoin: `[idle|working] [summary...]`.
+// Only heartbeat takes -gen.
+func publishIdleWorking(ctx context.Context, name, eventType, defaultSummary string, args []string) error {
+	opts, traceID, gen, pos, err := parseStateFlagsGen(name, args, name == "heartbeat")
+	if err != nil {
+		return err
+	}
+	state, summary, err := idleWorkingArgs(name, pos, defaultSummary)
+	if err != nil {
+		return err
+	}
+	return publishState(ctx, opts, traceID, state, eventType, summary, gen)
+}
+
+func cmdHeartbeat(ctx context.Context, args []string) error {
+	return publishIdleWorking(ctx, "heartbeat", bus.EventTypeHeartbeat, "agent heartbeat", args)
+}
+
+// cmdRejoin reopens the presence lease after a leave. The bridge answers with a seq that is also
+// the new lease generation; pass it as `heartbeat -gen` / `wait -presence-gen`.
+func cmdRejoin(ctx context.Context, args []string) error {
+	return publishIdleWorking(ctx, "rejoin", bus.EventTypeRejoin, "agent rejoined", args)
 }
 
 type sendFlags struct {
@@ -620,6 +668,10 @@ func applyReplyOverrides(env *bus.Envelope, f replyFlags) {
 }
 
 func cmdReply(ctx context.Context, args []string) error {
+	return cmdReplyFrom(ctx, args, os.Stdin)
+}
+
+func cmdReplyFrom(ctx context.Context, args []string, stdin io.Reader) error {
 	fs := flag.NewFlagSet("reply", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
 	var f replyFlags
@@ -634,7 +686,7 @@ func cmdReply(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	orig, err := loadReplyOrigin(f, os.Stdin)
+	orig, err := loadReplyOrigin(f, stdin)
 	if err != nil {
 		return err
 	}
@@ -672,6 +724,11 @@ type waitTarget struct {
 	WS        string
 	Agent     string
 	AgentTeam string
+	// PresenceGen is the lease generation stamped on wait heartbeats (0 = gen0).
+	PresenceGen uint64
+	// AutoRejoin lets wait publish one rejoin per invocation when a heartbeat is rejected
+	// for a released or stale lease, then continue with the returned generation.
+	AutoRejoin bool
 }
 
 // waitItem and waitResult keep the wait output shape: {consumer,max_deliver,messages:[{seq,subject,envelope}]}.
@@ -746,6 +803,10 @@ func resolveWaitQuery(ctx context.Context, cli *client.Client, opts *commonOpts,
 	info, err := cli.WhoAmI(ctx)
 	if err != nil {
 		return q, fmt.Errorf("specify -team or -agent-team + -ws + -agent (whoami failed: %w)", err)
+	}
+	if info.Role == "agent" && info.Team != "" && info.DefaultWS != "" && info.Name != "" {
+		q.Team, q.AgentTeam, q.WS, q.Agent = info.Team, info.Team, info.DefaultWS, info.Name
+		return q, nil
 	}
 	if info.Team != "" {
 		q.Team = info.Team
@@ -842,27 +903,53 @@ func waitViaSSESince(ctx context.Context, cli *client.Client, q waitTarget, corr
 	return waitResult{}, err
 }
 
-func currentLastSeq(ctx context.Context, cli *client.Client) (uint64, error) {
-	health, err := cli.Health(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("read /healthz last_seq: %w", err)
-	}
-	if health.LastSeq == nil {
-		return 0, fmt.Errorf("/healthz response missing last_seq")
-	}
-	return *health.LastSeq, nil
+// waitHealth is the part of /healthz that scopes a saved wait cursor.
+type waitHealth struct {
+	lastSeq uint64
+	epoch   string
 }
 
-func clampWaitStart(ctx context.Context, cli *client.Client, seq uint64, source string) (uint64, error) {
-	lastSeq, err := currentLastSeq(ctx, cli)
+func currentWaitHealth(ctx context.Context, cli *client.Client) (waitHealth, error) {
+	health, err := cli.Health(ctx)
 	if err != nil {
-		return 0, err
+		return waitHealth{}, fmt.Errorf("read /healthz last_seq: %w", err)
 	}
-	if seq > lastSeq {
-		fmt.Fprintf(os.Stderr, "warning: wait %s %d exceeds last_seq %d; clamping to %d\n", source, seq, lastSeq, lastSeq)
-		return lastSeq, nil
+	if health.LastSeq == nil {
+		return waitHealth{}, fmt.Errorf("/healthz response missing last_seq")
 	}
-	return seq, nil
+	return waitHealth{lastSeq: *health.LastSeq, epoch: health.StreamEpoch}, nil
+}
+
+func currentLastSeq(ctx context.Context, cli *client.Client) (uint64, error) {
+	h, err := currentWaitHealth(ctx, cli)
+	return h.lastSeq, err
+}
+
+// clampExplicitSince keeps an explicit -since above last_seq a typo guard: it clamps to
+// last_seq with a warning instead of replaying.
+func clampExplicitSince(seq uint64, h waitHealth) uint64 {
+	if seq <= h.lastSeq {
+		return seq
+	}
+	fmt.Fprintf(os.Stderr, "warning: wait -since %d exceeds last_seq %d; clamping to %d\n", seq, h.lastSeq, h.lastSeq)
+	return h.lastSeq
+}
+
+// cursorStart decides where a saved cursor resumes. A different stream epoch (AGENTS_STREAM
+// recreated) or a seq above last_seq means the store was reset: replay from 0 so seq
+// 1..last_seq are not skipped, even when the new stream has already grown past the old cursor.
+func cursorStart(savedEpoch string, savedSeq uint64, h waitHealth) uint64 {
+	epochReset := savedEpoch != "" && h.epoch != "" && savedEpoch != h.epoch
+	seqReset := savedSeq > h.lastSeq
+	switch {
+	case epochReset:
+		fmt.Fprintf(os.Stderr, "warning: wait cursor stream_epoch %s changed to %s (store reset?); replaying from 0\n", savedEpoch, h.epoch)
+		return 0
+	case seqReset:
+		fmt.Fprintf(os.Stderr, "warning: wait cursor %d exceeds last_seq %d (store reset?); replaying from 0\n", savedSeq, h.lastSeq)
+		return 0
+	}
+	return savedSeq
 }
 
 const defaultWaitLookback uint64 = 200
@@ -875,31 +962,38 @@ type waitStartOpts struct {
 	cursorFile string
 }
 
-// resolveWaitStart picks the stream sequence to start from. Explicit -since or a valid cursor
-// file are clamped to /healthz last_seq so future cursors never replay retained history.
-func resolveWaitStart(ctx context.Context, cli *client.Client, o waitStartOpts) (uint64, time.Time, error) {
+// resolveWaitStart picks the stream sequence to start from and the stream epoch to stamp on
+// the cursor. An explicit -since is clamped to /healthz last_seq (typo guard); a cursor from
+// another epoch or above last_seq is treated as a store reset.
+func resolveWaitStart(ctx context.Context, cli *client.Client, o waitStartOpts) (uint64, time.Time, string, error) {
 	if o.hasSince {
-		seq, err := clampWaitStart(ctx, cli, o.since, "-since")
-		return seq, time.Time{}, err
+		h, err := currentWaitHealth(ctx, cli)
+		if err != nil {
+			return 0, time.Time{}, "", err
+		}
+		return clampExplicitSince(o.since, h), time.Time{}, h.epoch, nil
 	}
 	if o.cursorFile != "" {
-		seq, found, err := readWaitCursor(o.cursorFile)
+		epoch, seq, found, err := readWaitCursor(o.cursorFile)
 		if err != nil {
-			return 0, time.Time{}, err
+			return 0, time.Time{}, "", err
 		}
 		if found {
-			clamped, err := clampWaitStart(ctx, cli, seq, "cursor")
-			return clamped, time.Time{}, err
+			h, err := currentWaitHealth(ctx, cli)
+			if err != nil {
+				return 0, time.Time{}, "", err
+			}
+			return cursorStart(epoch, seq, h), time.Time{}, h.epoch, nil
 		}
 	}
-	lastSeq, err := currentLastSeq(ctx, cli)
+	h, err := currentWaitHealth(ctx, cli)
 	if err != nil {
-		return 0, time.Time{}, err
+		return 0, time.Time{}, "", err
 	}
 	if o.corr != "" && o.sinceAgo > 0 {
-		return lastSeq - min(lastSeq, defaultWaitLookback), time.Now().Add(-o.sinceAgo), nil
+		return h.lastSeq - min(h.lastSeq, defaultWaitLookback), time.Now().Add(-o.sinceAgo), h.epoch, nil
 	}
-	return lastSeq, time.Time{}, nil
+	return h.lastSeq, time.Time{}, h.epoch, nil
 }
 
 func isPermanent4xx(err error) bool {
@@ -923,6 +1017,14 @@ func isPermanent4xx(err error) bool {
 }
 
 func sendWaitHeartbeat(ctx context.Context, cli *client.Client, q waitTarget, errOut io.Writer) bool {
+	ok, _ := waitHeartbeatAttempt(ctx, cli, q, errOut, true)
+	return ok
+}
+
+// waitHeartbeatAttempt publishes one heartbeat (one EOF retry) and reports whether the
+// presence loop should keep running, plus the error (nil on success). The rejoin hint is
+// printed only when the caller cannot auto-rejoin.
+func waitHeartbeatAttempt(ctx context.Context, cli *client.Client, q waitTarget, errOut io.Writer, suggestRejoin bool) (bool, error) {
 	env := &bus.Envelope{
 		Team:      q.AgentTeam,
 		WS:        q.WS,
@@ -931,6 +1033,8 @@ func sendWaitHeartbeat(ctx context.Context, cli *client.Client, q waitTarget, er
 		EventType: bus.EventTypeHeartbeat,
 		State:     bus.StateIdle,
 		Summary:   "wait idle heartbeat",
+
+		PresenceGen: q.PresenceGen,
 	}
 	_, err := cli.PublishEvent(ctx, env)
 	if errors.Is(err, io.EOF) && ctx.Err() == nil {
@@ -939,13 +1043,62 @@ func sendWaitHeartbeat(ctx context.Context, cli *client.Client, q waitTarget, er
 		_, err = cli.PublishEvent(ctx, env)
 	}
 	if err == nil {
-		return true
+		return true, nil
 	}
 	if ctx.Err() != nil {
-		return false
+		return false, err
 	}
 	_, _ = fmt.Fprintf(errOut, "warning: wait presence heartbeat failed: %v\n", err)
-	return !isPermanent4xx(err)
+	if isPermanent4xx(err) {
+		if suggestRejoin && isLeaseError(err) {
+			_, _ = fmt.Fprintln(errOut, "hint: presence lease released or stale; run `nervebus rejoin` and pass its seq as `-presence-gen <seq>`")
+		}
+		return false, err
+	}
+	return true, err
+}
+
+// waitLease drives the wait heartbeats. With -rejoin it publishes at most one rejoin per
+// wait invocation on a released or stale lease and retries the heartbeat with that generation;
+// the cap keeps a hub-owned lease (which never accepts a heartbeat) from looping.
+type waitLease struct {
+	cli      *client.Client
+	q        waitTarget
+	errOut   io.Writer
+	rejoined bool
+}
+
+func (l *waitLease) beat(ctx context.Context) bool {
+	ok, err := waitHeartbeatAttempt(ctx, l.cli, l.q, l.errOut, !l.q.AutoRejoin)
+	if ok || err == nil || ctx.Err() != nil || !l.q.AutoRejoin || l.rejoined || !isLeaseError(err) {
+		return ok
+	}
+	l.rejoined = true
+	res, rerr := l.cli.PublishEvent(ctx, &bus.Envelope{
+		Team:      l.q.AgentTeam,
+		WS:        l.q.WS,
+		From:      l.q.Agent,
+		Kind:      bus.KindEvent,
+		EventType: bus.EventTypeRejoin,
+		State:     bus.StateIdle,
+		Summary:   "agent rejoined",
+	})
+	if rerr != nil {
+		_, _ = fmt.Fprintf(l.errOut, "warning: wait auto-rejoin failed: %v\n", rerr)
+		return false
+	}
+	if res.Seq > 0 {
+		l.q.PresenceGen = res.Seq
+	}
+	_, _ = fmt.Fprintf(l.errOut, "notice: wait rejoined after a released or stale lease (presence_gen %d)\n", l.q.PresenceGen)
+	retryOK, _ := waitHeartbeatAttempt(ctx, l.cli, l.q, l.errOut, false)
+	return retryOK
+}
+
+// isLeaseError reports a bridge rejection of a heartbeat for a released or stale lease.
+func isLeaseError(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "presence lease was released") || strings.Contains(msg, "stale presence lease")
 }
 
 func waitPresenceLoop(ctx context.Context, cli *client.Client, q waitTarget, interval time.Duration, explicit bool) (func(), error) {
@@ -966,10 +1119,11 @@ func waitPresenceLoop(ctx context.Context, cli *client.Client, q waitTarget, int
 		stopped bool
 		timer   *time.Timer
 	)
+	lease := &waitLease{cli: cli, q: q, errOut: os.Stderr}
 	var tick func()
 	tick = func() {
 		defer wg.Done()
-		if hbCtx.Err() != nil || !sendWaitHeartbeat(hbCtx, cli, q, os.Stderr) {
+		if hbCtx.Err() != nil || !lease.beat(hbCtx) {
 			return
 		}
 		mu.Lock()
@@ -979,8 +1133,10 @@ func waitPresenceLoop(ctx context.Context, cli *client.Client, q waitTarget, int
 		}
 		mu.Unlock()
 	}
+	mu.Lock()
 	wg.Add(1)
-	timer = time.AfterFunc(interval, tick)
+	timer = time.AfterFunc(0, tick) // first heartbeat at startup, then every interval
+	mu.Unlock()
 	return func() {
 		cancel()
 		mu.Lock()
@@ -993,59 +1149,91 @@ func waitPresenceLoop(ctx context.Context, cli *client.Client, q waitTarget, int
 	}, nil
 }
 
-func saveWaitMatchCursor(path string, res waitResult) error {
+func saveWaitMatchCursor(path, epoch string, res waitResult) error {
 	if path == "" || len(res.Messages) == 0 || res.Messages[0].Seq == 0 {
 		return nil
 	}
-	return writeWaitCursor(path, res.Messages[0].Seq)
+	return writeWaitCursor(path, epoch, res.Messages[0].Seq)
+}
+
+type waitFlags struct {
+	opts             *commonOpts
+	agentTeam        string
+	corr             string
+	since            uint64
+	sinceAgo         time.Duration
+	cursorFile       string
+	presenceInterval time.Duration
+	presenceGen      uint64
+	rejoin           bool
+	timeout          time.Duration
+	hasSince         bool
+	hasPresence      bool
+}
+
+func parseWaitFlags(args []string) (*waitFlags, error) {
+	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
+	w := &waitFlags{opts: bindCommonFlags(fs)}
+	fs.StringVar(&w.agentTeam, "agent-team", "", "Team scoping direct mail (-ws + -agent; defaults to -team or whoami team). With no -team/-ws/-agent, a single-workspace agent token waits as itself (team + default_ws + name)")
+	fs.StringVar(&w.corr, "corr", "", "Optional corr_id (or reply_to.corr_id) to wait for")
+	fs.Uint64Var(&w.since, "since", 0, "Start strictly after this stream sequence. An explicit value wins over -cursor-file and -since-ago, and -since 0 replays from the start")
+	fs.DurationVar(&w.sinceAgo, "since-ago", 2*time.Minute, "When -corr is set and neither -since nor a readable -cursor-file sets the start, check recent events within this window so fast replies are not missed (0 = future only); the lookback also scans at most the last 200 stream events")
+	fs.StringVar(&w.cursorFile, "cursor-file", "", "Persist the last matched stream seq here (written after every match, also with -since) and resume strictly after it. A readable file wins over -since-ago; an explicit -since wins over the file (single writer)")
+	fs.DurationVar(&w.presenceInterval, "presence-interval", runner.DefaultPresenceInterval, "Idle heartbeat interval during direct wait (team+ws+agent only; 0 disables); gen0 unless -presence-gen is set")
+	fs.Uint64Var(&w.presenceGen, "presence-gen", 0, "Lease generation for the presence heartbeats: the seq printed by `nervebus rejoin` (0 = gen0 lease)")
+	fs.BoolVar(&w.rejoin, "rejoin", false, "On a released or stale lease heartbeat (400), publish one rejoin and continue with its generation (direct identity only; at most once per wait; conflicts with -presence-gen)")
+	fs.DurationVar(&w.timeout, "timeout", 0, "Overall wait timeout (0 = wait until Ctrl+C; exits non-zero on timeout)")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	fs.Visit(func(f *flag.Flag) {
+		w.hasSince = w.hasSince || f.Name == "since"
+		w.hasPresence = w.hasPresence || f.Name == "presence-interval"
+	})
+	if len(fs.Args()) > 0 {
+		return nil, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if w.rejoin && w.presenceGen != 0 {
+		return nil, fmt.Errorf("-rejoin cannot be combined with a non-zero -presence-gen")
+	}
+	return w, nil
 }
 
 func cmdWait(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
-	opts := bindCommonFlags(fs)
-	agentTeam := fs.String("agent-team", "", "Team scoping direct mail (-ws + -agent; defaults to -team or whoami team)")
-	corr := fs.String("corr", "", "Optional corr_id (or reply_to.corr_id) to wait for")
-	since := fs.Uint64("since", 0, "Start strictly after this stream sequence. An explicit value wins over -cursor-file and -since-ago, and -since 0 replays from the start")
-	sinceAgo := fs.Duration("since-ago", 2*time.Minute, "When -corr is set and neither -since nor a readable -cursor-file sets the start, check recent events within this window so fast replies are not missed (0 = future only); the lookback also scans at most the last 200 stream events")
-	cursorFile := fs.String("cursor-file", "", "Persist the last matched stream seq here (written after every match, also with -since) and resume strictly after it. A readable file wins over -since-ago; an explicit -since wins over the file (single writer)")
-	presenceInterval := fs.Duration("presence-interval", runner.DefaultPresenceInterval, "Gen0 idle heartbeat interval during direct wait (team+ws+agent only; 0 disables)")
-	timeout := fs.Duration("timeout", 0, "Overall wait timeout (0 = wait until Ctrl+C; exits non-zero on timeout)")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	var hasSince, hasPresence bool
-	fs.Visit(func(f *flag.Flag) {
-		hasSince = hasSince || f.Name == "since"
-		hasPresence = hasPresence || f.Name == "presence-interval"
-	})
-	if len(fs.Args()) > 0 {
-		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
-	}
-	cli, err := opts.newClient(15 * time.Second)
+	w, err := parseWaitFlags(args)
 	if err != nil {
 		return err
 	}
-	q, err := resolveWaitQuery(ctx, cli, opts, waitTarget{AgentTeam: *agentTeam})
+	cli, err := w.opts.newClient(15 * time.Second)
 	if err != nil {
 		return err
 	}
-	startSeq, minTS, err := resolveWaitStart(ctx, cli, waitStartOpts{
-		hasSince: hasSince, since: *since, corr: *corr, sinceAgo: *sinceAgo, cursorFile: *cursorFile,
+	q, err := resolveWaitQuery(ctx, cli, w.opts, waitTarget{AgentTeam: w.agentTeam})
+	if err != nil {
+		return err
+	}
+	if w.rejoin && (q.WS == "" || q.Agent == "" || q.AgentTeam == "") {
+		return fmt.Errorf("-rejoin requires direct identity (-team/-agent-team with -ws and -agent)")
+	}
+	q.AutoRejoin = w.rejoin
+	startSeq, minTS, epoch, err := resolveWaitStart(ctx, cli, waitStartOpts{
+		hasSince: w.hasSince, since: w.since, corr: w.corr, sinceAgo: w.sinceAgo, cursorFile: w.cursorFile,
 	})
 	if err != nil {
 		return err
 	}
-	if *timeout > 0 {
+	q.PresenceGen = w.presenceGen
+	if w.timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, *timeout)
+		ctx, cancel = context.WithTimeout(ctx, w.timeout)
 		defer cancel()
 	}
-	stopHB, err := waitPresenceLoop(ctx, cli, q, *presenceInterval, hasPresence)
+	stopHB, err := waitPresenceLoop(ctx, cli, q, w.presenceInterval, w.hasPresence)
 	if err != nil {
 		return err
 	}
 	defer stopHB()
-	res, err := waitViaSSESince(ctx, cli, q, *corr, startSeq, minTS)
+	res, err := waitViaSSESince(ctx, cli, q, w.corr, startSeq, minTS)
 	if err != nil {
 		return err
 	}
@@ -1053,7 +1241,7 @@ func cmdWait(ctx context.Context, args []string) error {
 		return err
 	}
 	// Persist only after the matched message was printed; timeout/no-match never touches the file.
-	return saveWaitMatchCursor(*cursorFile, res)
+	return saveWaitMatchCursor(w.cursorFile, epoch, res)
 }
 
 func parseRunFlags(args []string) (*commonOpts, runner.Config, error) {
@@ -1065,7 +1253,6 @@ func parseRunFlags(args []string) (*commonOpts, runner.Config, error) {
 		DeterministicExitCode: runner.DefaultDeterministicExitCode,
 		HTTPTimeout:           runner.DefaultHTTPTimeout,
 		RunTimeout:            runner.DefaultRunTimeout,
-		HeartbeatInterval:     runner.DefaultHeartbeatInterval,
 		DedupFile:             "./runner-dedup.jsonl",
 		DedupLimit:            runner.DefaultDedupLimit,
 	}
@@ -1078,14 +1265,11 @@ func parseRunFlags(args []string) (*commonOpts, runner.Config, error) {
 	fs.IntVar(&cfg.DeterministicExitCode, "deterministic-exit", cfg.DeterministicExitCode, "Child exit code treated as permanent failure")
 	fs.DurationVar(&cfg.HTTPTimeout, "http-timeout", cfg.HTTPTimeout, "HTTP client timeout")
 	fs.DurationVar(&cfg.RunTimeout, "run-timeout", cfg.RunTimeout, "Per-invocation child command timeout")
-	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat", cfg.HeartbeatInterval, "Interval for +WPI in_progress heartbeats")
 	fs.StringVar(&cfg.DedupFile, "dedup-file", cfg.DedupFile, "Persistent completed-envelope dedup file")
 	fs.IntVar(&cfg.DedupLimit, "dedup-limit", cfg.DedupLimit, "Max entries in dedup file")
 	fs.BoolVar(&cfg.NoPassToken, "no-pass-token", false, "Do not pass MSGBUS_TOKEN to child commands")
 	fs.BoolVar(&cfg.ReportState, "report-state", false, "Auto-report working/done/error state events around child runs")
 	fs.BoolVar(&cfg.SkipExpired, "skip-expired", false, "Ack and skip envelopes whose expires_at (RFC3339) has passed")
-	fs.DurationVar(&cfg.PresenceInterval, "presence-interval", runner.DefaultPresenceInterval, "Idle presence heartbeat interval (below 180s Board TTL)")
-	fs.BoolVar(&cfg.DisablePresence, "no-presence", false, "Disable runner online idle heartbeat and graceful offline events")
 	if err := fs.Parse(args); err != nil {
 		return nil, cfg, err
 	}

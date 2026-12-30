@@ -131,7 +131,7 @@ try {
   check('1c Retry keeps the draft and the error', (await input()) === 'nb_bad_token' && /Identity check failed/.test(await bodyText()));
   check('1d no data route requested with a bad token', dataRoutes().length === 0, dataRoutes().join(','));
 
-  console.log('seed drafts', await post(AGENT_TOKEN, draft('evt_smoke_approve', 'draft to approve')), await post(AGENT_TOKEN, draft('evt_smoke_reject', 'draft to reject')));
+  console.log('seed drafts', await post(AGENT_TOKEN, draft('evt_smoke_approve', 'draft to approve')), await post(AGENT_TOKEN, draft('evt_smoke_reject', 'draft to reject')), await post(AGENT_TOKEN, draft('evt_smoke_withdraw', 'draft to withdraw')));
   console.log('seed request', await post(AGENT_TOKEN, { id: 'evt_smoke_req', team: 'team-a', to_team: 'team-b', ws: 'ws', from: 'smoke_agent', kind: 'request', summary: 'smoke request', delivery: 'queue' }));
 
   await setToken(OPERATOR_TOKEN);
@@ -151,6 +151,13 @@ try {
   const rejected = await waitFor('reject response', async () => responses.some((r) => /evt_smoke_reject\/reject$/.test(r.path) && r.status === 202));
   check('2c Reject sends POST .../reject with feedback and gets 202', rejected);
   check('2d queue shows the draft REJECTED', await waitFor('REJECTED', async () => /REJECTED/.test(await bodyText())));
+
+  await waitFor('withdraw row', async () => /draft to withdraw/.test(await bodyText()));
+  await clickWhere(buttonInRow('Withdraw', 'draft to withdraw'));
+  const withdrawn = await waitFor('withdraw response', async () => responses.some((r) => /evt_smoke_withdraw$/.test(r.path) && r.status === 200));
+  check('2e Withdraw sends DELETE .../evt_smoke_withdraw and gets 200', withdrawn);
+  check('2f queue shows the draft withdrawn with its withdrawn by metadata', await waitFor('withdrawn by', async () => /withdrawn by \S+/.test(await bodyText())));
+  check('2g Withdraw published no rejection', !requests.some((r) => /evt_smoke_withdraw\/reject/.test(r)) && !responses.some((r) => /evt_smoke_withdraw\/(reject|approve)$/.test(r.path)));
 
   // 3. SSE: a live event arrives; a revoked token ends the stream with a 401 on reconnect.
   check('3a /api/stream opened with 200', responses.some((r) => r.path === '/api/stream' && r.status === 200));
