@@ -259,10 +259,10 @@ func reportError(w io.Writer, sub string, args []string, err error) int {
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
 	}
-	fmt.Fprintf(w, "nervebus %s: %v\n", sub, err)
+	_, _ = fmt.Fprintf(w, "nervebus %s: %v\n", sub, err)
 	if !tokenlessCommands[sub] {
 		if hint := missingTokenHint(err, args, os.Getenv("MSGBUS_TOKEN")); hint != "" {
-			fmt.Fprintln(w, hint)
+			_, _ = fmt.Fprintln(w, hint)
 		}
 	}
 	return 1

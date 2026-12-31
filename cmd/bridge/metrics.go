@@ -26,6 +26,7 @@ type bridgeMetrics struct {
 	sseClients       atomic.Int64
 	orderedConsumers atomic.Int64
 	hubClosed        [len(hubCloseReasons)]atomic.Uint64
+	advisories       advisoryCounters
 	http             httpMetrics
 }
 
@@ -253,6 +254,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, _ *Princi
 	writeDeliveryMetrics(&b, dx)
 	infos, lagOK := s.listConsumerInfos(r.Context())
 	writeConsumerMetrics(&b, infos, lagOK)
+	if lagOK {
+		ctx, cancel := context.WithTimeout(r.Context(), consumerListTimeout)
+		defer cancel()
+		writeOldestUnacked(&b, infos, func(i *jetstream.ConsumerInfo) float64 { return s.oldestUnackedAge(ctx, i) })
+	}
+	writeAdvisoryMetrics(&b, &m.advisories)
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

@@ -136,7 +136,7 @@ func applyEnvFile(args []string) error {
 	if err != nil {
 		return fmt.Errorf("-env-file: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(f, maxEnvFileBytes+1))
 	if err != nil {
 		return fmt.Errorf("-env-file: %w", err)

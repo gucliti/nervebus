@@ -66,6 +66,11 @@ func (p *Entry) Validate() error {
 	if p.Name != "" && !bus.IsValidToken(p.Name) {
 		return fmt.Errorf("invalid name token %q", p.Name)
 	}
+	for _, ws := range p.AllowedWorkspaces {
+		if bus.IsReservedWorkspace(ws) {
+			return fmt.Errorf("allowed_workspaces entry %q is reserved for mail subjects", ws)
+		}
+	}
 	if p.Role != RoleAgent && p.AllowedTargetTeams != nil {
 		return fmt.Errorf("allowed_target_teams is only valid for role=agent")
 	}

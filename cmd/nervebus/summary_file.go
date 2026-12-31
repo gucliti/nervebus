@@ -32,7 +32,7 @@ func summaryFromArgs(positional []string, summaryFile string, in io.Reader, stdi
 		if err != nil {
 			return "", fmt.Errorf("-summary-file: %w", err)
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		r = f
 	}
 	raw, err := io.ReadAll(io.LimitReader(r, maxSummaryFileBytes+1))

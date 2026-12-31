@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"net/http"
 	"os"
@@ -155,7 +156,7 @@ func TestHelpExitsCleanly(t *testing.T) {
 	}
 }
 
-func isHelp(err error) bool { return err == flag.ErrHelp }
+func isHelp(err error) bool { return errors.Is(err, flag.ErrHelp) }
 
 func TestSendReviewEcho(t *testing.T) {
 	srv := newReplyCaptureServer(t, new(bus.Envelope))

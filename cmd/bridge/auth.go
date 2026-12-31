@@ -203,7 +203,7 @@ func (p *Principal) DefaultWorkspace() string {
 		return ""
 	}
 	ws := p.AllowedWorkspaces[0]
-	if ws == "*" || ws == bus.ReservedInboxToken || !bus.IsValidToken(ws) {
+	if ws == "*" || bus.IsReservedWorkspace(ws) || !bus.IsValidToken(ws) {
 		return ""
 	}
 	return ws

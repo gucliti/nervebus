@@ -196,3 +196,19 @@ func TestAdminTargetTeamsRequest(t *testing.T) {
 		t.Fatalf("only the two trailing-comma requests may reach the bridge, %d did", got)
 	}
 }
+
+// A workspace named like a mail subject root is refused before the auth file changes.
+func TestAuthAddReservedWorkspace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	for _, ws := range []string{"inbox", "bcast", "direct"} {
+		if out, err := runAuth(t, "add", "-file", path, "-team", "team-a", "-ws", ws, "-name", "n-"+ws); err == nil {
+			t.Errorf("-ws %s must be refused, got %q", ws, out)
+		}
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("a refused add must not create the auth file")
+	}
+	if _, err := runAuth(t, "add", "-file", path, "-team", "team-a", "-ws", "bcast-1", "-name", "ok"); err != nil {
+		t.Errorf("bcast-1 must stay valid: %v", err)
+	}
+}

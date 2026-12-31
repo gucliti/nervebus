@@ -202,6 +202,7 @@ func main() {
 	srv.startOutboxRetryLoop(rootCtx, outboxRetryInterval)
 	srv.warmHopIndex(rootCtx)
 	srv.startSSEShared(rootCtx)
+	defer srv.watchAdvisories()()
 
 	cpPath := *hubCheckpoint
 	if cpPath == "" {

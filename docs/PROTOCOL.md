@@ -141,8 +141,8 @@ Three distinct version/capability concepts exist — do not conflate them:
 | `parent_id` | string | Optional | Triggering event ID for relays. Token regex `^[a-zA-Z0-9_-]{1,64}$`; cannot equal `id`. |
 | `team` | string | Required for cross-team (auto-filled from `agent` token if omitted) | Token regex. For `agent` tokens, must match token `team` (`403` otherwise). |
 | `to_team` | string | Required for `request\|response\|artifact`; ignored on `event` | Token regex. **Case-sensitive** (use lowercase team names consistently). Use own `team` for intra-team mail. Validated if supplied on `event`, then ignored. |
-| `ws` | string | Required | Token regex; cannot be `"inbox"`. For `agent` tokens, must be in `allowed_workspaces` (`403` otherwise). |
-| `to_ws` | string | `delivery: "direct"` only (ignored on `event`) | Token regex; cannot be `"inbox"`. Forbidden on `queue` and `broadcast` (`400`); validated if supplied on `event`, then ignored. |
+| `ws` | string | Required | Token regex; cannot be `"inbox"`, `"bcast"` or `"direct"` (mail subject roots). For `agent` tokens, must be in `allowed_workspaces` (`403` otherwise). |
+| `to_ws` | string | `delivery: "direct"` only (ignored on `event`) | Token regex; cannot be `"inbox"`, `"bcast"` or `"direct"`. Forbidden on `queue` and `broadcast` (`400`); validated if supplied on `event`, then ignored. |
 | `from` | string | Required | Token regex. For `agent` tokens, **must equal token `name`** (`403` otherwise); `human`, `human_*`, `human-*` are reserved for `operator`. |
 | `to` | string | `delivery: "direct"` only (ignored on `event`) | Token regex, concrete agent name (`"*"` and `"broadcast"` rejected on `direct`). Forbidden on `queue` and `broadcast` (`400`); validated if supplied on `event`, then ignored. |
 | `kind` | string | Required | One of `request`, `response`, `event`, `artifact`. |
@@ -487,7 +487,7 @@ Nervebus **does NOT** provide:
 - **Synchronous request/response RPC** or blocking server-side waits.
 - **Built-in human push notifications**, review claim/assignment, or durable compliance audit storage.
 - **Multi-node HA / clustering** (`bus-bridge` + NATS + hub ledger/checkpoint is single-node).
-- **Publish-only roles, agent outbound `to_team` allowlists, or automatic token expiration.**
+- **Publish-only roles or automatic token expiration.** (An agent's outbound `to_team` and `reply_to.team` can be limited with `allowed_target_teams`; that limit is enforced by the bridge, not by the stream.)
 
 ---
 

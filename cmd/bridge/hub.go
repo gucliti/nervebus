@@ -2312,7 +2312,7 @@ func newHub(s *Server, cfg hubConfig) (*hub, error) {
 	h.led = l
 	h.nc, h.js = s.nc, s.js
 	cons, err := s.js.CreateOrUpdateConsumer(context.Background(), bus.StreamName, jetstream.ConsumerConfig{
-		Durable: cfg.durable, FilterSubject: "agents.>", AckPolicy: jetstream.AckExplicitPolicy,
+		Durable: cfg.durable, FilterSubjects: hubFilterSubjects, AckPolicy: jetstream.AckExplicitPolicy,
 		AckWait: cfg.ackWait, MaxAckPending: 100000, DeliverPolicy: jetstream.DeliverAllPolicy,
 	})
 	if err != nil {
@@ -2325,6 +2325,13 @@ func newHub(s *Server, cfg hubConfig) (*hub, error) {
 	go func() { defer h.wg.Done(); h.startFetch(cons) }()
 	return h, nil
 }
+
+// hubFilterSubjects are the mail subjects the durable hub consumer reads. State events and
+// review drafts (agents.<ws>.<evt|review>.<...>) are never mail, so they are not delivered to
+// the hub at all. A durable consumer created with the former single filter "agents.>" is
+// updated in place by CreateOrUpdateConsumer without losing its position or unacked messages
+// (TestHubFilterUpgrade); the replay and SSE readers keep their own "agents.>" ordered consumers.
+var hubFilterSubjects = []string{"agents.inbox.>", "agents.bcast.>", "agents.direct.>"}
 
 func (h *hub) loadCheckpoints() error {
 	data, err := os.ReadFile(h.checkpointPath)

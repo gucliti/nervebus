@@ -751,7 +751,7 @@ func readReplySource(f replyFlags, stdin io.Reader) (bus.Envelope, error) {
 		if err != nil {
 			return bus.Envelope{}, fmt.Errorf("-in %q: %w", f.inFile, err)
 		}
-		defer file.Close()
+		defer func() { _ = file.Close() }()
 		src, label = file, fmt.Sprintf("-in %q", f.inFile)
 	}
 	raw, err := io.ReadAll(io.LimitReader(src, maxReplyStdinBytes+1))

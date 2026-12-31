@@ -1,0 +1,17 @@
+# Verified historical false positives (no real credentials).
+# Re-run `gitleaks git --no-banner --redact .` after changes to confirm 0 leaks.
+
+# Historical README.md / demo script / test placeholder Bearer tokens (e.g. tok-platform-agent-1)
+12f05fed8068b0f0b3002df49085e08f5979f1c4:README.md:curl-auth-header:230
+12f05fed8068b0f0b3002df49085e08f5979f1c4:README.md:curl-auth-header:231
+12f05fed8068b0f0b3002df49085e08f5979f1c4:scripts/demo-pingpong.sh:curl-auth-header:93
+12f05fed8068b0f0b3002df49085e08f5979f1c4:internal/runner/runner_stack_test.go:curl-auth-header:182
+e28c38b6cd1993b6d80bf8e2bec4f565133e5d92:README.md:curl-auth-header:98
+e28c38b6cd1993b6d80bf8e2bec4f565133e5d92:README.md:curl-auth-header:117
+e28c38b6cd1993b6d80bf8e2bec4f565133e5d92:README.md:curl-auth-header:123
+e28c38b6cd1993b6d80bf8e2bec4f565133e5d92:README.md:curl-auth-header:126
+c7a733837aff458cc4bcc2bc6c84c1d3460fe17d:internal/runner/runner_test.go:curl-auth-header:450
+e28c38b6cd1993b6d80bf8e2bec4f565133e5d92:cmd/runner/runner_test.go:curl-auth-header:444
+
+# UI localStorage key name constant (DRAWER_WIDTH_KEY), not an API key
+e28c38b6cd1993b6d80bf8e2bec4f565133e5d92:web/src/components/InspectorDrawer.tsx:generic-api-key:14

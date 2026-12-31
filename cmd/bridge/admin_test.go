@@ -180,6 +180,9 @@ func TestAdminEntriesLifecycle(t *testing.T) {
 		"admin with scope":   `{"role":"admin","name":"x","team":"team-a"}`,
 		"human admin":        `{"role":"admin","name":"human_x"}`,
 		"unknown field":      `{"role":"observer","name":"o","allowed_teams":["*"],"allowed_workspaces":["*"],"token":"mine"}`,
+		"reserved inbox ws":  `{"role":"agent","name":"r1","team":"team-a","allowed_workspaces":["inbox"]}`,
+		"reserved bcast ws":  `{"role":"agent","name":"r2","team":"team-a","allowed_workspaces":["bcast"]}`,
+		"reserved direct ws": `{"role":"observer","name":"r3","allowed_teams":["*"],"allowed_workspaces":["direct"]}`,
 	} {
 		if c, _, _ := s.call(t, http.MethodPost, "/api/admin/entries", tokAdmin, body); c != http.StatusBadRequest {
 			t.Errorf("%s: status %d, want 400", name, c)

@@ -30,7 +30,7 @@ func TestSendEcho(t *testing.T) {
 	}
 	direct := []string{"-delivery", "direct", "-to-team", "team-b", "-to-ws", "wb", "-to", "pb"}
 	full := run(direct, "-trace", "tr_1", "-corr", "c_1", "-parent-id", "evt_p", "-hop", "2", "-max-hops", "5", "-no-reply", "-reply-to-team", "team-a", "-reply-to-mode", "queue", "hello")
-	if i, j, k := strings.Index(full, `"id"`), strings.Index(full, `"seq"`), strings.Index(full, `"kind"`); !(i < j && j < k) {
+	if i, j, k := strings.Index(full, `"id"`), strings.Index(full, `"seq"`), strings.Index(full, `"kind"`); i >= j || j >= k {
 		t.Fatalf("bridge fields must keep their place before the echo:\n%s", full)
 	}
 	m := decodeObject(t, full)

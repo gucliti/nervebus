@@ -161,8 +161,10 @@ func TestConsumerLagScrape(t *testing.T) {
 	if !strings.Contains(out, "nervebus_consumer_metrics_up 1") || !strings.Contains(out, `nervebus_consumer_pending{consumer="hub"}`) {
 		t.Fatalf("always-on hub consumer lag missing:\n%s", out)
 	}
-	if strings.Contains(out, `kind=`) || strings.Contains(out, `owner=`) {
-		t.Fatalf("legacy kind/owner labels must not be emitted:\n%s", out)
+	for _, line := range strings.Split(out, "\n") { // the advisory counter legitimately has kind=
+		if strings.HasPrefix(line, "nervebus_consumer_") && (strings.Contains(line, `kind=`) || strings.Contains(line, `owner=`)) {
+			t.Fatalf("legacy kind/owner labels must not be emitted: %s", line)
+		}
 	}
 	if out := (&Server{}).metricsBody(t); !strings.Contains(out, "nervebus_consumer_metrics_up 0") {
 		t.Fatalf("nil stream must emit up=0:\n%s", out)

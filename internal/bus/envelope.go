@@ -34,6 +34,10 @@ const (
 	EventTypeLeave     = "leave"
 
 	ReservedInboxToken = "inbox"
+	// Mail subjects are agents.<inbox|bcast|direct>.<...> while state events and review drafts
+	// are agents.<ws>.<...>, so a workspace with one of these names would be routed as mail.
+	ReservedBcastToken  = "bcast"
+	ReservedDirectToken = "direct"
 
 	// Delivery modes (additive; empty keeps the legacy subject inference).
 	DeliveryQueue     = "queue"     // team work queue: one message, one agent of to_team
@@ -127,6 +131,12 @@ func IsValidToken(s string) bool {
 	return tokenRe.MatchString(s)
 }
 
+// IsReservedWorkspace reports a workspace name that collides with the mail subject
+// namespace (exact, case-sensitive match).
+func IsReservedWorkspace(ws string) bool {
+	return ws == ReservedInboxToken || ws == ReservedBcastToken || ws == ReservedDirectToken
+}
+
 // GenerateID returns a new random event ID in the format evt_<16 hex>.
 func GenerateID() string {
 	var b [8]byte
@@ -203,8 +213,8 @@ func validateWorkspaceToken(field, val string, required bool) error {
 	if !IsValidToken(val) {
 		return fmt.Errorf("invalid %s token %q", field, val)
 	}
-	if val == ReservedInboxToken {
-		return fmt.Errorf("%s cannot be reserved token %q", field, ReservedInboxToken)
+	if IsReservedWorkspace(val) {
+		return fmt.Errorf("%s cannot be reserved token %q", field, val)
 	}
 	return nil
 }
