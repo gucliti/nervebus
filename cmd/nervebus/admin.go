@@ -30,28 +30,36 @@ an admin token (-token-file or MSGBUS_TOKEN) and -url; nothing touches a local a
   enroll list
   enroll rm    -id ID
 
+Every verb also takes [-url URL] [-token T | -token-file F] [-env-file FILE].
 The invited side runs: nervebus enroll -code-file FILE [-out agent.env]`
 
-const enrollUsage = `Usage: nervebus enroll (-code-file FILE | -code-stdin) [-url URL] [-out ENV_FILE]
+const enrollUsage = `Usage: nervebus enroll (-code-file FILE | -code-stdin) [-url URL] [-env-file FILE] [-out ENV_FILE]
 
 Redeem a one-time enrollment code for a credential. The code is never accepted on the
-command line, where ps and shell history would expose it.`
+command line, where ps and shell history would expose it. -env-file reads MSGBUS_URL from a
+KEY=VALUE file when -url and the environment leave it unset.`
+
+// adminVerbs maps "<group> <verb>" to its handler; cmdAdmin dispatches through it.
+var adminVerbs = map[string]func(context.Context, []string) error{
+	"entries list":  adminEntriesList,
+	"entries add":   adminEntriesAdd,
+	"entries rm":    adminEntriesRemove,
+	"enroll create": adminEnrollCreate,
+	"enroll list":   adminEnrollList,
+	"enroll rm":     adminEnrollRemove,
+}
 
 func cmdAdmin(ctx context.Context, args []string) error {
+	if isHelpArg(args) || (len(args) > 1 && isHelpArg(args[1:])) {
+		fmt.Fprintln(os.Stderr, adminUsage)
+		return flag.ErrHelp
+	}
 	if len(args) < 2 {
 		fmt.Fprintln(os.Stderr, adminUsage)
 		return errors.New("admin needs a group and a verb")
 	}
 	group, verb, rest := args[0], args[1], args[2:]
-	table := map[string]func(context.Context, []string) error{
-		"entries list":  adminEntriesList,
-		"entries add":   adminEntriesAdd,
-		"entries rm":    adminEntriesRemove,
-		"enroll create": adminEnrollCreate,
-		"enroll list":   adminEnrollList,
-		"enroll rm":     adminEnrollRemove,
-	}
-	fn, ok := table[group+" "+verb]
+	fn, ok := adminVerbs[group+" "+verb]
 	if !ok {
 		fmt.Fprintln(os.Stderr, adminUsage)
 		return fmt.Errorf("unknown admin command %q", group+" "+verb)
@@ -67,6 +75,7 @@ func bindAdminFlags(fs *flag.FlagSet) *commonOpts {
 	fs.StringVar(&o.url, "url", o.url, "bus-bridge URL")
 	fs.StringVar(&o.token, "token", "", "admin Bearer token (overrides -token-file and MSGBUS_TOKEN)")
 	fs.StringVar(&o.tokenFile, "token-file", "", "file containing the admin Bearer token")
+	bindEnvFileFlag(fs)
 	return o
 }
 
@@ -94,6 +103,7 @@ func adminEntriesList(ctx context.Context, args []string) error {
 type scopeFlags struct {
 	role, name, team string
 	ws, allowedTeams csvList
+	targetTeams      targetTeamsFlag
 }
 
 func bindScopeFlags(fs *flag.FlagSet) *scopeFlags {
@@ -103,6 +113,7 @@ func bindScopeFlags(fs *flag.FlagSet) *scopeFlags {
 	fs.StringVar(&f.team, "team", "", "team (required for agents)")
 	fs.Var(&f.ws, "ws", "allowed workspace (comma separated or repeated)")
 	fs.Var(&f.allowedTeams, "allowed-teams", "operator: extra teams; observer: the teams it may read")
+	fs.Var(&f.targetTeams, "allowed-target-teams", "agent: the only other teams it may send to besides its own; omit for no limit")
 	return f
 }
 
@@ -116,11 +127,14 @@ func adminEntriesAdd(ctx context.Context, args []string) error {
 		return err
 	}
 	res, err := cli.AdminAddEntry(ctx, api.AdminEntryRequest{Role: sf.role, Name: sf.name, Team: sf.team,
-		AllowedTeams: sf.allowedTeams, AllowedWorkspaces: sf.ws})
+		AllowedTeams: sf.allowedTeams, AllowedWorkspaces: sf.ws, AllowedTargetTeams: sf.targetTeams})
 	if err != nil {
 		return err
 	}
 	view := map[string]any{"id": res.ID, "role": res.Role, "name": res.Name, "team": res.Team, "allowed_workspaces": res.AllowedWorkspaces}
+	if len(res.AllowedTargetTeams) > 0 {
+		view["allowed_target_teams"] = res.AllowedTargetTeams
+	}
 	if *out == "" {
 		view["token"] = res.Token
 		return printJSON(view)
@@ -193,11 +207,15 @@ func adminEnrollCreate(ctx context.Context, args []string) error {
 		return err
 	}
 	res, err := cli.AdminCreateEnrollment(ctx, api.AdminEnrollmentRequest{Role: sf.role, Name: sf.name, Team: sf.team,
-		AllowedTeams: sf.allowedTeams, AllowedWorkspaces: sf.ws, TTLSeconds: int(ttl.Seconds())})
+		AllowedTeams: sf.allowedTeams, AllowedWorkspaces: sf.ws, AllowedTargetTeams: sf.targetTeams,
+		TTLSeconds: int(ttl.Seconds())})
 	if err != nil {
 		return err
 	}
 	view := map[string]any{"id": res.ID, "role": res.Role, "name": res.Name, "team": res.Team, "expires_at": res.ExpiresAt}
+	if len(res.AllowedTargetTeams) > 0 {
+		view["allowed_target_teams"] = res.AllowedTargetTeams
+	}
 	if *outCode == "" {
 		view["code"] = res.Code
 		return printJSON(view)
@@ -216,11 +234,17 @@ func cmdEnroll(ctx context.Context, args []string) error {
 	urlFlag := fs.String("url", envOrDefault("MSGBUS_URL", defaultBridgeURL), "bridge URL")
 	codeFile := fs.String("code-file", "", "file holding the enrollment code")
 	codeStdin := fs.Bool("code-stdin", false, "read the enrollment code from stdin")
+	bindEnvFileFlag(fs)
 	out := fs.String("out", "", "write MSGBUS_* credentials to this new 0600 env file instead of stdout")
 	fs.Func("code", "", func(string) error {
 		return errors.New("refusing -code: a code on the command line leaks through ps and shell history; use -code-file or -code-stdin")
 	})
-	fs.Usage = func() { fmt.Fprintln(os.Stderr, enrollUsage) }
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, enrollUsage)
+		fmt.Fprintln(os.Stderr, "\nFlags:")
+		fs.SetOutput(os.Stderr)
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -234,6 +258,9 @@ func cmdEnroll(ctx context.Context, args []string) error {
 	}
 	entry := authfile.Entry{Token: res.Token, Name: res.Name, Team: res.Team, Role: res.Role, AllowedWorkspaces: res.AllowedWorkspaces}
 	view := map[string]any{"role": res.Role, "name": res.Name, "team": res.Team, "allowed_workspaces": res.AllowedWorkspaces}
+	if len(res.AllowedTargetTeams) > 0 {
+		view["allowed_target_teams"] = res.AllowedTargetTeams
+	}
 	if *out == "" {
 		view["token"] = res.Token
 		return printJSON(view)

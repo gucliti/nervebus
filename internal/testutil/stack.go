@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -215,4 +216,21 @@ func (b *BridgeProc) Stop() {
 	_ = b.cmd.Wait()
 	<-b.done
 	b.cmd = nil
+}
+
+// LoadRepoJSON reads the JSON file at rel (relative to the repository root), applies the
+// optional replacer to its text and decodes it into out.
+func LoadRepoJSON(t *testing.T, rel string, replace *strings.Replacer, out any) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(RepoRoot(), rel))
+	if err != nil {
+		t.Fatalf("read %s: %v", rel, err)
+	}
+	text := string(raw)
+	if replace != nil {
+		text = replace.Replace(text)
+	}
+	if err := json.Unmarshal([]byte(text), out); err != nil {
+		t.Fatalf("parse %s: %v", rel, err)
+	}
 }

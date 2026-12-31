@@ -41,7 +41,8 @@ SHIM = os.environ.get("CONFORMANCE_SHIM") or os.path.join(
     ROOT, "examples", "reference-shim", "nervebus_shim.py")
 HARD_TIMEOUT = int(os.environ.get("CONFORMANCE_TIMEOUT", "240"))
 TEAM, WORKSPACE = "conf-team", "conf-ws"
-NAMES = {"agent": "conf_agent", "helper": "conf_helper"}
+NAMES = {"agent": "conf_agent", "helper": "conf_helper", "scoped": "conf_scoped"}
+FRIEND, STRANGER = "conf-friend", "conf-stranger"  # a team the scoped token may address, and one it may not
 UNI = "h\u00e9llo-\u4e16\u754c"
 STRIP_PREFIXES = ("MSGBUS_", "BRIDGE_")
 STRIP_NAMES = {"NATS_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
@@ -249,6 +250,7 @@ def principals(toks):
     return [
         dict(agent, token=toks["agent"], name=NAMES["agent"]),
         dict(agent, token=toks["helper"], name=NAMES["helper"]),
+        dict(agent, token=toks["scoped"], name=NAMES["scoped"], allowed_target_teams=[FRIEND]),
         {"role": "observer", "token": toks["observer"], "name": "conf_obs",
          "allowed_teams": [TEAM], "allowed_workspaces": ["*"]},
     ]
@@ -348,6 +350,7 @@ class Ctx:
         self.toks, self.files = toks, files
         self.agent = Api(self.host, self.port, toks["agent"])
         self.helper = Api(self.host, self.port, toks["helper"])
+        self.scoped = Api(self.host, self.port, toks["scoped"])
         self.observer = Api(self.host, self.port, toks["observer"])
         self.caps, self.stream, self.p1id = [], None, ""
 
@@ -405,6 +408,24 @@ def rejection_checks(c):
     check("P1 body over 64 KiB -> 413", status == 413, status)
     status, _ = c.post("agent", uid("sp"), frm=NAMES["helper"])
     check("P1 spoofed from -> 403", status == 403, status)
+
+
+def target_team_checks(c):
+    """A token with allowed_target_teams may address only its own team and the listed ones."""
+    status, raw = c.scoped.call("GET", "/api/whoami")
+    me = jbody(raw) or {}
+    check("P1 whoami advertises target_teams_v1", status == 200 and "target_teams_v1" in me.get("capabilities", []), me.get("capabilities"))
+    check("P1 whoami shows the scoped token's allowed_target_teams", me.get("allowed_target_teams") == [FRIEND], me.get("allowed_target_teams"))
+    status, raw = c.post("scoped", uid("tt"), to_team=STRANGER)
+    check("P1 scoped token to an unlisted team -> 403", status == 403 and STRANGER in raw.decode("utf-8", "replace") and FRIEND not in raw.decode("utf-8", "replace"), (status, raw[:120]))
+    status, _ = c.post("scoped", uid("tt"), to_team=FRIEND)
+    check("P1 scoped token to a listed team -> 202", status == 202, status)
+    status, _ = c.post("scoped", uid("tt"))
+    check("P1 scoped token to its own team -> 202", status == 202, status)
+    status, _ = c.post("scoped", uid("tt"), reply_to={"team": STRANGER, "mode": "queue"})
+    check("P1 scoped token with an unlisted reply_to.team -> 403", status == 403, status)
+    status, _ = c.post("agent", uid("tt"), to_team=STRANGER)
+    check("P1 an unscoped token may still address any team", status == 202, status)
 
 
 def acked(c, fid):
@@ -518,6 +539,7 @@ def observer_checks(c):
 def run_real_bridge(c):
     producer_checks(c)
     rejection_checks(c)
+    target_team_checks(c)
     try:
         worker_checks(c)
     finally:
@@ -1027,7 +1049,7 @@ def run_shim_cases(c):
 
 # ---- run --------------------------------------------------------------------------------
 def leak_scan():
-    keep = {os.path.join(TMP, n) for n in ("principals.json", "agent.tok", "helper.tok", "observer.tok", "rotate.tok")}
+    keep = {os.path.join(TMP, n) for n in ("principals.json", "agent.tok", "helper.tok", "observer.tok", "scoped.tok", "rotate.tok")}
     hits = []
     for root, _, names in os.walk(TMP):
         for name in names:
@@ -1043,7 +1065,7 @@ def leak_scan():
 
 
 def start_stack():
-    toks = {n: "cf" + secrets.token_hex(24) for n in ("agent", "helper", "observer")}
+    toks = {n: "cf" + secrets.token_hex(24) for n in ("agent", "helper", "observer", "scoped")}
     SECRETS.extend(toks.values())
     files = {n: write_private(n + ".tok", t + "\n") for n, t in toks.items()}
     auth = write_private("principals.json", json.dumps(principals(toks)))

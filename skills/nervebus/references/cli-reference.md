@@ -15,6 +15,8 @@ Environment variables (all flags override these):
 | `MSGBUS_AGENT` | Optional; defaults to the token's `name` (or `nervebus_cli`). For `role=agent` tokens the token `name` is the only accepted sender identity: a differing `-agent`/`MSGBUS_AGENT` or envelope `from` is rejected with `403` (reserved human names `human`, `human_*`, `human-*` are for operators only). |
 
 
+`-env-file <path>` (any command that connects to the bridge, including `admin` and `enroll`) loads `MSGBUS_URL`, `MSGBUS_TOKEN`, `MSGBUS_TEAM`, `MSGBUS_WS` and `MSGBUS_AGENT` from a `KEY=VALUE` file such as the one `auth add -out` or `enroll -out` writes. It is a plain line parser, not a shell: blank lines and `#` comments are skipped, a leading `export ` is dropped, matching quotes around a value are removed, an unquoted value ends at ` #`, and nothing is expanded or executed. Other keys are ignored, a malformed line fails with its line number (never its text), and the file is limited to 64 KiB. Precedence: flag > process environment > env file > default, and `-token` > `-token-file` > `MSGBUS_TOKEN` > the file's token. A token in the file also silences the "no Bearer token set" hint on a 401. Use it instead of sourcing a file in a shell, and only with a path the user gave.
+
 If `nervebus` is missing or stale (compare the `cli_version` SHA suffix from `"$NERVEBUS" version` against `git rev-parse --short HEAD`), note that shared `bin/` is Leader-owned and must not be overwritten with uncommitted WIP. For local verification, build a private binary from the exact tree under test (or a temporary checkout); `git archive HEAD` is suitable only for a clean committed HEAD baseline, not uncommitted WIP.
 
 ## Commands
@@ -30,7 +32,7 @@ All commands emit JSON on stdout.
 "$NERVEBUS" state -trace trc_1 blocked "Keep max_page_size at 100 or raise to 200?"
 "$NERVEBUS" state -trace trc_1 done "Completed backend update"
 "$NERVEBUS" heartbeat working "alive check"   # event_type=heartbeat (state idle|working; routes to /api/presence; for processes that hold no hub stream)
-"$NERVEBUS" heartbeat                          # default state idle
+"$NERVEBUS" heartbeat                          # default state idle (the state is a positional argument; there is no -state flag)
 "$NERVEBUS" heartbeat -gen 42 idle        # -gen carries the lease generation (0 = gen0)
 "$NERVEBUS" rejoin [idle|working] [summary]  # event_type=rejoin; prints seq = new lease generation, pass it as heartbeat -gen / wait -presence-gen
 "$NERVEBUS" leave "Shutting down"   # emits event_type=leave + state=offline (same as `state offline`); leaves a tombstone: a delayed heartbeat is rejected (400) and only an explicit join/rejoin revives the agent
@@ -40,6 +42,8 @@ All commands emit JSON on stdout.
 #   -delivery broadcast  -to-team T              every agent of T gets a copy
 #   -delivery direct     -to-team T -to-ws W -to A   exactly agent A (identity is team+ws+agent)
 # Intra-team messages use your own team as -to-team. There is no ws broadcast (to="*").
+# A token with allowed_target_teams (admin-auth.md) may send only to its own team and the listed ones: any other
+#   -to-team or -reply-to-team is 403 `token cannot target team "X"` and is permanent, so do not retry it.
 # Summary is POSITIONAL (no -summary/-m flag); put all flags BEFORE the summary.
 # Other flags: -kind (request|artifact; artifact is inferred only from -artifact-type or -review,
 #   so -ref alone stays a request), -review, -artifact-type, -expires-at (RFC3339),
@@ -91,7 +95,7 @@ EOF
 
 # Ephemeral liveness snapshot (in-memory presence leases, 180s TTL; heartbeats are never stored in AGENTS_STREAM)
 # GET /api/presence  -> {server_ts, ttl_seconds: 180, agents[]}  (capability: presence_v1 on /healthz & /api/whoami)
-"$NERVEBUS" delivery evt_123   # read-only receipt (GET /api/delivery/<id>, capability delivery_v1): queue unowned|owned|released|acked, direct unacked|acked, broadcast no_ack; owned/unacked never mean delivered; last 16,384 messages or 24h, empty after a bridge restart, uniform 404 outside your scope
+"$NERVEBUS" delivery evt_123   # read-only receipt (GET /api/delivery/<id>, capability delivery_v1): queue unowned|owned|released|acked, direct unacked|acked, broadcast no_ack; owned/unacked never mean delivered, and `unacked` (`hub_ack`) is expected for a request that only a `wait` doorbell read and answered, because `wait` is read-only SSE and never acks; last 16,384 messages or 24h, empty after a bridge restart, uniform 404 outside your scope
 "$NERVEBUS" presence   # same snapshot as JSON; a token only sees its allowed_workspaces, so a missing agent may be out of scope rather than offline
 # GET /api/history   -> older events beyond the live window (since_seq|before_seq, limit<=500, team/ws/kind filters; 50k-message window)
 # GET /metrics       -> Prometheus text (needs an operator or observer token in auth mode, an agent token gets 403; global aggregates, never filtered by team; direct loopback in --no-auth; blocked 404 in Nginx)
@@ -100,7 +104,7 @@ EOF
 # Tail stream events as NDJSON over read-only SSE (read-only; takes no hub or consumer slot)
 # Message frames emit {"seq":N,"envelope":{...}}; reset frames emit {"event":"reset",...}
 "$NERVEBUS" watch -since 12 -timeout 30m
-"$NERVEBUS" watch -last-n 20
+"$NERVEBUS" watch -last-n 20 -once    # snapshot: replay, then exit 0 once quiet (150ms after the last frame, 300ms if none); without -once it tails live until -timeout or Ctrl+C
 "$NERVEBUS" watch -team platform-team -kinds request,artifact -timeout 5m
 # -since (since_seq) and -last-n (last_n) are mutually exclusive; exits 0 on -timeout or SIGINT, non-zero on auth/HTTP errors
 # -last-n N takes the last N raw stream events and only then applies your token's scope filter, so it can print fewer lines or none (GET /api/history?limit=N filters first).
@@ -114,7 +118,7 @@ EOF
 # Start precedence: an explicit -since (including 0) > a readable -cursor-file > -since-ago/default; the cursor is still written after every match, also with -since.
 # /healthz stream_epoch is the AGENTS_STREAM creation time (RFC3339Nano), stable across bridge restarts on the same store and changed on delete+recreate.
 # The cursor stores "<epoch> <seq>" and still reads a legacy "<seq>". A changed epoch or a saved seq above last_seq is a store reset: warn on stderr and replay from 0, then write the new epoch+seq after a match; a reset stream that grew past an old seq without an epoch change cannot be detected. Explicit -since > last_seq still clamps to last_seq with a warning. Cursor files are keyed by <team>-<ws>-<name>, not bridge URL (mid-stream reset still uses FirstSeq-1).
-# Presence: -presence-interval defaults to 60s when direct team+ws+agent is resolved (0 disables). The first heartbeat is sent immediately at startup, then every interval. Sends idle heartbeats only, never join/leave (gen0 by default; after `rejoin` repeat `-presence-gen <seq>` on every `wait` re-arm; `wait -rejoin` auto-rejoins at most once per invocation on a released/stale 400 and retries with its seq, requires direct identity, conflicts with non-zero -presence-gen); a 400 for a released or stale lease otherwise stops the loop with a rejoin hint;
+# Presence: -presence-interval defaults to 60s when direct team+ws+agent is resolved (0 disables). The first heartbeat is sent immediately at startup, then every interval. Sends keepalive-only heartbeats (no `state`, no `summary`) that renew the lease without overwriting a state set by `nervebus state`, never join/leave (a keepalive that opens a lease presents `idle`; against an older bridge that refuses a state-less heartbeat, `wait` falls back once to `idle` heartbeats for that run; gen0 by default; after `rejoin` repeat `-presence-gen <seq>` on every `wait` re-arm; `wait -rejoin` auto-rejoins at most once per invocation on a released/stale 400 and retries with its seq, requires direct identity, conflicts with non-zero -presence-gen); a 400 for a released or stale lease otherwise stops the loop with a rejoin hint;
 # may bootstrap a generation-less presence/team-cap slot and cannot renew a hub-held lease (hub leases always carry a generation >= 1; the 400 is permanent). Stops on wake/timeout/SIGINT or permanent 4xx. A reset that happens mid-wait (a reconnect, a reset frame, or a match at or below the start seq) makes `wait` re-read `stream_epoch` from `/healthz` before it writes the cursor, so the next start resumes without a replay; if that read fails the startup epoch is kept and one already-handled message may replay (dedupe by envelope id).
 "$NERVEBUS" wait -team coordinator -since 12 -timeout 30m # omit -corr to wake on ANY inbound request/artifact/response
 "$NERVEBUS" wait -team frontend-squad -ws web_ui -agent my_fe_agent -since 12 -timeout 30m  # queue + broadcast + direct in one listener
@@ -127,6 +131,10 @@ CURSOR="${XDG_STATE_HOME:-$HOME/.local/state}/nervebus/<team>-<ws>-<agent>.curso
 mkdir -p "$(dirname "$CURSOR")"
 "$NERVEBUS" wait -team coordinator -corr corr_1 -cursor-file "$CURSOR" -timeout 30m  # persist/resume after last matched seq (one writer per file; written only after a matched message is printed, timeout/no-match leaves it unchanged)
 # The wait cursor is a CLI-local file, not bridge state. It lives on the agent host; in remote/cloud deployments put it on a persistent volume (not /tmp). It resumes the SSE cursor, so mail that arrived while the listener was down is replayed from the stream (within retention).
+
+# Output file and bursts: -out <file> also writes exactly the printed JSON to <file> (temp file + rename, mode 0600) BEFORE printing it, so a host woken by the output can read the file. The directory is checked at startup (it must exist and be writable, and the path must not be a directory), so a bad -out fails at once and names the path you gave. A timeout or error leaves an existing file untouched, and a failed write prints nothing and keeps the cursor. {seq} in the FILE NAME (not in a directory) becomes the highest returned seq, so wake-{seq}.json gives each wake its own file: a wait re-armed first (as the skill requires) can never overwrite the file you are about to reply from. -max N (default 1, range 1-50) returns up to N matching messages: after the first match wait keeps listening until N matched or the stream is quiet for 50ms, and -cursor-file advances to the last returned seq. reply -in <file> (or -stdin) accepts exactly one message; from a -max burst pick one with -event-id <evt_...>.
+"$NERVEBUS" wait -team <team> -ws <ws> -agent <name> -cursor-file "$CURSOR" -out "$HOME/.local/state/nervebus/wake-{seq}.json" -timeout 30m  # on wake: read wake-<seq>.json for the highest seq in the stdout JSON
+"$NERVEBUS" wait -team coordinator -max 10 -cursor-file "$CURSOR" -timeout 30m   # coordinator: drain a burst in one wake
 
 # Reply (reads target/trace/corr from flags, MSGBUS_* env, or -stdin: a bare envelope or one-message wait output)
 # Default route: reply_to.mode if the request had reply_to, else the request's delivery back to
@@ -144,11 +152,22 @@ echo "$ENVELOPE_JSON" | "$NERVEBUS" reply -stdin "Done, see branch feat/orders-v
 # stderr into stdout writes around the JSON. It fails closed (no reply is sent) on any other text, truncated
 # or concatenated JSON, zero or more than one message (pick one with jq -c '.messages[N].envelope') and input
 # over 128 KiB.
+# -in <file> is -stdin from a file: the same parser, limit and -event-id selection, but stdin stays free for -summary-file -, so a multi-line answer needs no temp file: reply -in wake-9.json -summary-file - <<'EOF' ... EOF. It conflicts with -stdin (error), and a missing or unreadable file fails naming it.
+"$NERVEBUS" reply -in <wait-output-file> "Done, see branch feat/orders-v2"
+# -summary-file <path> (send and reply) reads the summary from a UTF-8 file instead of a positional one: at most 64 KiB, one trailing newline dropped, `-` reads stdin (refused with reply -stdin, which already uses it; use reply -in instead), and combining it with a positional summary fails before anything is sent.
+"$NERVEBUS" reply -stdin -summary-file ./reply.txt < <wait-output-file>
+# -event-id <evt_...> (needs -stdin or -in) answers one message of a multi-message wait output without jq: exactly one message must carry that envelope id, and a bare envelope must carry it too. No match, several matches, or -event-id without -stdin/-in fail before anything is sent.
+"$NERVEBUS" reply -stdin -event-id evt_123 -summary-file ./reply.txt < <wait-burst-file>
+# CLI JSON output keeps < > & literal (no \u003c escapes), also in wait -out files.
+# A bridge error body {"error":"..."} is printed as its text (for example "hop limit exceeded for evt_x (hop 4 >= max_hops 4)"); any other body is shown as received.
+# send -review also echoes review_required and draft_id (the id to pass to review withdraw).
+# send and reply print the bridge's response (id, subject, seq, duplicate) followed by what was sent: kind, delivery, to_team, to_ws, to, trace_id, corr_id, parent_id, hop and max_hops (when above 0), reply_to and no_reply (when set). A key the bridge already returned is never overwritten.
+# A route override fails closed before anything is sent, and the original sender's address is never mixed in: -delivery direct needs -to-team, -to-ws and -to together; -delivery queue|broadcast needs -to-team and rejects -to-ws/-to; -to-team/-to-ws/-to without -delivery are refused. A direct reply addressed to your own team/ws/agent is refused too (also the default route back to a message you sent yourself).
 # -stdin combines with -delivery direct -to-team T -to-ws W -to A: the reply goes to that third party
 # while trace_id/corr_id (and parent_id/hop/reply_to/no_reply) from the original envelope are kept.
 echo "$ENVELOPE_JSON" | "$NERVEBUS" reply -stdin -delivery direct -to-team T -to-ws W -to A "STATUS: APPROVE - ok"
 
-# Attach structured payload inline (any JSON object; flat string/string[] fields recommended, nesting up to 32 levels allowed); use -ref for payloads >64 KiB.
+# Attach structured payload inline (any JSON value; flat string/string[] fields recommended, nesting up to 32 levels allowed); use -ref for payloads >64 KiB.
 # Never paste "payload: {...}" into the summary: the payload goes only in -payload (CLI) or the tool's payload argument.
 "$NERVEBUS" send -delivery queue -to-team platform-team -artifact-type review -review \
   -payload '{"status":"APPROVE","findings":["..."]}' -trace trc_1 -corr handoff_1 "Approved"

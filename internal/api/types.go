@@ -22,17 +22,18 @@ type PublishResponse struct {
 
 // WhoAmIResponse describes the caller token identity returned by GET /api/whoami.
 type WhoAmIResponse struct {
-	AuthEnabled       bool     `json:"auth_enabled"`
-	BridgeVersion     string   `json:"bridge_version,omitempty"`
-	ProtocolVersion   int      `json:"protocol_version,omitempty"`
-	Capabilities      []string `json:"capabilities,omitempty"`
-	Role              string   `json:"role"`
-	Name              string   `json:"name"`
-	Team              string   `json:"team"`
-	AllowedTeams      []string `json:"allowed_teams,omitempty"`
-	AllowedWorkspaces []string `json:"allowed_workspaces"`
-	DefaultWS         string   `json:"default_ws"`
-	AuthSource        string   `json:"auth_source,omitempty"` // file | kv | none
+	AuthEnabled        bool     `json:"auth_enabled"`
+	BridgeVersion      string   `json:"bridge_version,omitempty"`
+	ProtocolVersion    int      `json:"protocol_version,omitempty"`
+	Capabilities       []string `json:"capabilities,omitempty"`
+	Role               string   `json:"role"`
+	Name               string   `json:"name"`
+	Team               string   `json:"team"`
+	AllowedTeams       []string `json:"allowed_teams,omitempty"`
+	AllowedWorkspaces  []string `json:"allowed_workspaces"`
+	AllowedTargetTeams []string `json:"allowed_target_teams,omitempty"`
+	DefaultWS          string   `json:"default_ws"`
+	AuthSource         string   `json:"auth_source,omitempty"` // file | kv | none
 }
 
 // HealthResponse is returned by GET /healthz.
@@ -149,12 +150,13 @@ type StreamResetEvent struct {
 // AdminEntry describes one principal for the admin API. It never carries the token; ID is
 // a stable non-secret handle derived from it.
 type AdminEntry struct {
-	ID                string   `json:"id"`
-	Role              string   `json:"role"`
-	Name              string   `json:"name"`
-	Team              string   `json:"team,omitempty"`
-	AllowedTeams      []string `json:"allowed_teams,omitempty"`
-	AllowedWorkspaces []string `json:"allowed_workspaces,omitempty"`
+	ID                 string   `json:"id"`
+	Role               string   `json:"role"`
+	Name               string   `json:"name"`
+	Team               string   `json:"team,omitempty"`
+	AllowedTeams       []string `json:"allowed_teams,omitempty"`
+	AllowedWorkspaces  []string `json:"allowed_workspaces,omitempty"`
+	AllowedTargetTeams []string `json:"allowed_target_teams,omitempty"`
 }
 
 // AdminEntriesResponse is returned by GET /api/admin/entries.
@@ -165,11 +167,12 @@ type AdminEntriesResponse struct {
 
 // AdminEntryRequest is the body of POST /api/admin/entries. The server generates the token.
 type AdminEntryRequest struct {
-	Role              string   `json:"role"`
-	Name              string   `json:"name"`
-	Team              string   `json:"team,omitempty"`
-	AllowedTeams      []string `json:"allowed_teams,omitempty"`
-	AllowedWorkspaces []string `json:"allowed_workspaces,omitempty"`
+	Role               string   `json:"role"`
+	Name               string   `json:"name"`
+	Team               string   `json:"team,omitempty"`
+	AllowedTeams       []string `json:"allowed_teams,omitempty"`
+	AllowedWorkspaces  []string `json:"allowed_workspaces,omitempty"`
+	AllowedTargetTeams []string `json:"allowed_target_teams,omitempty"`
 }
 
 // AdminEntryCreated is returned once by POST /api/admin/entries and carries the only copy of the token.
@@ -180,14 +183,15 @@ type AdminEntryCreated struct {
 
 // AdminEnrollment describes a pending invitation. It never carries the code or its hash.
 type AdminEnrollment struct {
-	ID                string   `json:"id"`
-	Role              string   `json:"role"`
-	Name              string   `json:"name"`
-	Team              string   `json:"team,omitempty"`
-	AllowedTeams      []string `json:"allowed_teams,omitempty"`
-	AllowedWorkspaces []string `json:"allowed_workspaces,omitempty"`
-	CreatedBy         string   `json:"created_by"`
-	ExpiresAt         string   `json:"expires_at"`
+	ID                 string   `json:"id"`
+	Role               string   `json:"role"`
+	Name               string   `json:"name"`
+	Team               string   `json:"team,omitempty"`
+	AllowedTeams       []string `json:"allowed_teams,omitempty"`
+	AllowedWorkspaces  []string `json:"allowed_workspaces,omitempty"`
+	AllowedTargetTeams []string `json:"allowed_target_teams,omitempty"`
+	CreatedBy          string   `json:"created_by"`
+	ExpiresAt          string   `json:"expires_at"`
 }
 
 // AdminEnrollmentsResponse is returned by GET /api/admin/enrollments.
@@ -197,12 +201,13 @@ type AdminEnrollmentsResponse struct {
 
 // AdminEnrollmentRequest is the body of POST /api/admin/enrollments.
 type AdminEnrollmentRequest struct {
-	Role              string   `json:"role"`
-	Name              string   `json:"name"`
-	Team              string   `json:"team,omitempty"`
-	AllowedTeams      []string `json:"allowed_teams,omitempty"`
-	AllowedWorkspaces []string `json:"allowed_workspaces,omitempty"`
-	TTLSeconds        int      `json:"ttl_seconds,omitempty"`
+	Role               string   `json:"role"`
+	Name               string   `json:"name"`
+	Team               string   `json:"team,omitempty"`
+	AllowedTeams       []string `json:"allowed_teams,omitempty"`
+	AllowedWorkspaces  []string `json:"allowed_workspaces,omitempty"`
+	AllowedTargetTeams []string `json:"allowed_target_teams,omitempty"`
+	TTLSeconds         int      `json:"ttl_seconds,omitempty"`
 }
 
 // AdminEnrollmentCreated is returned once by POST /api/admin/enrollments and carries the only copy of the code.
@@ -213,13 +218,14 @@ type AdminEnrollmentCreated struct {
 
 // EnrollResponse is returned once by POST /api/enroll with the new credential.
 type EnrollResponse struct {
-	Token             string   `json:"token"`
-	Role              string   `json:"role"`
-	Name              string   `json:"name"`
-	Team              string   `json:"team,omitempty"`
-	AllowedTeams      []string `json:"allowed_teams,omitempty"`
-	AllowedWorkspaces []string `json:"allowed_workspaces,omitempty"`
-	DefaultWS         string   `json:"default_ws,omitempty"`
+	Token              string   `json:"token"`
+	Role               string   `json:"role"`
+	Name               string   `json:"name"`
+	Team               string   `json:"team,omitempty"`
+	AllowedTeams       []string `json:"allowed_teams,omitempty"`
+	AllowedWorkspaces  []string `json:"allowed_workspaces,omitempty"`
+	AllowedTargetTeams []string `json:"allowed_target_teams,omitempty"`
+	DefaultWS          string   `json:"default_ws,omitempty"`
 }
 
 // DeliveryOwner names the agent a queue message is assigned to.

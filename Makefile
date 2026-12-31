@@ -1,4 +1,4 @@
-.PHONY: help build build-go build-web dist test test-race test-web test-pi test-dsh test-conformance vet staticcheck lint-go lint-sh lint-skill check gate audit smoke-board drill-backup test-observer review-digest hygiene dev dev-web run-nats run-bridge run-bridge-auth run-sim run-web demo-pingpong clean clean-data
+.PHONY: help build build-go build-web dist test test-race test-web test-e2e-bin test-pi test-dsh test-conformance vet staticcheck lint-go lint-sh lint-skill check gate audit smoke-board drill-backup test-observer review-digest hygiene dev dev-web run-nats run-bridge run-bridge-auth run-sim run-web demo-pingpong clean clean-data
 
 NATS_ADDR   ?= 127.0.0.1:4222
 NATS_URL    ?= nats://$(NATS_ADDR)
@@ -8,7 +8,7 @@ MSGBUS_URL  ?= http://$(BRIDGE_ADDR)
 AUTH_FILE   ?= ./auth.example.json
 HUB_LEDGER  ?= ./jetstream/hub-ledger.log
 SIM_INTERVAL ?= 4s
-BASE_VERSION := $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.2.3)
+BASE_VERSION := $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.2.4)
 EXACT_TAG    := $(shell git describe --tags --exact-match 2>/dev/null || true)
 GIT_SHA      := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 VERSION      ?= $(if $(EXACT_TAG),$(EXACT_TAG),v$(BASE_VERSION)-dev+$(GIT_SHA))
@@ -35,6 +35,9 @@ test: ## Run all Go unit and integration tests
 
 test-race: ## Run all Go tests with the race detector enabled
 	go test -race -count=1 ./...
+
+test-e2e-bin: ## Run the real-binary E2E smoke (compiled bus-bridge + nervebus + nats-server on ephemeral ports in a temp dir)
+	go test -count=1 -v -run TestBinaryE2E ./cmd/nervebus
 
 test-web: ## Run web/ TypeScript unit tests (Vitest)
 	cd web && npm test

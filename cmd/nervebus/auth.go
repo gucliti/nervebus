@@ -28,16 +28,34 @@ func (l *csvList) Set(v string) error {
 	return nil
 }
 
+// targetTeamsFlag is -allowed-target-teams. It refuses a value that names no team: the field
+// is omitempty on every wire and file shape, so an empty list would be dropped on the way and
+// the token would silently get no limit at all.
+type targetTeamsFlag []string
+
+func (l *targetTeamsFlag) String() string { return strings.Join(*l, ",") }
+
+func (l *targetTeamsFlag) Set(v string) error {
+	teams := runner.ParseCSVTokens(v)
+	if len(teams) == 0 {
+		return errors.New("needs at least one team (omit the flag for no limit)")
+	}
+	*l = append(*l, teams...)
+	return nil
+}
+
 const authUsage = `Usage: nervebus auth <add|rm|list|undo> [flags]
 
   add   -file F -team T -ws W[,W2] -name N [-role agent|operator|observer|admin] [-allowed-teams a,b]
-        [-out ENV_FILE] [-url URL] [-dir AUTH_DIR]
+        [-allowed-target-teams a,b] [-out ENV_FILE] [-url URL] [-dir AUTH_DIR]
         Generate a token and append the entry. The token is printed once on stdout, or
         written to ENV_FILE (0600, must not exist) and hidden from stdout.
         An admin only manages principals (kv mode): -role admin -name N, no -team, -ws or
         -allowed-teams, name not human, human_* or human-* (any case). It seeds -auth-source=kv.
         An observer is read-only: -role observer -name N -allowed-teams t1,t2 -ws w1,w2
         (use * for every team or workspace; no -team). It can never publish or join the hub.
+        -allowed-target-teams limits an agent to sending (to_team, reply_to.team) to its own team
+        plus the listed teams; omit it for no limit. An empty value and * are refused.
   rm    -file F -name N [-team T] [-ws W] [-role R]
         Remove the one matching entry (tokens are never accepted on the command line).
   list  -file F | -dir D     Print entries as JSON without tokens.
@@ -81,15 +99,18 @@ func authAdd(args []string) error {
 	out := fs.String("out", "", "write MSGBUS_* credentials to this new 0600 env file instead of stdout")
 	url := fs.String("url", envOrDefault("MSGBUS_URL", defaultBridgeURL), "bridge URL recorded in the env file")
 	var ws, allowedTeams csvList
+	var targetTeams targetTeamsFlag
 	fs.Var(&ws, "ws", "allowed workspace (comma separated or repeated)")
 	fs.Var(&allowedTeams, "allowed-teams", "operator: extra teams; observer: the teams it may read (comma separated or repeated)")
+	fs.Var(&targetTeams, "allowed-target-teams", "agent: the only other teams it may send to besides its own (comma separated or repeated); omit for no limit")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *file == "" {
 		return errors.New("-file is required")
 	}
-	entry := authfile.Entry{Name: *name, Team: *team, Role: *role, AllowedWorkspaces: ws, AllowedTeams: allowedTeams}
+	entry := authfile.Entry{Name: *name, Team: *team, Role: *role, AllowedWorkspaces: ws, AllowedTeams: allowedTeams,
+		AllowedTargetTeams: targetTeams}
 	token, err := authfile.NewToken()
 	if err != nil {
 		return err
@@ -140,6 +161,9 @@ func authAdd(args []string) error {
 	res := map[string]any{
 		"file": *file, "identity": entry.Identity(), "role": entry.Role,
 		"team": entry.Team, "name": entry.Name, "allowed_workspaces": entry.AllowedWorkspaces,
+	}
+	if entry.AllowedTargetTeams != nil {
+		res["allowed_target_teams"] = entry.AllowedTargetTeams
 	}
 	if *out != "" {
 		res["env_file"] = *out
@@ -268,7 +292,7 @@ func authList(args []string) error {
 		return err
 	}
 	if *file == "" && *dir == "" {
-		return errors.New("-file or -dir is required")
+		return errors.New("-file or -dir is required (offline bridge auth file; for kv-mode bridges use 'nervebus admin entries list')")
 	}
 	snap, err := authfile.Load(*file, *dir)
 	if errors.Is(err, authfile.ErrEmpty) {
@@ -279,13 +303,28 @@ func authList(args []string) error {
 	}
 	rows := make([]map[string]any, 0, len(snap.Entries))
 	for i, e := range snap.Entries {
-		rows = append(rows, map[string]any{
-			"identity": e.Identity(), "role": e.Role, "team": e.Team, "name": e.Name,
-			"allowed_workspaces": e.AllowedWorkspaces, "allowed_teams": e.AllowedTeams,
-			"source": snap.Origins[i],
-		})
+		rows = append(rows, authListRow(e, snap.Origins[i]))
 	}
 	return printJSON(rows)
+}
+
+// authListRow is one `auth list` row. Optional fields that do not apply to the entry are
+// left out instead of printed as null or "", as in whoami and admin entries list.
+func authListRow(e authfile.Entry, source string) map[string]any {
+	row := map[string]any{"identity": e.Identity(), "role": e.Role, "name": e.Name, "source": source}
+	if e.Team != "" {
+		row["team"] = e.Team
+	}
+	for k, v := range map[string][]string{
+		"allowed_workspaces":   e.AllowedWorkspaces,
+		"allowed_teams":        e.AllowedTeams,
+		"allowed_target_teams": e.AllowedTargetTeams,
+	} {
+		if len(v) > 0 {
+			row[k] = v
+		}
+	}
+	return row
 }
 
 func authUndo(args []string) error {

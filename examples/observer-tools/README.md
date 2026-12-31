@@ -61,6 +61,32 @@ Each stdout alert is one JSON object with `alert` (`l1`/`l2`), `state`, `seq`, `
 (including 401/403, a refused redirect or exhausting alert delivery retries), `2` usage
 or configuration error.
 
+### When `--notify-cmd` keeps failing
+
+Delivery stays at-least-once: the cursor moves only after the command exits `0`, so a
+failing alert is never skipped. That has a consequence you should plan for. If the
+command fails on one alert (the alerting endpoint is down, or the alert itself makes the
+command exit non-zero, a "poison alert"), `nervebus_notify.py` tries it 3 times (waiting
+0.5s, then 1s; each try is cut off after 10s), prints `alert delivery failed after 3
+attempts; cursor not advanced (will retry on restart)` on stderr and exits `1`. The cursor
+file still points before that alert, so every later start replays the same alert first,
+and nothing behind it is delivered until it succeeds.
+
+- **Endpoint outage:** let the supervisor restart the listener after a pause, so a down
+  endpoint is not hammered. With systemd, give the listener's own unit `Restart=on-failure`
+  and a `RestartSec` of about half a minute (exit code `1` counts as a failure; the hub's
+  unit in this repo restarts after 3s, which is too fast for a remote alert endpoint). The
+  alert is delivered once the endpoint recovers, and no alert is lost.
+- **Poison alert** (the command fails for this alert every time): restarts will not help.
+  Fix the command so it exits `0` for that input, or skip the alert by hand. Have the
+  command log the JSON it receives on stdin when it fails (`seq` and `id`), stop the
+  service, rewrite the cursor file as `<epoch> <seq>` with that alert's `seq` (keep the
+  `stream_epoch` already in the file; a changed epoch replays from `0`), and start the
+  service again. The skipped alert is lost by your choice, so record its `id` first.
+- The default, a cursor that waits for the command, is unchanged. Do not make the command
+  swallow errors with `|| true` to avoid a stuck cursor: that turns every outage into
+  silent alert loss.
+
 ## nervebus_digest.py
 
 A pure stateless projection of `nervebus watch` NDJSON (stdin or file paths). It makes

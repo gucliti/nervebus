@@ -72,6 +72,32 @@ describe('credentials', () => {
     expect(c.getState().reveal).toMatchObject({ label: 'Code', value: 'nb_enr_once' });
   });
 
+  it('sends allowed_target_teams only when given, and shows the limit beside the credential', async () => {
+    const seen: unknown[] = [];
+    const { api } = fakeApi({
+      createEntry: async (_t, req) => {
+        seen.push(req);
+        return { id: 'i', role: 'agent', name: 'bot', token: 'nb_once', allowed_target_teams: req.allowed_target_teams };
+      },
+    });
+    const c = new AdminController('tok', kv, api);
+    await c.addEntry(agentForm);
+    expect(seen[0]).not.toHaveProperty('allowed_target_teams');
+    expect(c.getState().reveal?.detail).toBeUndefined();
+    await c.addEntry({ ...agentForm, targets: 'team-b, team-c' });
+    expect(seen[1]).toMatchObject({ allowed_target_teams: ['team-b', 'team-c'] });
+    expect(c.getState().reveal?.detail).toBe('Send limit: own team and team-b, team-c');
+  });
+
+  it('refuses an invalid limit before any write', async () => {
+    const { api, calls } = fakeApi();
+    const c = new AdminController('tok', kv, api);
+    expect(await c.addEntry({ ...agentForm, targets: '*' })).toBe(false);
+    expect(await c.addEnrollment({ ...agentForm, targets: 'a,a' })).toBe(false);
+    expect(calls).not.toContain('createEntry');
+    expect(calls).not.toContain('createEnrollment');
+  });
+
   it('dispose (sign-out, token change) drops the credential and ignores later results', async () => {
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => (release = r));

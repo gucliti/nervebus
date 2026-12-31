@@ -45,6 +45,12 @@ func TestEnrollRefusesCodeFlag(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "ps and shell history") {
 		t.Fatalf("-code must be refused with an explanation: %v", err)
 	}
+	// The custom usage lists every accepted flag, -env-file included.
+	var herr error
+	usage := runWithStderrFile(t, func() { herr = cmdEnroll(context.Background(), []string{"-h"}) })
+	if herr == nil || !strings.Contains(usage, "[-env-file FILE]") {
+		t.Fatalf("enroll -h must list -env-file: err %v usage %q", herr, usage)
+	}
 }
 
 // TestEnrollRemote drives the real CLI against a real kv-mode bridge process: an

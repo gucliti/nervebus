@@ -190,7 +190,7 @@ func (c *Client) doJSON(
 
 	if !statusAllowed(resp.StatusCode, okStatuses) {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		msg := string(bytes.TrimSpace(raw))
+		msg := errorText(raw)
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return &AuthError{Status: resp.StatusCode, Op: op, Body: msg}
 		}
@@ -248,6 +248,22 @@ type StreamFrame struct {
 	// Seq is the SSE id: sequence number (0 for reset frames).
 	Seq  uint64
 	Data json.RawMessage
+}
+
+// errorText renders an error response body for a message. The bridge answers {"error":"..."}
+// and Go escapes < > & inside it, so a body that is exactly one string field "error" is
+// shown as that string; anything else is shown as received (trimmed).
+func errorText(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) != nil || len(obj) != 1 {
+		return string(trimmed)
+	}
+	var msg string
+	if v, ok := obj["error"]; !ok || json.Unmarshal(v, &msg) != nil {
+		return string(trimmed)
+	}
+	return msg
 }
 
 // HTTPStatusError is returned for unexpected non-200 HTTP responses that are
@@ -341,12 +357,12 @@ func (c *Client) openStreamSSE(ctx context.Context, cursor StreamCursor) (io.Rea
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 		_ = resp.Body.Close()
-		return nil, &AuthError{Status: resp.StatusCode, Op: "stream", Body: string(bytes.TrimSpace(raw))}
+		return nil, &AuthError{Status: resp.StatusCode, Op: "stream", Body: errorText(raw)}
 	}
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 		_ = resp.Body.Close()
-		return nil, &HTTPStatusError{Status: resp.StatusCode, Op: "stream", Body: string(bytes.TrimSpace(raw))}
+		return nil, &HTTPStatusError{Status: resp.StatusCode, Op: "stream", Body: errorText(raw)}
 	}
 	return resp.Body, nil
 }

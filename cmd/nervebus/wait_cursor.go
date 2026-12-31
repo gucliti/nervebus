@@ -52,10 +52,17 @@ func writeWaitCursor(path, epoch string, seq uint64) error {
 	if epoch != "" {
 		text = epoch + " " + text
 	}
+	return writeFileAtomic(path, []byte(text+"\n"), "cursor")
+}
+
+// writeFileAtomic replaces path with data: a 0600 temp file in the same directory is written
+// and fsynced, renamed over path, and the directory is fsynced. A failure leaves path as it
+// was and removes the temp file. what names the file in error messages.
+func writeFileAtomic(path string, data []byte, what string) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
-		return fmt.Errorf("create cursor temp file: %w", err)
+		return fmt.Errorf("create %s temp file: %w", what, err)
 	}
 	tmp := f.Name()
 	cleanup := true
@@ -66,34 +73,34 @@ func writeWaitCursor(path, epoch string, seq uint64) error {
 	}()
 	if err := f.Chmod(0o600); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("chmod cursor temp file: %w", err)
+		return fmt.Errorf("chmod %s temp file: %w", what, err)
 	}
-	if _, err := f.WriteString(text + "\n"); err != nil {
+	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("write cursor temp file: %w", err)
+		return fmt.Errorf("write %s temp file: %w", what, err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("sync cursor temp file: %w", err)
+		return fmt.Errorf("sync %s temp file: %w", what, err)
 	}
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("close cursor temp file: %w", err)
+		return fmt.Errorf("close %s temp file: %w", what, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("rename cursor file: %w", err)
+		return fmt.Errorf("rename %s file: %w", what, err)
 	}
 	cleanup = false
 	d, err := os.Open(dir)
 	if err != nil {
-		return fmt.Errorf("open cursor dir: %w", err)
+		return fmt.Errorf("open %s dir: %w", what, err)
 	}
 	syncErr := d.Sync()
 	closeErr := d.Close()
 	if syncErr != nil && !errors.Is(syncErr, syscall.EINVAL) {
-		return fmt.Errorf("sync cursor dir: %w", syncErr)
+		return fmt.Errorf("sync %s dir: %w", what, syncErr)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("close cursor dir: %w", closeErr)
+		return fmt.Errorf("close %s dir: %w", what, closeErr)
 	}
 	return nil
 }

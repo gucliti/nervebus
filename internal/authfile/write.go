@@ -66,6 +66,12 @@ func Write(path string, entries []Entry) error {
 	if len(entries) == 0 {
 		return fmt.Errorf("refusing to write an empty auth file: %w", ErrEmpty)
 	}
+	// Validate what the caller holds, not what survives marshaling: omitempty drops an empty
+	// list, which would turn an invalid allowed_target_teams into "no limit" before commit
+	// ever sees it.
+	if err := ValidateAll(entries, nil); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return err

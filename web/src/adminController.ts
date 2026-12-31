@@ -14,6 +14,8 @@ export interface Reveal {
   title: string;
   label: string;
   value: string;
+  /** Scope facts worth confirming next to the credential, such as a send limit. */
+  detail?: string;
 }
 
 export interface AdminState {
@@ -22,6 +24,12 @@ export interface AdminState {
   error: string | null;
   reveal: Reveal | null;
   busy: boolean;
+}
+
+/** The send limit shown beside a new credential; empty when the principal has none. */
+function limitDetail(made: { allowed_target_teams?: string[] }, asked: string[] | undefined): string | undefined {
+  const list = made.allowed_target_teams?.length ? made.allowed_target_teams : asked;
+  return list?.length ? `Send limit: own team and ${list.join(', ')}` : undefined;
 }
 
 const INITIAL: AdminState = { entries: [], enrollments: [], error: null, reveal: null, busy: false };
@@ -113,7 +121,7 @@ export class AdminController {
     if (!v.ok) return this.reject(v.error);
     return this.act(async () => {
       const made = await this.api.createEntry(this.token, v.request);
-      this.set({ reveal: { title: `Token for ${made.role} ${made.name}`, label: 'Token', value: made.token } });
+      this.set({ reveal: { title: `Token for ${made.role} ${made.name}`, label: 'Token', value: made.token, detail: limitDetail(made, v.request.allowed_target_teams) } });
     });
   }
 
@@ -123,7 +131,7 @@ export class AdminController {
     if (!v.ok) return this.reject(v.error);
     return this.act(async () => {
       const made = await this.api.createEnrollment(this.token, { ...v.request, ttl_seconds: v.ttlSeconds });
-      this.set({ reveal: { title: `Enrollment code for ${made.role} ${made.name}`, label: 'Code', value: made.code } });
+      this.set({ reveal: { title: `Enrollment code for ${made.role} ${made.name}`, label: 'Code', value: made.code, detail: limitDetail(made, v.request.allowed_target_teams) } });
     });
   }
 

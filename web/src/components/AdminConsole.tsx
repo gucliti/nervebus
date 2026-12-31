@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react
 import { KeyRound, LogOut, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { WhoAmI } from '../api';
 import { AdminController, Reveal } from '../adminController';
+import { describeScope } from '../scope';
 import {
   EMPTY_FORM,
   FormKind,
@@ -23,6 +24,7 @@ export const RevealCard: React.FC<{ reveal: Reveal; onClose: () => void }> = ({ 
     <div role="dialog" aria-label={reveal.title} className="mx-4 my-3 rounded border border-amber-300 bg-amber-50 p-3 text-xs">
       <div className="font-semibold text-amber-900">{reveal.title}</div>
       <div className="mt-1 text-amber-800">Shown once. It cannot be retrieved again; copy it now.</div>
+      {reveal.detail && <div className="mt-1 text-amber-800">{reveal.detail}</div>}
       <div className="mt-2 flex items-center gap-2">
         <span className="font-medium">{reveal.label}</span>
         <code className="select-all break-all rounded bg-white px-2 py-1 font-mono">{reveal.value}</code>
@@ -56,7 +58,7 @@ const PrincipalFormView: React.FC<{
 }> = ({ kind, title, submitLabel, busy, onSubmit }) => {
   const [f, setF] = useState<PrincipalForm>(EMPTY_FORM);
   const show = fieldsFor(f.role);
-  const set = (k: 'name' | 'team' | 'teams' | 'ws' | 'ttl') => (e: React.ChangeEvent<HTMLInputElement>) =>
+  const set = (k: 'name' | 'team' | 'teams' | 'ws' | 'targets' | 'ttl') => (e: React.ChangeEvent<HTMLInputElement>) =>
     setF((p) => ({ ...p, [k]: e.target.value }));
   return (
     <form
@@ -78,6 +80,16 @@ const PrincipalFormView: React.FC<{
         <input value={f.teams} onChange={set('teams')} placeholder="allowed teams, comma separated" className={INPUT} aria-label="allowed teams" />
       )}
       {show.ws && <input value={f.ws} onChange={set('ws')} placeholder="workspaces, comma separated" className={INPUT} aria-label="workspaces" />}
+      {show.targets && (
+        <input
+          value={f.targets}
+          onChange={set('targets')}
+          placeholder="target teams (optional, blank = no limit)"
+          title="Optional: comma-separated teams this agent may send to besides its own; leave blank for no limit"
+          className={`${INPUT} w-64`}
+          aria-label="allowed target teams"
+        />
+      )}
       {kind === 'enrollment' && <input value={f.ttl} onChange={set('ttl')} placeholder="ttl minutes" className={`${INPUT} w-24`} aria-label="ttl minutes" />}
       <button type="submit" disabled={busy} className="rounded bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-700 disabled:opacity-50">
         {submitLabel}
@@ -96,11 +108,6 @@ const Row: React.FC<{ cells: string[]; action: React.ReactNode }> = ({ cells, ac
     <td className="px-4 py-1.5 text-right">{action}</td>
   </tr>
 );
-
-const describeScope = (e: { team?: string; allowed_teams?: string[]; allowed_workspaces?: string[] }) =>
-  [e.team && `team ${e.team}`, e.allowed_teams?.length && `teams ${e.allowed_teams.join(',')}`, e.allowed_workspaces?.length && `ws ${e.allowed_workspaces.join(',')}`]
-    .filter(Boolean)
-    .join('; ') || '-';
 
 export const AdminConsole: React.FC<{ token: string; who: WhoAmI; onSignOut: () => void }> = ({ token, who, onSignOut }) => {
   const ctl = useMemo(() => new AdminController(token, who), [token, who]);

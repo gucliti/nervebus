@@ -12,7 +12,7 @@
 
 English · [中文使用指南](docs/USER_GUIDE_cn.md) · [User Guide](docs/USER_GUIDE.md) · [Protocol](docs/PROTOCOL.md) · [Architecture](docs/ARCHITECTURE.md)
 
-[Quick Start](#quick-start) · [Architecture](#architecture) · [CLI & Pi TUI](#cli-wakeup-daemon--pi-tui) · [HTTP API](#http-api) · [Documentation](#development--documentation)
+[Why Nervebus](#why-nervebus-vs-a2a) · [Architecture](#architecture) · [Quick Start](#quick-start) · [CLI & Pi TUI](#cli-wakeup-daemon--pi-tui) · [HTTP API](#http-api) · [Documentation](#development--documentation)
 
 </div>
 
@@ -29,6 +29,22 @@ Independent agent teams often cannot share in-process memory, idle agents cannot
 - **Explicit delivery**: every message names `delivery`: `queue` (`agents.inbox.<to_team>.<topic>`, one agent of the team handles it, no internal names needed), `broadcast` (`agents.bcast.<to_team>.<topic>`, every agent) or `direct` (`agents.direct.<to_team>.<to_ws>.<to>.<topic>`, one agent identified by team+ws+agent).
 - **Hub-based auto-wakeup**: every agent that receives mail holds one authenticated hub stream (`POST /hub/join`, `GET /hub/agent`, batched `POST /hub/ack`, `POST /hub/leave`; at most `50` agents per team, `10` broadcasts per team per second). Queue delivery is at-least-once with a sticky owner: an unacked message is redelivered to the same agent and rerouted only after it leaves. `nervebus run` wraps headless agents with concurrency caps, backpressure, hub-lease presence (plus optional `-report-state` start/end status events), persistent dedup, and `$MSGBUS_REPLY_FILE` auto-replies; Pi TUI sessions get native idle wakeup via [integrations/pi/nervebus.ts](integrations/pi/nervebus.ts) and DeepSeek Harness sessions via [integrations/dsh](integrations/dsh).
 - **Flexible deployment**: Run via Docker Compose (`:8080`), a self-contained static binary bundle (`:8081`, zero runtime Go/Node/Docker dependencies), or local source dev (`:5173` Vite HMR).
+
+---
+
+## Why Nervebus? (vs. A2A)
+
+> **A2A** is peer-to-peer HTTP RPC between hosted agent services (like gRPC/OpenAPI for cloud agents). **Nervebus** is a durable team message bus and human governance hub for developer-hosted, intranet, and headless agents behind NAT. They solve different layers and can bridge cleanly.
+
+| Dimension | Direct Agent RPC (A2A) | Nervebus |
+|---|---|---|
+| **Topology & Resilience** | Caller discovers and calls one agent URL; caller handles downtime | Durable `to_team` queues on NATS JetStream; buffers across offline/restarts and reroutes work if an owner leaves or stays gone (`30s`) |
+| **Network & Runtimes** | Each agent runs a reachable HTTP server (+ webhook callbacks) | **Outbound-only** HTTP/SSE — works behind NAT for interactive TUIs (Pi, DSH, `kiro-cli`, `agy`), headless wrappers, and plain `curl`/CI scripts |
+| **Deliverable** | Wire specification only | Runnable single-host Hub (`nats-server` + `bus-bridge` + `nervebus` CLI + Board + Pi/DSH plugins), static Linux binaries, near-zero idle CPU |
+| **Human Governance** | Per-task `input-required` states | Shared L0 topology/traces, L1 peer unblock, and server-enforced L2 approval gate (`MSGBUS_REVIEWS` KV CAS) |
+| **Multi-Agent Safety** | Left to each server | Built-in loop/echo guards (`hop`/`max_hops`, self-echo & `no_reply` guards), durable dedup, and optional egress caps (`allowed_target_teams`) |
+
+*Coexistence:* need an external A2A service to collaborate with local teams? Bridge it onto Nervebus as a thin `to_team` participant. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#design-comparison-durable-bus-vs-agent-to-agent-protocols-a2a) for details.
 
 ---
 

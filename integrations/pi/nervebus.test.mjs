@@ -153,14 +153,23 @@ async function serve(handler) {
 	return r;
 }
 
-async function waitFor(predicate, timeoutMs = 5000) {
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		if (predicate()) return;
+// pollUntil resolves true as soon as predicate holds and false when timeoutMs runs out.
+async function pollUntil(predicate, timeoutMs) {
+	const giveUpAt = Date.now() + timeoutMs;
+	for (let held = predicate(); !held; held = predicate()) {
+		if (Date.now() >= giveUpAt) return false;
 		await new Promise((resolve) => setTimeout(resolve, 20));
 	}
-	assert.fail("timed out waiting for condition");
+	return true;
 }
+
+async function waitFor(predicate, timeoutMs = 5000) {
+	if (!(await pollUntil(predicate, timeoutMs))) assert.fail("timed out waiting for condition");
+}
+
+// LOADED_WAIT_MS bounds waits for work that crosses several loopback HTTP round trips; a
+// satisfied wait returns at once, so the generous bound costs nothing on a quiet machine.
+const LOADED_WAIT_MS = 20_000;
 
 function hubFrame(id, summary = "hub message") {
 	return {
@@ -773,7 +782,7 @@ async function serveInboxFixture({ team = "team-a", ws = "ws-a", agent = "pi_a",
 	const served = { n: 0 };
 	const srv = await serve((req, res) => {
 		if (req.url === "/healthz") return writeJSON(res, 200, { ok: true });
-		if (req.url === "/api/whoami") return writeJSON(res, 200, { team, default_ws: ws, name: agent, protocol_version: 1 });
+		if (req.url === "/api/whoami") return writeJSON(res, 200, { team, default_ws: ws, name: ctl?.agent ?? agent, protocol_version: 1 });
 		if (req.url === "/api/inbox/ack") {
 			return readJSONBody(req, (parsed) => {
 				if (parsed) acks.push(parsed);
@@ -794,7 +803,7 @@ async function serveInboxFixture({ team = "team-a", ws = "ws-a", agent = "pi_a",
 		if (req.url === "/api/events" && req.method === "POST") {
 			return readJSONBody(req, (parsed) => {
 				const finish = () => {
-					if (takeFailure(ctl)) return writeJSON(res, 400, { error: "rejected" });
+					if (takeFailure(ctl)) return res.writeHead(400, { "Content-Type": "application/json" }).end(ctl.failBody ?? JSON.stringify({ error: "rejected" }));
 					published.push(parsed);
 					writeJSON(res, 202, { id: parsed.id, subject, seq: published.length });
 				};
@@ -866,8 +875,13 @@ async function withJoinedFixture(opts, fn) {
 		const agent = opts.agent ?? "pi_a";
 		await pi.commands.get("nervebus").handler(`join ${team} ${agent} --url=${srv.url}`, ctx);
 		joined = true;
-		// The first batch has been served; give the extension a moment to handle it.
-		await waitFor(() => srv.served.n > 0);
+		// The first batch has been served; wait until the extension has handled it. It acks every
+		// message it handled (delivered, skipped or expired), so the batch's acks show it is in. A
+		// message that is never acked (a failing delivery) is waited for by its own test, so this
+		// wait is capped instead of failing.
+		await waitFor(() => srv.served.n > 0, LOADED_WAIT_MS);
+		const tokens = (opts.messages ?? []).map((m) => m.ack_token).filter(Boolean);
+		await pollUntil(() => tokens.every((t) => srv.acks.some((a) => a.ack_token === t)), 3000);
 		await new Promise((r) => setTimeout(r, 40));
 		await fn(pi, srv.published, srv.acks);
 	} finally {
@@ -1077,10 +1091,10 @@ async function testStartupAutoJoinBackoff() {
 		await pi.handlers.get("session_start")({}, ctx);
 		assert.deepEqual(retryDelays, [1000], "first retry delay must be 1000ms");
 		retryCallbacks.shift()();
-		await new Promise((r) => origSetTimeout(r, 80));
+		await waitFor(() => retryDelays.length >= 2, LOADED_WAIT_MS);
 		assert.deepEqual(retryDelays, [1000, 2000], "second retry delay must double to 2000ms");
 		retryCallbacks.shift()();
-		await new Promise((r) => origSetTimeout(r, 120));
+		await pollUntil(() => notes.some((n) => n.msg.includes("Joined Nervebus: team-b/ws-b/pi_retry")), LOADED_WAIT_MS);
 		assert.ok(notes.some((n) => n.msg.includes("Joined Nervebus: team-b/ws-b/pi_retry")), `expected eventual join, got ${JSON.stringify(notes)}`);
 		await pi.commands.get("nervebus").handler("leave", ctx);
 		console.log("  ok  startup auto-join backoff escalates (1000ms -> 2000ms -> join)");
@@ -1146,7 +1160,7 @@ async function testDeliveryCommitAfterEffect() {
 	await withJoinedFixture(
 		{ sent, notes, messages: [{ seq: 1, ack_token: "rt1", envelope: env }] },
 		async (_pi, _published, acks) => {
-			await waitFor(() => delivered.length >= 1 && acks.length > 0);
+			await waitFor(() => delivered.length >= 1 && acks.length > 0, LOADED_WAIT_MS);
 			await new Promise((r) => setTimeout(r, 120)); // a second delivery, if any, would land here
 			assert.equal(delivered.length, 1, "redelivery must reach Pi exactly once after one failure");
 			assert.ok(notes.some((n) => /delivery failed/.test(n.msg)), "failure must be surfaced as a warning");
@@ -1169,7 +1183,7 @@ async function testDeliveryCommitAfterEffect() {
 	await withJoinedFixture(
 		{ sent: capSent, messages: batch },
 		async (pi, published, acks) => {
-			await waitFor(() => acks.some((a) => a.ack_token === "cap63"));
+			await waitFor(() => acks.some((a) => a.ack_token === "cap63"), LOADED_WAIT_MS);
 			await new Promise((r) => setTimeout(r, 120));
 			capAcks.push(...acks);
 			assert.ok(!acks.some((a) => a.ack_token === "cap64"), "failed item must stay unacked");
@@ -1350,12 +1364,15 @@ async function testIncomingHeaderAndRelay() {
 			],
 		},
 		async () => {
-			const contentOf = (id) => sent.map((s) => s.msg.content).find((c) => c.includes(`id=${id}`));
+			const contentOf = (id) => incomingContent(sent, id);
 			assert.match(contentOf("evt_hd_1"), /\(id=evt_hd_1 kind=request .*delivery=direct\)/);
 			assert.doesNotMatch(contentOf("evt_hd_1"), /hop=/, "hop 0 with the default budget stays hidden");
 			assert.match(contentOf("evt_hd_2"), /delivery=direct hop=0\/5/);
 			assert.match(contentOf("evt_hd_3"), /hop=1\/8/);
 			assert.match(contentOf("evt_hd_3"), /reply_to is not the sender: nervebus_reply \(reply_to_id=<id>\) answers reply_to directly; to forward the work instead, call nervebus_send with parent_id=<id>/);
+			const relay = contentOf("evt_hd_3");
+			assert.ok(relay.indexOf("reply_to is not the sender") >= 0 && relay.indexOf("reply_to is not the sender") < relay.indexOf("Reply ONCE"), "the relay note must come before Reply ONCE");
+			assert.match(relay, /parent_id=<id> and inherit_reply_to=true/);
 			assert.doesNotMatch(contentOf("evt_hd_1"), /reply_to is not the sender/);
 			assert.doesNotMatch(contentOf("evt_hd_4"), /reply_to is not the sender/, "reply_to equal to the sender is not a relay");
 			console.log("  ok  incoming header shows delivery/hop; footer flags relayed reply_to");
@@ -1420,6 +1437,392 @@ async function testReplyPreflight() {
 		},
 	);
 	console.log("  ok  reply preflight (rejected before publish, in-flight released)");
+}
+
+// A rejoin of the same identity (session_start, /nervebus join) keeps the reply bookkeeping, so a
+// message already shown to the model stays repliable by id and an answered one stays answered.
+// An explicit leave drops it.
+async function testReplyStateSurvivesRejoin() {
+	const msg = (id) => ({ seq: 1, ack_token: `ack_${id}`, envelope: { id, team: "team-b", ws: "wb", from: "pb", kind: "request", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", corr_id: `c_${id}`, summary: id } });
+	const srv = await serveInboxFixture({ messages: [msg("evt_rj_a"), { ...msg("evt_rj_b"), seq: 2 }], once: true });
+	const sent = [];
+	const notes = [];
+	const pi = makeMockPi(sent);
+	ext(pi);
+	const cmd = pi.commands.get("nervebus");
+	try {
+		await cmd.handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
+		await waitFor(() => sent.length >= 2);
+		const reply = pi.tools.get("nervebus_reply");
+		await reply.execute("call-rj-a", { summary: "answer a", reply_to_id: "evt_rj_a" });
+		await cmd.handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
+		await reply.execute("call-rj-b", { summary: "answer b", reply_to_id: "evt_rj_b" });
+		assert.ok(srv.published.some((p) => p.summary === "answer b" && p.parent_id === "evt_rj_b"), "a message pending before the rejoin must stay repliable");
+		await assert.rejects(() => reply.execute("call-rj-a2", { summary: "again", reply_to_id: "evt_rj_a" }), /Already replied to Nervebus message evt_rj_a/);
+		await cmd.handler("leave", makeCtx(notes));
+		await cmd.handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
+		await assert.rejects(() => reply.execute("call-rj-c", { summary: "late", reply_to_id: "evt_rj_a" }), /No pending Nervebus message/);
+	} finally {
+		await cmd.handler("leave", makeCtx(notes));
+		srv.server.closeAllConnections?.();
+		srv.server.close();
+	}
+	console.log("  ok  reply state survives a same-identity rejoin, dropped on leave");
+}
+
+// nervebus_send / nervebus_reply echo the metadata they published, and inherit_reply_to keeps
+// the original requester reachable when a relay is forwarded.
+async function testSendInheritAndEcho() {
+	const base = { team: "team-x", ws: "wx", from: "px", kind: "request", trace_id: "tr_ir" };
+	await withJoinedFixture(
+		{
+			messages: [
+				{ seq: 1, ack_token: "ir1", envelope: { ...base, id: "evt_ir_1", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", corr_id: "c_ir_1", hop: 1, max_hops: 6, reply_to: { team: "master", ws: "wm", agent: "agy", corr_id: "c_master", mode: "direct" }, summary: "relay" } },
+				{ seq: 2, ack_token: "ir2", envelope: { ...base, id: "evt_ir_2", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", corr_id: "c_ir_2", summary: "direct no reply_to" } },
+				{ seq: 3, ack_token: "ir3", envelope: { ...base, id: "evt_ir_3", delivery: "queue", to_team: "team-a", summary: "queue" } },
+				{ seq: 4, ack_token: "ir4", envelope: { ...base, id: "evt_ir_4", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", no_reply: true, summary: "fyi" } },
+				{ seq: 5, ack_token: "ir5", envelope: { ...base, id: "evt_ir_5", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", corr_id: "c_ir_5", summary: "answer me" } },
+			],
+		},
+		async (pi, published) => {
+			const send = pi.tools.get("nervebus_send");
+			const fwd = { delivery: "direct", to_team: "team-c", to_ws: "wc", to: "pc", summary: "please take over" };
+
+			// A forwarded relay keeps the request's own reply_to, thread and hop budget.
+			const r1 = JSON.parse((await send.execute("ir-1", { ...fwd, parent_id: "evt_ir_1", inherit_reply_to: true })).content[0].text);
+			const p1 = published.find((p) => p.id === r1.id);
+			assert.deepEqual(p1.reply_to, { team: "master", ws: "wm", agent: "agy", corr_id: "c_master", mode: "direct" });
+			assert.deepEqual([p1.trace_id, p1.corr_id, p1.parent_id, p1.hop, p1.max_hops], ["tr_ir", "c_ir_1", "evt_ir_1", 2, 6]);
+			// The tool result echoes what was published, next to the original publish fields.
+			assert.deepEqual(
+				[r1.kind, r1.delivery, r1.to_team, r1.to_ws, r1.to, r1.trace_id, r1.corr_id, r1.parent_id, r1.hop, r1.max_hops],
+				["request", "direct", "team-c", "wc", "pc", "tr_ir", "c_ir_1", "evt_ir_1", 2, 6],
+			);
+			assert.deepEqual(r1.reply_to, p1.reply_to);
+			assert.ok(r1.id && r1.subject && r1.seq !== undefined, "the original publish fields stay");
+			assert.ok(!("no_reply" in r1), "no_reply is echoed only when set");
+
+			// Without a reply_to on the request, the sender becomes the reply target.
+			const r2 = JSON.parse((await send.execute("ir-2", { ...fwd, parent_id: "evt_ir_2", inherit_reply_to: true })).content[0].text);
+			assert.deepEqual(r2.reply_to, { mode: "direct", team: "team-x", ws: "wx", agent: "px", corr_id: "c_ir_2" });
+			const r3 = JSON.parse((await send.execute("ir-3", { ...fwd, parent_id: "evt_ir_3", inherit_reply_to: true })).content[0].text);
+			assert.deepEqual(r3.reply_to, { mode: "queue", team: "team-x", corr_id: "evt_ir_3" });
+			assert.ok(!("ws" in r3.reply_to) && !("agent" in r3.reply_to), "a queue reply_to carries no ws or agent");
+
+			// Fail closed before publishing.
+			const before = published.length;
+			await assert.rejects(() => send.execute("ir-e1", { ...fwd, inherit_reply_to: true }), /inherit_reply_to requires parent_id/);
+			await assert.rejects(() => send.execute("ir-e2", { ...fwd, parent_id: "evt_ir_1", inherit_reply_to: true, reply_to_team: "x", reply_to_mode: "queue" }), /cannot be combined with explicit reply_to_\* fields/);
+			await assert.rejects(() => send.execute("ir-e3", { ...fwd, parent_id: "evt_unknown", inherit_reply_to: true }), /matching a pending incoming message/);
+			assert.equal(published.length, before, "a refused relay must not publish");
+
+			// Without the flag, parent_id alone never attaches a reply_to.
+			const r4 = JSON.parse((await send.execute("ir-4", { ...fwd, parent_id: "evt_ir_1" })).content[0].text);
+			assert.equal(published.find((p) => p.id === r4.id).reply_to, undefined);
+			assert.ok(!("reply_to" in r4));
+
+			// nervebus_reply echoes too, and no_reply when the reply carries it.
+			const reply = pi.tools.get("nervebus_reply");
+			const a = JSON.parse((await reply.execute("ir-r1", { summary: "done", reply_to_id: "evt_ir_5" })).content[0].text);
+			assert.deepEqual([a.kind, a.delivery, a.to_team, a.to_ws, a.to, a.parent_id, a.hop, a.corr_id], ["response", "direct", "team-x", "wx", "px", "evt_ir_5", 1, "c_ir_5"]);
+			assert.ok(!("reply_to" in a) && !("no_reply" in a));
+			console.log("  ok  send inherit_reply_to (relay keeps requester, fail closed) and result metadata echo");
+		},
+	);
+}
+
+// A relay parent forwarded with inherit_reply_to leaves the pending replies: the final recipient
+// answers it. A plain parent_id delegation keeps the parent repliable.
+async function testForwardConsumesParent() {
+	const ctl = { failNext: false };
+	const base = { team: "team-x", ws: "wx", from: "px", kind: "request", delivery: "direct", trace_id: "tr_fw" };
+	const msg = (n, summary) => ({ seq: n, ack_token: `fw${n}`, envelope: { ...base, id: `evt_fw_${n}`, corr_id: `c_fw_${n}`, summary } });
+	await withJoinedFixture(
+		{ ctl, messages: [msg(1, "forward me"), msg(2, "answer me"), msg(3, "delegate from me")] },
+		async (pi) => {
+			const send = pi.tools.get("nervebus_send");
+			const reply = pi.tools.get("nervebus_reply");
+			const fwd = { delivery: "direct", to_team: "team-c", to_ws: "wc", to: "pc", summary: "please take over" };
+			const parentOf = async (id, params) => JSON.parse((await reply.execute(id, params)).content[0].text).parent_id;
+
+			ctl.failNext = true; // a failed publish keeps the parent pending
+			await assert.rejects(() => send.execute("fw-fail", { ...fwd, parent_id: "evt_fw_1", inherit_reply_to: true }));
+			await send.execute("fw-ok", { ...fwd, parent_id: "evt_fw_1", inherit_reply_to: true });
+			await assert.rejects(
+				() => reply.execute("fw-r1", { summary: "too late", reply_to_id: "evt_fw_1" }),
+				/Already forwarded Nervebus message evt_fw_1; let the final recipient reply/,
+			);
+			assert.equal(await parentOf("fw-r2", { summary: "default" }), "evt_fw_2", "a default reply must skip the forwarded parent");
+
+			await send.execute("fw-del", { ...fwd, parent_id: "evt_fw_3" });
+			assert.equal(await parentOf("fw-r3", { summary: "back to the requester", reply_to_id: "evt_fw_3" }), "evt_fw_3", "delegating without the flag keeps the parent repliable");
+
+			await assert.rejects(() => send.execute("fw-again", { ...fwd, parent_id: "evt_fw_1", inherit_reply_to: true }), /was already forwarded/);
+			await assert.rejects(() => send.execute("fw-done", { ...fwd, parent_id: "evt_fw_2", inherit_reply_to: true }), /was already replied to/);
+			console.log("  ok  relay forward consumes the parent (default reply skips it, plain delegation keeps it)");
+		},
+	);
+}
+
+// The text of the incoming message with this id, as the agent sees it.
+function incomingContent(sent, id) {
+	return sent.map((s) => s.msg.content).find((c) => c.includes(`id=${id}`));
+}
+
+// A message with no hop budget left (hop+1 >= max_hops) says so instead of "Reply ONCE", never
+// enters the pending replies, and is refused clearly when addressed by id.
+async function testHopCeiling() {
+	const base = { team: "team-x", ws: "wx", from: "px", kind: "request", delivery: "direct", trace_id: "tr_hc" };
+	const msg = (n, extra) => ({ seq: n, ack_token: `hc${n}`, envelope: { ...base, id: `evt_hc_${n}`, corr_id: `c_hc_${n}`, summary: `m${n}`, ...extra } });
+	const sent = [];
+	await withJoinedFixture(
+		{ sent, messages: [msg(1, { hop: 3, max_hops: 4 }), msg(2, { hop: 1, max_hops: 4 }), msg(3, { hop: 7 })] },
+		async (pi, published) => {
+			const send = pi.tools.get("nervebus_send");
+			const reply = pi.tools.get("nervebus_reply");
+			const body = (id) => incomingContent(sent, id);
+			assert.match(body("evt_hc_1"), /Hop budget reached \(hop=3\/4\): do not call nervebus_reply or forward with parent_id=<id>; any further hop would exceed max_hops\./);
+			assert.doesNotMatch(body("evt_hc_1"), /Reply ONCE|reply_to is not the sender|Format:/);
+			assert.match(body("evt_hc_3"), /Hop budget reached \(hop=7\/8\)/, "the default budget of 8 counts too");
+			assert.match(body("evt_hc_2"), /Reply ONCE/, "a message with budget left keeps the reply guidance");
+
+			const res = JSON.parse((await reply.execute("hc-1", { summary: "default" })).content[0].text);
+			assert.equal(res.parent_id, "evt_hc_2", "a default reply must not pick the exhausted messages");
+			const fwd = { delivery: "direct", to_team: "team-c", to_ws: "wc", to: "pc", summary: "x" };
+			await assert.rejects(() => reply.execute("hc-2", { summary: "x", reply_to_id: "evt_hc_1" }), /Hop budget exhausted for Nervebus message evt_hc_1/);
+			await assert.rejects(() => send.execute("hc-3", { ...fwd, parent_id: "evt_hc_1" }), /Hop budget exhausted for Nervebus message evt_hc_1/);
+			await assert.rejects(() => send.execute("hc-4", { ...fwd, parent_id: "evt_hc_1", inherit_reply_to: true }), /no hop budget left/);
+			await assert.rejects(() => reply.execute("hc-5", { summary: "none left" }), /No pending Nervebus message to reply to/);
+			assert.ok(!published.some((p) => p.summary === "x" || p.summary === "none left"), "refused calls must not publish");
+			console.log("  ok  hop ceiling (footer note, never pending, explicit refusals)");
+		},
+	);
+}
+
+// inherit_reply_to refuses a no_reply parent, and forwarded and hop-exhausted ids survive a
+// same-identity rejoin like the rest of the reply state.
+async function testInheritNoReplyCarry() {
+	const base = { team: "team-x", ws: "wx", from: "px", kind: "request", delivery: "direct", trace_id: "tr_nc" };
+	const msg = (n, extra) => ({ seq: n, ack_token: `nc${n}`, envelope: { ...base, id: `evt_nc_${n}`, corr_id: `c_nc_${n}`, summary: `m${n}`, ...extra } });
+	const srv = await serveInboxFixture({ messages: [msg(1, { no_reply: true }), msg(2), msg(3, { hop: 3, max_hops: 4 })], once: true });
+	const sent = [];
+	const pi = makeMockPi(sent);
+	ext(pi);
+	const cmd = pi.commands.get("nervebus");
+	const notes = [];
+	const join = () => cmd.handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
+	try {
+		await join();
+		await waitFor(() => sent.length >= 3);
+		const send = pi.tools.get("nervebus_send");
+		const reply = pi.tools.get("nervebus_reply");
+		const fwd = { delivery: "direct", to_team: "team-c", to_ws: "wc", to: "pc", summary: "please take over", inherit_reply_to: true };
+		await assert.rejects(() => send.execute("nc-1", { ...fwd, parent_id: "evt_nc_1" }), /inherit_reply_to cannot forward a no_reply message \(no answer is expected\)/);
+		assert.ok(!srv.published.some((p) => p.summary === "please take over"), "a refused relay must not publish");
+		await send.execute("nc-2", { ...fwd, parent_id: "evt_nc_2" });
+
+		await join(); // same identity: the state carries over
+		await assert.rejects(() => reply.execute("nc-3", { summary: "x", reply_to_id: "evt_nc_2" }), /Already forwarded/);
+		await assert.rejects(() => reply.execute("nc-4", { summary: "x", reply_to_id: "evt_nc_3" }), /Hop budget exhausted/);
+		await assert.rejects(() => send.execute("nc-5", { ...fwd, parent_id: "evt_nc_1" }), /no_reply/);
+
+		await cmd.handler("leave", makeCtx(notes)); // an explicit leave drops it
+		await join();
+		await assert.rejects(() => reply.execute("nc-6", { summary: "x", reply_to_id: "evt_nc_2" }), /No pending Nervebus message/);
+		console.log("  ok  inherit_reply_to refuses no_reply; forwarded and hop-exhausted ids survive a rejoin");
+	} finally {
+		await cmd.handler("leave", makeCtx(notes));
+		srv.server.closeAllConnections?.();
+		srv.server.close();
+	}
+}
+
+// The Pi side of testdata/client_contract.json, the contract every client runs (the Go CLI in
+// cmd/nervebus/client_contract_test.go, DSH in its own suite).
+const CONTRACT = JSON.parse(
+	readFileSync(new URL("../../testdata/client_contract.json", import.meta.url), "utf8")
+		.replaceAll("$CALLER_TEAM", "team-a")
+		.replaceAll("$CALLER_WS", "ws-a")
+		.replaceAll("$CALLER_AGENT", "pi_a"),
+);
+
+// The incoming envelope of a contract case, addressed to the Pi session.
+function contractEnvelope(cs) {
+	const from = cs.from ?? { team: CONTRACT.sender.team, ws: CONTRACT.sender.ws, agent: CONTRACT.sender.agent };
+	const env = { id: "evt_ct_in", kind: "request", delivery: "direct", trace_id: "trc_ct", corr_id: "corr_ct", hop: 1, team: from.team, ws: from.ws, from: from.agent, to_team: "team-a", ...cs.incoming };
+	if (env.delivery === "direct") Object.assign(env, { to_ws: "ws-a", to: "pi_a" });
+	return env;
+}
+
+// replyWith joins a fixture holding the case's message and runs fn(reply tool, published).
+async function replyWith(cs, fn) {
+	await withJoinedFixture({ messages: [{ seq: 1, ack_token: "ct1", envelope: contractEnvelope(cs) }] }, async (pi, published) => fn(pi.tools.get("nervebus_reply"), published));
+}
+
+async function testContractRefusals() {
+	for (const cs of CONTRACT.partial_direct_overrides) {
+		await replyWith(cs, async (reply, published) => {
+			await assert.rejects(() => reply.execute("ct-p", { summary: "x", reply_to_id: "evt_ct_in", ...cs.override }), undefined, `partial override ${cs.name}`);
+			assert.equal(published.length, 0, `${cs.name}: nothing may be published`);
+			await reply.execute("ct-p2", { summary: "still repliable", reply_to_id: "evt_ct_in" });
+			assert.equal(published.length, 1, `${cs.name}: the message stays repliable`);
+		});
+	}
+	for (const cs of CONTRACT.self_direct_reply.refused.filter((c) => !c.applies_to || c.applies_to.includes("pi"))) {
+		await replyWith(cs, async (reply, published) => {
+			await assert.rejects(() => reply.execute("ct-s", { summary: "x", reply_to_id: "evt_ct_in", ...cs.override }), undefined, cs.name);
+			assert.equal(published.length, 0, `${cs.name}: nothing may be published`);
+		});
+	}
+	for (const cs of CONTRACT.self_direct_reply.allowed) {
+		await replyWith(cs, async (reply, published) => {
+			await reply.execute("ct-a", { summary: "x", reply_to_id: "evt_ct_in", ...cs.override });
+			assert.equal(published.length, 1, `${cs.name} must be allowed`);
+		});
+	}
+	await replyWith(CONTRACT.no_reply_refusal, async (reply, published) => {
+		await assert.rejects(() => reply.execute("ct-n", { summary: "x", reply_to_id: "evt_ct_in" }));
+		assert.equal(published.length, 0, "a no_reply message must not be answered");
+	});
+}
+
+async function testContractRouting() {
+	for (const cs of CONTRACT.reply_routing) {
+		await replyWith(cs, async (reply, published) => {
+			await reply.execute("ct-r", { summary: "x" });
+			const got = published[0];
+			for (const [k, want] of Object.entries(cs.expect)) assert.equal(got[k], want, `${cs.name}: ${k}`);
+			assert.equal(got.parent_id, "evt_ct_in", `${cs.name}: parent_id`);
+		});
+	}
+}
+
+async function testContractErrors() {
+	const ctl = {};
+	await withJoinedFixture({ messages: [], once: true, ctl }, async (pi) => {
+		const send = pi.tools.get("nervebus_send");
+		for (const cs of CONTRACT.http_error_decode) {
+			ctl.failNext = true;
+			ctl.failBody = cs.body;
+			await assert.rejects(
+				() => send.execute("ct-e", { delivery: "queue", to_team: "team-b", summary: "x" }),
+				(e) => cs.contains.every((s) => e.message.includes(s)) && cs.absent.every((s) => !e.message.includes(s)),
+				cs.name,
+			);
+		}
+	});
+}
+
+// runScenario plays one relay/hop/carry scenario: incoming messages, then tool-neutral steps.
+async function runScenario(sc) {
+	const ctl = {};
+	const base = { team: "team-x", ws: "wx", from: "px", kind: "request", delivery: "direct", trace_id: "tr_ct" };
+	const messages = sc.incoming.map((m, i) => ({ seq: i + 1, ack_token: `sc${i}`, envelope: { ...base, corr_id: `c_${m.id}`, summary: m.id, ...m } }));
+	const srv = await serveInboxFixture({ messages, once: true, ctl });
+	const sent = [];
+	const pi = makeMockPi(sent);
+	ext(pi);
+	const cmd = pi.commands.get("nervebus");
+	const notes = [];
+	const join = (agent) => cmd.handler(`join team-a ${agent} --url=${srv.url}`, makeCtx(notes));
+	try {
+		await join("pi_a");
+		await pollUntil(() => messages.every((m) => srv.acks.some((a) => a.ack_token === m.ack_token)), 3000); // every message handled
+		await new Promise((r) => setTimeout(r, 40));
+		for (const [id, text] of Object.entries(sc.footer_contains ?? {})) assert.ok(incomingContent(sent, id)?.includes(text), `${sc.name}: ${id} must say ${text}`);
+		for (const [id, text] of Object.entries(sc.footer_absent ?? {})) assert.ok(!incomingContent(sent, id)?.includes(text), `${sc.name}: ${id} must not say ${text}`);
+		for (const step of sc.steps) await playStep(pi, step, { ctl, join, cmd, notes, sc });
+	} finally {
+		await cmd.handler("leave", makeCtx(notes));
+		srv.server.closeAllConnections?.();
+		srv.server.close();
+	}
+}
+
+async function playStep(pi, step, { ctl, join, cmd, notes, sc }) {
+	const where = `${sc.name}: ${step.do}`;
+	if (step.do === "rejoin") {
+		ctl.agent = step.same_identity ? undefined : "pi_other";
+		return join(ctl.agent ?? "pi_a");
+	}
+	const tool = pi.tools.get(step.do === "forward" ? "nervebus_send" : "nervebus_reply");
+	const params =
+		step.do === "forward"
+			? { delivery: "direct", to_team: "team-c", to_ws: "wc", to: "pc", summary: "relay", parent_id: step.parent, inherit_reply_to: step.inherit_reply_to }
+			: { summary: "answer", ...(step.reply_to_id ? { reply_to_id: step.reply_to_id } : {}) };
+	if (step.expect_error) return assert.rejects(() => tool.execute("sc", params), { message: new RegExp(step.expect_error.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) }, where);
+	const res = JSON.parse((await tool.execute("sc", params)).content[0].text);
+	if (step.expect_parent) assert.equal(res.parent_id, step.expect_parent, where);
+}
+
+async function testContractScenarios() {
+	for (const sc of CONTRACT.plugin_relay_and_hop) await runScenario(sc);
+}
+
+async function testClientContract() {
+	await testContractRefusals();
+	await testContractRouting();
+	await testContractErrors();
+	await testContractScenarios();
+	console.log("  ok  shared client contract (refusals, routing, error decode, relay/hop/carry)");
+}
+
+// A reply may be redirected to a third party (for example an APPROVE forwarded to the
+// integrator) with an explicit direct route; it stays a response in the same thread.
+async function testReplyThirdPartyOverride() {
+	const base = { team: "team-b", ws: "wb", from: "pb", kind: "request", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", trace_id: "tr_tp", hop: 1, max_hops: 4 };
+	await withJoinedFixture(
+		{
+			messages: [
+				{ seq: 1, ack_token: "tp1", envelope: { ...base, id: "evt_tp_a", corr_id: "c_tp_a", summary: "review this" } },
+				{ seq: 2, ack_token: "tp2", envelope: { ...base, id: "evt_tp_b", corr_id: "c_tp_b", summary: "and this" } },
+				{ seq: 3, ack_token: "tp3", envelope: { ...base, id: "evt_tp_nr", corr_id: "c_tp_nr", no_reply: true, summary: "fyi" } },
+			],
+		},
+		async (pi, published) => {
+			const reply = pi.tools.get("nervebus_reply");
+			const route = { delivery: "direct", to_team: "team-c", to_ws: "wc", to: "pc" };
+
+			await reply.execute("call-tp-ok", { ...route, summary: "third-party approve", reply_to_id: "evt_tp_a", payload: { verdict: "ok" } });
+			const fwd = published.find((p) => p.summary === "third-party approve");
+			assert.ok(fwd, "third-party reply must publish");
+			assert.deepEqual([fwd.kind, fwd.delivery, fwd.to_team, fwd.to_ws, fwd.to], ["response", "direct", "team-c", "wc", "pc"]);
+			assert.deepEqual([fwd.trace_id, fwd.corr_id, fwd.parent_id, fwd.hop, fwd.max_hops], ["tr_tp", "c_tp_a", "evt_tp_a", 2, 4]);
+			assert.deepEqual(fwd.payload, { verdict: "ok" });
+			await assert.rejects(
+				() => reply.execute("call-tp-dup", { ...route, summary: "again", reply_to_id: "evt_tp_a" }),
+				/Already replied to Nervebus message evt_tp_a/,
+			);
+
+			// A partial direct override never takes the missing parts from the request's sender.
+			const partial = [{ to_team: "team-c" }, { to: "pc" }, { to_ws: "wc", to: "pc" }, { delivery: "direct" }, { delivery: "direct", to_team: "team-c", to_ws: "wc" }];
+			for (const [i, over] of partial.entries()) {
+				await assert.rejects(
+					() => reply.execute(`call-tp-partial-${i}`, { ...over, summary: "partial", reply_to_id: "evt_tp_b" }),
+					/needs to_team, to_ws and to together/,
+				);
+			}
+			assert.ok(!published.some((p) => p.summary === "partial"), "a rejected override must not publish");
+
+			// A refusal before publishing leaves the message repliable, and the default route intact.
+			await assert.rejects(
+				() => reply.execute("call-tp-self", { delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", summary: "to me", reply_to_id: "evt_tp_b" }),
+				/Refusing to reply to myself/,
+			);
+			assert.ok(!published.some((p) => p.summary === "to me"), "a self-addressed override must not publish");
+			await reply.execute("call-tp-default", { summary: "plain answer", reply_to_id: "evt_tp_b" });
+			const plain = published.find((p) => p.summary === "plain answer");
+			assert.deepEqual([plain.delivery, plain.to_team, plain.to_ws, plain.to, plain.corr_id], ["direct", "team-b", "wb", "pb", "c_tp_b"]);
+
+			// The no_reply guard holds for an overridden route as well.
+			await assert.rejects(
+				() => reply.execute("call-tp-nr", { ...route, summary: "no way", reply_to_id: "evt_tp_nr" }),
+				/marked no_reply/,
+			);
+			assert.ok(!published.some((p) => p.summary === "no way"), "no_reply must not be answered by override");
+		},
+	);
+	console.log("  ok  reply third-party override (route, thread kept, partial/self/no_reply refused)");
 }
 
 async function testNoAuthRejected() {
@@ -1529,6 +1932,13 @@ await testNoReply();
 await testSendKindInference();
 await testIncomingHeaderAndRelay();
 await testReplyPreflight();
+await testReplyThirdPartyOverride();
+await testSendInheritAndEcho();
+await testForwardConsumesParent();
+await testHopCeiling();
+await testInheritNoReplyCarry();
+await testClientContract();
+await testReplyStateSurvivesRejoin();
 await testHubV2Stream();
 await testHubDedup();
 await testHubDedupTail();

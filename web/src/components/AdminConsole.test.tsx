@@ -30,6 +30,9 @@ describe('AdminConsole', () => {
     expect(enrollForm).not.toContain('<option>admin</option>');
     expect(html.slice(0, html.indexOf('aria-label="New enrollment"'))).toContain('<option>admin</option>');
     expect(html).toContain('aria-label="team"'); // agent is the default role
+    // The optional send limit shows on both agent forms (entry and enrollment), with helper text.
+    expect(html.match(/aria-label="allowed target teams"/g)).toHaveLength(2);
+    expect(html).toContain('leave blank for no limit');
   });
 });
 
@@ -40,5 +43,11 @@ describe('RevealCard', () => {
     expect(html).toContain('Copy');
     expect(html).toContain('Close');
     expect(html).toContain('Shown once');
+    expect(html).not.toContain('Send limit');
+  });
+
+  it('shows the send limit next to the credential when there is one', () => {
+    const reveal = { title: 'Token for agent a', label: 'Token', value: 'nb_once', detail: 'Send limit: own team and team-b' };
+    expect(renderToStaticMarkup(<RevealCard reveal={reveal} onClose={() => {}} />)).toContain('Send limit: own team and team-b');
   });
 });

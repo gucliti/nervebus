@@ -652,6 +652,32 @@ func TestEnvelopeEventType(t *testing.T) {
 	}
 }
 
+// A heartbeat with no state is a keepalive. Only a heartbeat may omit state, and a heartbeat
+// still refuses a state it cannot present.
+func TestEnvelopeKeepaliveHeartbeat(t *testing.T) {
+	ok := Envelope{WS: "web_ui", From: "pi_a", Kind: KindEvent, EventType: EventTypeHeartbeat}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("keepalive heartbeat must be valid: %v", err)
+	}
+	if !ok.IsHeartbeat() {
+		t.Fatal("keepalive heartbeat must still count as a heartbeat")
+	}
+	invalid := []Envelope{
+		{WS: "web_ui", From: "pi_a", Kind: KindEvent, EventType: EventTypeHeartbeat, State: StateError},
+		{WS: "web_ui", From: "pi_a", Kind: KindEvent, EventType: EventTypeHeartbeat, State: StateOffline},
+		{WS: "web_ui", From: "pi_a", Kind: KindEvent, EventType: EventTypeHeartbeat, State: StateBlocked},
+		{WS: "web_ui", From: "pi_a", Kind: KindEvent, EventType: EventTypeJoin},
+		{WS: "web_ui", From: "pi_a", Kind: KindEvent, EventType: EventTypeRejoin},
+		{WS: "web_ui", From: "pi_a", Kind: KindEvent, EventType: EventTypeLeave},
+		{WS: "web_ui", From: "pi_a", Kind: KindEvent},
+	}
+	for _, e := range invalid {
+		if err := e.Validate(); err == nil {
+			t.Fatalf("expected error for %+v", e)
+		}
+	}
+}
+
 func TestDeliverySubjects(t *testing.T) {
 	t.Parallel()
 	base := Envelope{Team: "a", WS: "w1", From: "x", Kind: KindRequest}

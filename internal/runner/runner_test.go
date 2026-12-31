@@ -617,6 +617,9 @@ func TestReplyRequiredNak(t *testing.T) {
 	if !run(t, 400, true, 1) {
 		t.Fatalf("permanent rejection must queue hub ack")
 	}
+	if !run(t, 403, true, 1) {
+		t.Fatalf("a reply to a team the token may not address (403) is permanent and must queue hub ack")
+	}
 	if !run(t, 503, false, 1) {
 		t.Fatalf("without reply_required the input must queue hub ack")
 	}

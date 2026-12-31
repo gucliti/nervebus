@@ -102,6 +102,8 @@ export interface WhoAmI {
   team: string;
   allowed_teams?: string[];
   allowed_workspaces: string[];
+  /** Teams this agent may send to besides its own; absent means no limit. */
+  allowed_target_teams?: string[];
   default_ws?: string;
   auth_source?: 'file' | 'kv' | 'none';
   capabilities?: string[];

@@ -114,19 +114,51 @@ type kvAuth struct {
 
 	mu         sync.Mutex
 	appliedRev uint64
-	healthy    atomic.Bool
+	health     kvHealth
 	syncs      atomic.Int64 // completed resync attempts, for tests
+}
+
+// kvHealth holds the outcome of the newest KV operation. An operation takes a ticket when it
+// starts and reports with it, so a slow operation that began before a newer one cannot undo
+// the newer outcome: a read that started before an outage must not mark the KV healthy again.
+// The zero value is healthy.
+type kvHealth struct {
+	mu     sync.Mutex
+	issued uint64 // last ticket handed out
+	latest uint64 // ticket of the outcome that down reflects
+	down   atomic.Bool
+}
+
+// begin numbers an operation in the order it starts.
+func (h *kvHealth) begin() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.issued++
+	return h.issued
+}
+
+// report records the outcome of the operation holding ticket. It returns whether the KV was
+// healthy before and whether the outcome counted; one from an older operation than the
+// recorded one is dropped.
+func (h *kvHealth) report(ticket uint64, ok bool) (was, recorded bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ticket < h.latest {
+		return !h.down.Load(), false
+	}
+	was = !h.down.Load()
+	h.latest = ticket
+	h.down.Store(!ok)
+	return was, true
 }
 
 func newKVAuth(kv jetstream.KeyValue, auth *AuthStore, onApply func() kicks) *kvAuth {
 	auth.source = authSourceKV
-	k := &kvAuth{kv: kv, auth: auth, onApply: onApply}
-	k.healthy.Store(true)
-	return k
+	return &kvAuth{kv: kv, auth: auth, onApply: onApply}
 }
 
-// Healthy reports whether the last KV read or write succeeded.
-func (k *kvAuth) Healthy() bool { return k.healthy.Load() }
+// Healthy reports whether the newest KV read or write succeeded.
+func (k *kvAuth) Healthy() bool { return !k.health.down.Load() }
 
 // apply makes a validated document the active one unless a newer revision already is.
 // Only entry changes touch the AuthStore, so enrollment churn never ends a session.
@@ -197,12 +229,13 @@ func (k *kvAuth) Mutate(ctx context.Context, attempts int, fn func(*authfile.Doc
 func (k *kvAuth) commitOnce(ctx context.Context, fn func(*authfile.Document) error) (*authfile.Document, error) {
 	ctx, cancel := context.WithTimeout(ctx, authKVTimeout)
 	defer cancel()
+	ticket := k.health.begin()
 	cur, rev, err := readAuthDoc(ctx, k.kv)
 	if err != nil {
-		k.healthy.Store(false)
+		k.health.report(ticket, false)
 		return nil, fmt.Errorf("%w: %w", errAuthUnavailable, err)
 	}
-	k.healthy.Store(true)
+	k.health.report(ticket, true)
 	next := cur.Clone()
 	if err := fn(next); err != nil {
 		return nil, err
@@ -219,7 +252,7 @@ func (k *kvAuth) commitOnce(ctx context.Context, fn func(*authfile.Document) err
 	case errors.Is(err, jetstream.ErrKeyRevisionMismatch):
 		return nil, errAuthConflict
 	case err != nil:
-		k.healthy.Store(false)
+		k.health.report(ticket, false)
 		return nil, fmt.Errorf("%w: %w", errAuthUnavailable, err)
 	}
 	k.apply(next, newRev, "admin")
@@ -230,12 +263,13 @@ func (k *kvAuth) commitOnce(ctx context.Context, fn func(*authfile.Document) err
 func (k *kvAuth) Read(ctx context.Context) (*authfile.Document, error) {
 	ctx, cancel := context.WithTimeout(ctx, authKVTimeout)
 	defer cancel()
+	ticket := k.health.begin()
 	doc, _, err := readAuthDoc(ctx, k.kv)
 	if err != nil {
-		k.healthy.Store(false)
+		k.health.report(ticket, false)
 		return nil, fmt.Errorf("%w: %w", errAuthUnavailable, err)
 	}
-	k.healthy.Store(true)
+	k.health.report(ticket, true)
 	return doc, nil
 }
 
@@ -245,17 +279,18 @@ func (k *kvAuth) resync(ctx context.Context, trigger string) {
 	defer k.syncs.Add(1)
 	rctx, cancel := context.WithTimeout(ctx, authKVTimeout)
 	defer cancel()
+	ticket := k.health.begin()
 	doc, rev, err := readAuthDoc(rctx, k.kv)
 	if err != nil {
 		if ctx.Err() == nil {
 			k.auth.countReload(authSourceKV, trigger, false)
-			if k.healthy.Swap(false) {
+			if was, recorded := k.health.report(ticket, false); recorded && was {
 				bridgeLog().Warn("auth.kv_unavailable", "kept", "last_known_good", errAttr(err))
 			}
 		}
 		return
 	}
-	if !k.healthy.Swap(true) {
+	if was, recorded := k.health.report(ticket, true); recorded && !was {
 		bridgeLog().Info("auth.kv_available")
 	}
 	k.apply(doc, rev, trigger)

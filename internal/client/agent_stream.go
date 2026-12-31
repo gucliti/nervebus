@@ -1,7 +1,6 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -57,12 +56,12 @@ func (c *Client) OpenAgentStream(ctx context.Context) (*AgentStream, error) {
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 		_ = resp.Body.Close()
-		return nil, &AuthError{Status: resp.StatusCode, Op: "hub agent stream", Body: string(bytes.TrimSpace(raw))}
+		return nil, &AuthError{Status: resp.StatusCode, Op: "hub agent stream", Body: errorText(raw)}
 	}
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 		_ = resp.Body.Close()
-		return nil, &HTTPStatusError{Status: resp.StatusCode, Op: "hub agent stream", Body: string(bytes.TrimSpace(raw))}
+		return nil, &HTTPStatusError{Status: resp.StatusCode, Op: "hub agent stream", Body: errorText(raw)}
 	}
 	return &AgentStream{client: c, resp: resp, dec: json.NewDecoder(resp.Body)}, nil
 }

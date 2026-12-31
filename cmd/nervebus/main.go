@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -51,6 +55,7 @@ func bindCommonFlags(fs *flag.FlagSet) *commonOpts {
 	fs.StringVar(&o.team, "team", o.team, "Caller team (optional; auto-detected via /api/whoami)")
 	fs.StringVar(&o.ws, "ws", o.ws, "Caller workspace (optional if token has a single allowed workspace)")
 	fs.StringVar(&o.agent, "agent", o.agent, "Caller agent ID (optional; defaults to token name)")
+	bindEnvFileFlag(fs)
 	return o
 }
 
@@ -88,10 +93,53 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func printJSON(v any) error {
-	enc := json.NewEncoder(os.Stdout)
+// marshalIndented encodes v the way printJSON prints it (two-space indent, trailing newline).
+func marshalIndented(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	return enc.Encode(v)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return unescapeHTMLJSON(buf.Bytes()), nil
+}
+
+// unescapeHTMLJSON turns the \u003c, \u003e and \u0026 escapes that Go's encoder (and the
+// bridge) put in JSON strings back into < > &, so envelopes read as written. An escaped
+// backslash followed by u003c is left alone.
+func unescapeHTMLJSON(b []byte) []byte {
+	if !bytes.Contains(b, []byte(`\u00`)) {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' || i+1 >= len(b) {
+			out = append(out, b[i])
+			continue
+		}
+		if b[i+1] == 'u' && i+6 <= len(b) {
+			if c, ok := htmlEscapes[strings.ToLower(string(b[i+2:i+6]))]; ok {
+				out = append(out, c)
+				i += 5
+				continue
+			}
+		}
+		out = append(out, b[i], b[i+1])
+		i++
+	}
+	return out
+}
+
+var htmlEscapes = map[string]byte{"003c": '<', "003e": '>', "0026": '&'}
+
+func printJSON(v any) error {
+	data, err := marshalIndented(v)
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(data)
+	return err
 }
 
 func usage() {
@@ -107,7 +155,7 @@ Commands:
   rejoin      Reopen the presence lease after a leave; prints the seq to pass as -gen / -presence-gen
   leave       Mark this agent offline on the Board (alias for state offline)
   send        Send a request or artifact (intra-team or cross-team)
-  reply       Reply to an incoming message (flags, MSGBUS_* env, or -stdin envelope)
+  reply       Reply to an incoming message (flags, MSGBUS_* env, -in <file> or -stdin envelope)
   watch       Tail stream events as NDJSON over read-only SSE (no durable consumer)
   wait        Block (zero LLM tokens) until a matching message arrives
   run         Run pull-based agent wakeup daemon (nervebus run [flags] -- <cmd>)
@@ -161,6 +209,23 @@ func subcommandAlias(arg string) string {
 	return arg
 }
 
+// missingTokenHint explains a 401 that came from sending no Bearer token at all. It stays
+// silent when a token was supplied (a wrong or expired one is a different problem) and never
+// prints a token value.
+func missingTokenHint(err error, args []string, envToken string) string {
+	var authErr *client.AuthError
+	if !errors.As(err, &authErr) || authErr.Status != http.StatusUnauthorized || envToken != "" {
+		return ""
+	}
+	for _, a := range args {
+		name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if strings.HasPrefix(a, "-") && (name == "token" || name == "token-file") {
+			return ""
+		}
+	}
+	return "hint: no Bearer token set; export MSGBUS_TOKEN or pass -token-file or -env-file (in Pi/DSH plugin sessions use built-in tools; 'nervebus health' needs no token)"
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -179,8 +244,26 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := fn(ctx, os.Args[2:]); err != nil {
-		fmt.Fprintf(os.Stderr, "nervebus %s: %v\n", sub, err)
-		os.Exit(1)
+	if code := reportError(os.Stderr, sub, os.Args[2:], runCommand(ctx, fn, os.Args[2:])); code != 0 {
+		os.Exit(code)
 	}
+}
+
+// tokenlessCommands never send a Bearer token (enroll redeems a one-time code, auth edits a
+// file, health is open), so "no Bearer token set" would mislead after their 401.
+var tokenlessCommands = map[string]bool{"enroll": true, "health": true, "auth": true}
+
+// reportError prints a command's failure and returns the exit code. Asking for help is not a
+// failure: the usage is already printed, so it prints nothing and returns 0.
+func reportError(w io.Writer, sub string, args []string, err error) int {
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	fmt.Fprintf(w, "nervebus %s: %v\n", sub, err)
+	if !tokenlessCommands[sub] {
+		if hint := missingTokenHint(err, args, os.Getenv("MSGBUS_TOKEN")); hint != "" {
+			fmt.Fprintln(w, hint)
+		}
+	}
+	return 1
 }

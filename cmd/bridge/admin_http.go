@@ -151,13 +151,15 @@ func audit(actor *Principal, op, target string) {
 
 func adminEntryView(e *authfile.Entry) api.AdminEntry {
 	return api.AdminEntry{ID: authfile.EntryID(e.Token), Role: e.Role, Name: e.Name, Team: e.Team,
-		AllowedTeams: e.AllowedTeams, AllowedWorkspaces: e.AllowedWorkspaces}
+		AllowedTeams: e.AllowedTeams, AllowedWorkspaces: e.AllowedWorkspaces,
+		AllowedTargetTeams: e.AllowedTargetTeams}
 }
 
 func adminEnrollmentView(e *authfile.Enrollment) api.AdminEnrollment {
 	return api.AdminEnrollment{ID: e.ID, Role: e.Role, Name: e.Name, Team: e.Team,
 		AllowedTeams: e.AllowedTeams, AllowedWorkspaces: e.AllowedWorkspaces,
-		CreatedBy: e.CreatedBy, ExpiresAt: e.ExpiresAt.UTC().Format(time.RFC3339)}
+		AllowedTargetTeams: e.AllowedTargetTeams,
+		CreatedBy:          e.CreatedBy, ExpiresAt: e.ExpiresAt.UTC().Format(time.RFC3339)}
 }
 
 func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, _ *Principal, k *kvAuth) {
@@ -184,7 +186,8 @@ func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request, p *Pr
 		return
 	}
 	entry := authfile.Entry{Token: token, Name: req.Name, Team: req.Team, Role: req.Role,
-		AllowedTeams: req.AllowedTeams, AllowedWorkspaces: req.AllowedWorkspaces}
+		AllowedTeams: req.AllowedTeams, AllowedWorkspaces: req.AllowedWorkspaces,
+		AllowedTargetTeams: req.AllowedTargetTeams}
 	_, err = k.Mutate(r.Context(), 1, func(d *authfile.Document) error {
 		if len(d.Entries) >= authfile.MaxEntries {
 			return errEntryQuota
@@ -274,7 +277,8 @@ func (s *Server) handleCreateEnrollment(w http.ResponseWriter, r *http.Request, 
 	now := time.Now()
 	en := authfile.Enrollment{ID: id, CodeHash: hash, Role: req.Role, Team: req.Team, Name: req.Name,
 		AllowedTeams: req.AllowedTeams, AllowedWorkspaces: req.AllowedWorkspaces,
-		CreatedBy: identityOf(p), ExpiresAt: now.Add(ttl)}
+		AllowedTargetTeams: req.AllowedTargetTeams,
+		CreatedBy:          identityOf(p), ExpiresAt: now.Add(ttl)}
 	_, err = k.Mutate(r.Context(), 1, func(d *authfile.Document) error {
 		d.PurgeExpired(now)
 		if len(d.Enrollments) >= authfile.MaxEnrollments {
@@ -369,7 +373,8 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	bridgeLog().Info("enroll.redeemed", "id", enrollID, "identity", granted.Identity())
 	writeJSON(w, http.StatusCreated, api.EnrollResponse{Token: token, Role: granted.Role, Name: granted.Name,
 		Team: granted.Team, AllowedTeams: granted.AllowedTeams, AllowedWorkspaces: granted.AllowedWorkspaces,
-		DefaultWS: (&Principal{AllowedWorkspaces: granted.AllowedWorkspaces}).DefaultWorkspace()})
+		AllowedTargetTeams: granted.AllowedTargetTeams,
+		DefaultWS:          (&Principal{AllowedWorkspaces: granted.AllowedWorkspaces}).DefaultWorkspace()})
 }
 
 func remoteIP(addr string) string {

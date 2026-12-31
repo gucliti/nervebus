@@ -406,21 +406,22 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request, principal 
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	resp := api.WhoAmIResponse{
-		AuthEnabled:       s.auth.Enabled(),
-		BridgeVersion:     version,
-		ProtocolVersion:   bus.ProtocolVersion,
-		Role:              principal.Role,
-		Name:              principal.Name,
-		Team:              principal.Team,
-		AllowedTeams:      principal.AllowedTeams,
-		AllowedWorkspaces: allowedWS,
-		DefaultWS:         principal.DefaultWorkspace(),
-		AuthSource:        s.auth.Source(),
+		AuthEnabled:        s.auth.Enabled(),
+		BridgeVersion:      version,
+		ProtocolVersion:    bus.ProtocolVersion,
+		Role:               principal.Role,
+		Name:               principal.Name,
+		Team:               principal.Team,
+		AllowedTeams:       principal.AllowedTeams,
+		AllowedWorkspaces:  allowedWS,
+		AllowedTargetTeams: principal.AllowedTargetTeams,
+		DefaultWS:          principal.DefaultWorkspace(),
+		AuthSource:         s.auth.Source(),
 	}
 	resp.Capabilities = []string{"presence_v1"}
 	if s.auth.Enabled() {
 		// Hub streams bind to a token identity; a no-auth bridge is Board/producer only.
-		resp.Capabilities = append(resp.Capabilities, "hub_v2", "delivery_v1")
+		resp.Capabilities = append(resp.Capabilities, "hub_v2", "delivery_v1", "target_teams_v1")
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

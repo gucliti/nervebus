@@ -53,11 +53,7 @@ func replyStdinWait(t *testing.T, n int) string {
 	for i := 0; i < n; i++ {
 		res.Messages = append(res.Messages, waitItem{Seq: uint64(i + 3), Envelope: json.RawMessage(replyStdinEnvelope)})
 	}
-	raw, err := json.MarshalIndent(res, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(raw) + "\n"
+	return renderWait(t, res)
 }
 
 func TestParseReplyStdinAccepts(t *testing.T) {

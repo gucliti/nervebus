@@ -372,7 +372,13 @@ func (e *Envelope) IsHeartbeat() bool {
 
 func validateEventTypeState(eventType, state string) error {
 	switch eventType {
-	case EventTypeJoin, EventTypeRejoin, EventTypeHeartbeat:
+	case EventTypeHeartbeat:
+		// An empty state is a keepalive-only heartbeat: it renews the lease and leaves the
+		// presented state and summary as they are.
+		if state != "" && state != StateIdle && state != StateWorking {
+			return fmt.Errorf("event_type=heartbeat requires state idle or working (or empty for a keepalive), got %q", state)
+		}
+	case EventTypeJoin, EventTypeRejoin:
 		if state != StateIdle && state != StateWorking {
 			return fmt.Errorf("event_type=%s requires state idle or working, got %q", eventType, state)
 		}
@@ -444,6 +450,9 @@ func (e *Envelope) validateKindAndState() error {
 	}
 	switch e.Kind {
 	case KindEvent:
+		if e.State == "" && e.EventType == EventTypeHeartbeat {
+			return nil
+		}
 		if !isAgentState(e.State) {
 			return fmt.Errorf("kind=event requires valid state (idle|working|blocked|done|error|offline), got %q", e.State)
 		}

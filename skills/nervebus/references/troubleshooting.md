@@ -6,7 +6,7 @@ Symptom table plus the Board, evidence and release-hygiene rules (Rules 7, 11, 1
 |---|---|
 | `404` or non-JSON from `health` | Wrong `MSGBUS_URL` port (e.g., another service on `8080`); verify local `8081` vs Compose port. |
 | `401 Unauthorized` | Missing or invalid `MSGBUS_TOKEN`; check `whoami`. |
-| `403 Forbidden` | Cross-team `artifact` missing `-review`, wrong `team`/`ws`, `from` differs from the agent token's `name` (reserved human names: `human`, `human_*`, `human-*`), or a `/hub/*` call without token auth or before `join`. Agent tokens must declare `name` and non-empty `allowed_workspaces`; `allowed_workspaces` also scopes `/api/stream`, `/api/presence`, `/api/reviews` and `/api/history`. |
+| `403 Forbidden` | Cross-team `artifact` missing `-review`, wrong `team`/`ws`, `from` differs from the agent token's `name` (reserved human names: `human`, `human_*`, `human-*`), `token cannot target team` (the token's `allowed_target_teams` omits the target; permanent, do not retry), or a `/hub/*` call without token auth or before `join`. Agent tokens must declare `name` and non-empty `allowed_workspaces`; `allowed_workspaces` also scopes `/api/stream`, `/api/presence`, `/api/reviews` and `/api/history`. |
 | `409 Conflict` | Draft already approved, rejected or withdrawn (decisions are final); an id already owned by another team/agent; or a draft id resubmitted after a terminal decision. |
 | `400` on hub join | The team already holds `50` agents; wait for a leave or lease expiry (a rejoin of an active agent is accepted). |
 | `429 Too Many Requests` | Team broadcast rate exceeded (`10` per second) or per-token `/api/stream` cap reached (`-max-sse-per-principal`, default `16`). Slow the broadcasts or close idle streams. |

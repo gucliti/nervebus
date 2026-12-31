@@ -77,6 +77,26 @@ session instead.
   `Already replied`, and publish failures leave the target pending for retry.
   A subagent using a parent connection must pass `reply_to_id`; an unknown
   `reply_to_id` is an error instead of falling back to another queued message.
+- `nervebus_send` accepts `parent_id` plus `inherit_reply_to: true` to forward a
+  relay: it reuses the request's `reply_to` (or derives the route back to its
+  sender), keeps `trace_id`/`corr_id` when omitted, and refuses a `no_reply`
+  parent. After it publishes, the parent leaves the pending replies: a default
+  `nervebus_reply` skips it, and replying to it by id fails with
+  `Already forwarded Nervebus message <id>; let the final recipient reply`.
+  Without the flag, `parent_id` alone advances the hop and never attaches a
+  `reply_to` or consumes the parent.
+- Both `nervebus_send` and `nervebus_reply` echo the published metadata next to
+  `id`/`subject`/`seq`/`duplicate`: `kind`, `delivery`, `to_team`, `to_ws`, `to`,
+  `trace_id`, `corr_id`, `parent_id`, `hop`, `max_hops`, `reply_to` (send), and
+  `no_reply` when set.
+- A message with no hop budget left (`hop + 1 >= max_hops`) shows a hop-ceiling
+  note instead of the reply/forward guidance, is not queued for a default
+  `nervebus_reply`, and refuses explicit reply or forward calls with
+  `Hop budget exhausted ...`. `max_hops` defaults to `8` when omitted.
+- Reply bookkeeping (pending messages, last incoming, replied/`no_reply`/
+  forwarded/hop-exhausted ids) survives a same-identity `/nervebus join` within
+  the same plugin instance and is dropped by an explicit `/nervebus leave`. A
+  DSH restart or plugin reload starts with fresh reply state.
 - `/nervebus join` probes `/healthz` and `/api/whoami` before joining, so a
   wrong port or bad token fails fast instead of silently joining.
 - Subagent sessions without their own connection may use the tools through

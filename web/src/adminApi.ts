@@ -9,6 +9,8 @@ export interface AdminEntry {
   team?: string;
   allowed_teams?: string[];
   allowed_workspaces?: string[];
+  /** Teams an agent may send to besides its own; absent means no limit. */
+  allowed_target_teams?: string[];
 }
 
 export interface AdminEnrollment {
@@ -18,6 +20,8 @@ export interface AdminEnrollment {
   team?: string;
   allowed_teams?: string[];
   allowed_workspaces?: string[];
+  /** Teams an agent may send to besides its own; absent means no limit. */
+  allowed_target_teams?: string[];
   created_by: string;
   expires_at: string;
 }
@@ -28,6 +32,8 @@ export interface PrincipalRequest {
   team?: string;
   allowed_teams?: string[];
   allowed_workspaces?: string[];
+  /** Agents only; omitted (never []) when there is no limit. */
+  allowed_target_teams?: string[];
 }
 
 export class AdminError extends Error {

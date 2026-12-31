@@ -391,8 +391,8 @@ func TestWhoAmIHandler(t *testing.T) {
 	if open["auth_enabled"] != false || open["role"] != RoleOperator {
 		t.Fatalf("unexpected no-auth whoami: %+v", open)
 	}
-	if caps := whoAmICaps(t, fe); !slices.Equal(caps, []string{"presence_v1", "hub_v2", "delivery_v1"}) {
-		t.Fatalf("auth whoami capabilities = %v, want [presence_v1 hub_v2 delivery_v1]", caps)
+	if caps := whoAmICaps(t, fe); !slices.Equal(caps, []string{"presence_v1", "hub_v2", "delivery_v1", "target_teams_v1"}) {
+		t.Fatalf("auth whoami capabilities = %v, want [presence_v1 hub_v2 delivery_v1 target_teams_v1]", caps)
 	}
 }
 

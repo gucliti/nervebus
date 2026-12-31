@@ -1074,16 +1074,20 @@ func (h *hub) handleQueueMsg(m jetstream.Msg, md *jetstream.MsgMetadata, team st
 
 func (h *hub) routeQueueItem(it *item, m jetstream.Msg, team string, replay bool, plan *batchPlan) {
 	h.om.Lock()
-	h.recordMsgLocked(it.id, m, 'q', it.seq)
 	var rec ownRec
 	hasRec := false
 	if r := h.owns[it.id]; r != nil {
 		rec = *r
 		hasRec = true
 	}
-	wasAcked := h.wasAckedLocked(it.id)
+	// A redelivered copy of a message that is already acked (its ownership is pruned, or still
+	// marked acked) is only acknowledged again: retaining it would strand its msgs entries.
+	alreadyAcked := (hasRec && rec.State == "acked") || (!hasRec && h.wasAckedLocked(it.id))
+	if !alreadyAcked {
+		h.recordMsgLocked(it.id, m, 'q', it.seq)
+	}
 	h.om.Unlock()
-	if !hasRec && wasAcked {
+	if alreadyAcked {
 		plan.ack(m)
 		return
 	}

@@ -7,10 +7,13 @@ Admitting an agent into a running bridge (operator task, offline file edit, no r
 ```bash
 "$NERVEBUS" auth add -file auth.json -team T -ws W -name N -out agent.env   # token goes to a new 0600 env file, not stdout
 "$NERVEBUS" auth add -file auth.json -role observer -name N -allowed-teams t1,t2 -ws "*"   # read-only, cross-team; no -team
+"$NERVEBUS" auth add -file auth.json -team T -ws W -name N -allowed-target-teams t1,t2   # low-trust agent: sends only to T, t1, t2
 "$NERVEBUS" auth list -file auth.json     # identities only, never tokens
 "$NERVEBUS" auth rm -file auth.json -team T -name N
 "$NERVEBUS" auth undo -file auth.json     # swap with auth.json.prev
 ```
+
+`-allowed-target-teams` (also on `admin entries add` and `admin enroll create`) limits where an `agent` may send: its own team plus the listed teams, checked on `to_team` and `reply_to.team` of every event, exact and case-sensitive; any other team is `403` (the error names only the team sent). The limit also governs replies (`kind=response`): list every team that sends the agent work, or its answers to the others are refused with `403`. Read scope is unchanged; omit the flag for no limit; an empty value, an empty list and `*` are refused; only agents may carry it. Approving a pending draft does not re-check it. Upgrade every bridge replica before issuing the first limited token and never downgrade: an older bridge or `nervebus auth` CLI ignores the field and the CLI drops it when it rewrites the file, which makes the token unrestricted (`target_teams_v1` in `GET /api/whoami` confirms support).
 
 The bridge polls its auth sources (`-auth-file`, `-auth-dir`) every `-auth-reload-interval` (default 10s) and applies a valid batch without disturbing unchanged agents; a bad batch is rejected whole. Mount the auth directory (not single files) under Docker. Token values never go on a command line or into a log.
 

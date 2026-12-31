@@ -9,10 +9,10 @@ const errorOf = (form: PrincipalForm, kind: 'entry' | 'enrollment' = 'entry') =>
 
 describe('role-specific fields', () => {
   it('shows only what each role takes', () => {
-    expect(fieldsFor('agent')).toEqual({ team: true, teams: false, ws: true });
-    expect(fieldsFor('operator')).toEqual({ team: false, teams: true, ws: true });
-    expect(fieldsFor('observer')).toEqual({ team: false, teams: true, ws: true });
-    expect(fieldsFor('admin')).toEqual({ team: false, teams: false, ws: false });
+    expect(fieldsFor('agent')).toEqual({ team: true, teams: false, ws: true, targets: true });
+    expect(fieldsFor('operator')).toEqual({ team: false, teams: true, ws: true, targets: false });
+    expect(fieldsFor('observer')).toEqual({ team: false, teams: true, ws: true, targets: false });
+    expect(fieldsFor('admin')).toEqual({ team: false, teams: false, ws: false, targets: false });
   });
 
   it('never offers admin for an enrollment', () => {
@@ -25,6 +25,8 @@ describe('role-specific fields', () => {
     expect([next.team, next.teams, next.ws]).toEqual(['', '', '']);
     const obs = switchRole(form({ team: 'a', teams: 'b', ws: 'c' }), 'observer');
     expect([obs.team, obs.teams, obs.ws]).toEqual(['', 'b', 'c']);
+    expect(switchRole(form({ targets: 'x' }), 'operator').targets).toBe('');
+    expect(switchRole(form({ targets: 'x' }), 'agent').targets).toBe('x');
   });
 });
 
@@ -80,6 +82,38 @@ describe('validation mirrors internal/authfile', () => {
   it('builds a request with only the fields that were given', () => {
     const r = validateForm(form({ role: 'agent', team: ' t ', ws: 'a, b' }), 'entry');
     expect(r).toEqual({ ok: true, request: { role: 'agent', name: 'x', team: 't', allowed_workspaces: ['a', 'b'] } });
+  });
+});
+
+describe('allowed target teams', () => {
+  const agent = (targets: string, kind: 'entry' | 'enrollment' = 'entry') => validateForm(form({ role: 'agent', team: 't', ws: 'w', targets }), kind);
+
+  it('sends a trimmed list for an agent, on entries and enrollments', () => {
+    for (const kind of ['entry', 'enrollment'] as const) {
+      const r = agent(' team-b, Team-B ,team_c', kind);
+      expect(r.ok && r.request.allowed_target_teams).toEqual(['team-b', 'Team-B', 'team_c']);
+    }
+  });
+
+  it('omits the key when blank, never sending an empty list', () => {
+    for (const blank of ['', '  ', ' , ,']) {
+      const r = agent(blank);
+      expect(r.ok && 'allowed_target_teams' in r.request).toBe(false);
+    }
+  });
+
+  it('rejects star, bad tokens and duplicates (case-sensitive)', () => {
+    expect(agent('*').ok).toBe(false);
+    expect(errorOf(form({ role: 'agent', team: 't', ws: 'w', targets: 'a,*' }))).toMatch(/blank for no limit/);
+    expect(errorOf(form({ role: 'agent', team: 't', ws: 'w', targets: 'bad team' }))).toMatch(/invalid target team/);
+    expect(errorOf(form({ role: 'agent', team: 't', ws: 'w', targets: 'a,b,a' }))).toMatch(/duplicate target team "a"/);
+  });
+
+  it('refuses a limit on any role but agent', () => {
+    for (const role of ['operator', 'observer', 'admin'] as const) {
+      expect(errorOf(form({ role, teams: role === 'admin' ? '' : '*', ws: role === 'admin' ? '' : '*', targets: 'a' })), role).toMatch(/takes no allowed target teams|invalid team/);
+    }
+    expect(errorOf(form({ role: 'admin', targets: 'a' }))).toMatch(/takes no allowed target teams/);
   });
 });
 

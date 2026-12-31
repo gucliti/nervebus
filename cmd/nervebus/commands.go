@@ -32,7 +32,7 @@ func printRawJSON(raw json.RawMessage) error {
 		return err
 	}
 	buf.WriteByte('\n')
-	_, err := os.Stdout.Write(buf.Bytes())
+	_, err := os.Stdout.Write(unescapeHTMLJSON(buf.Bytes()))
 	return err
 }
 
@@ -176,7 +176,7 @@ func parseStateFlagsGen(name string, args []string, withGen bool) (*commonOpts, 
 	traceID := fs.String("trace", "", "Optional trace_id")
 	var gen *uint64
 	if withGen {
-		gen = fs.Uint64("gen", 0, "Presence lease generation: the seq returned by `nervebus rejoin` (0 = gen0 lease)")
+		gen = fs.Uint64("gen", 0, "Presence lease generation: the seq returned by nervebus rejoin (0 = gen0 lease)")
 	}
 	if err := fs.Parse(args); err != nil {
 		return nil, "", 0, nil, err
@@ -246,17 +246,34 @@ func parseWatchKinds(raw string) ([]string, error) {
 	return out, nil
 }
 
+// watch -once exits after the replay: watchOnceFirstIdle waits for a first frame, then
+// watchOnceIdle of quiet after each frame ends the snapshot.
+const (
+	watchOnceFirstIdle = 300 * time.Millisecond
+	watchOnceIdle      = 150 * time.Millisecond
+)
+
+// watchOnceContext returns a context that ends when the idle timer fires, the timer (reset it
+// on every frame) and a stop function.
+func watchOnceContext(ctx context.Context) (context.Context, *time.Timer, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	idle := time.AfterFunc(watchOnceFirstIdle, cancel)
+	return ctx, idle, func() { idle.Stop(); cancel() }
+}
+
 func cmdWatch(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	opts := &commonOpts{fs: fs, url: envOrDefault("MSGBUS_URL", defaultBridgeURL)}
 	fs.StringVar(&opts.url, "url", opts.url, "bus-bridge URL (default 8081 local dev; use 8080 for Docker Compose)")
 	fs.StringVar(&opts.token, "token", "", "Bearer token (overrides -token-file and MSGBUS_TOKEN)")
 	fs.StringVar(&opts.tokenFile, "token-file", "", "Optional file containing Bearer token (reloaded on 401)")
+	bindEnvFileFlag(fs)
 	team := fs.String("team", "", "Only emit events whose team or to_team matches this name")
 	since := fs.Uint64("since", 0, "Start after this stream sequence (omit to use -last-n or the server default); above the stream's last seq it emits a reset frame and replays from the first visible event (wait clamps instead)")
 	lastN := fs.Uint64("last-n", 0, "Replay the last N stream events (0 = server default); N counts raw events before the token's scope filter, so fewer lines (even none) may print")
 	kinds := fs.String("kinds", "", "Comma-separated envelope kinds to include (request,response,event,artifact)")
 	timeout := fs.Duration("timeout", 0, "Exit 0 after this duration (0 = run until Ctrl+C)")
+	once := fs.Bool("once", false, "Snapshot: print the replay selected by -last-n or -since, then exit 0 once the stream is quiet (150ms after the last frame, 300ms if none arrive) instead of tailing live")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -293,7 +310,16 @@ func cmdWatch(ctx context.Context, args []string) error {
 		ctx, cancel = context.WithTimeout(ctx, *timeout)
 		defer cancel()
 	}
+	var idle *time.Timer
+	if *once {
+		var stop func()
+		ctx, idle, stop = watchOnceContext(ctx)
+		defer stop()
+	}
 	err = newStreamFollower(cli, cursor).run(ctx, func(f client.StreamFrame, reset *api.StreamResetEvent) (bool, error) {
+		if idle != nil {
+			idle.Reset(watchOnceIdle)
+		}
 		return false, emitWatchFrame(f, reset, *team, wantKinds)
 	})
 	if ctx.Err() != nil {
@@ -343,7 +369,7 @@ func writeCompactLine(raw []byte) error {
 		return permanentStream(fmt.Errorf("compact event frame: %w", err))
 	}
 	buf.WriteByte('\n')
-	return permanentStream(writeStdout(buf.Bytes()))
+	return permanentStream(writeStdout(unescapeHTMLJSON(buf.Bytes())))
 }
 
 // idleWorkingArgs parses `[idle|working] [summary...]` for heartbeat and rejoin.
@@ -480,9 +506,15 @@ func buildSendEnvelope(team, ws, agent, summary string, f sendFlags) (*bus.Envel
 }
 
 func cmdSend(ctx context.Context, args []string) error {
+	return cmdSendFrom(ctx, args, os.Stdin)
+}
+
+func cmdSendFrom(ctx context.Context, args []string, stdin io.Reader) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
 	var f sendFlags
+	var summaryFile string
+	fs.StringVar(&summaryFile, "summary-file", "", "Read the summary from this UTF-8 file (max 64 KiB, one trailing newline dropped; - reads stdin) instead of a positional summary")
 	fs.StringVar(&f.delivery, "delivery", "", "Required: queue (team work queue) | broadcast (every agent of -to-team) | direct (-to-team + -to-ws + -to)")
 	fs.StringVar(&f.toTeam, "to-team", "", "Target team (required; your own team for intra-team messages)")
 	fs.StringVar(&f.to, "to", "", "Target agent (delivery=direct only)")
@@ -518,7 +550,10 @@ func cmdSend(ctx context.Context, args []string) error {
 		}
 	})
 	applySendRelayEnv(&f, hasHop, hasMaxHops)
-	summary := strings.Join(fs.Args(), " ")
+	summary, err := summaryFromArgs(fs.Args(), summaryFile, stdin, false)
+	if err != nil {
+		return err
+	}
 	cli, err := opts.newClient(15 * time.Second)
 	if err != nil {
 		return err
@@ -531,9 +566,7 @@ func cmdSend(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return printBridgeCall(ctx, func(c context.Context) (client.PublishResponse, error) {
-		return cli.PublishEvent(c, env)
-	})
+	return printPublished(ctx, cli, env)
 }
 
 type replyFlags struct {
@@ -545,6 +578,8 @@ type replyFlags struct {
 	traceID     string
 	payloadJSON string
 	readStdin   bool
+	inFile      string
+	eventID     string
 }
 
 func parseEnvNonNegInt(key string) (int, bool) {
@@ -623,7 +658,12 @@ func stripReplyDiagnostics(raw []byte) []byte {
 
 // parseReplyStdin reads exactly one envelope from reply -stdin input: either a bare envelope
 // or `nervebus wait` output holding a single message. Anything else fails closed.
-func parseReplyStdin(raw []byte) (bus.Envelope, error) {
+func parseReplyStdin(raw []byte) (bus.Envelope, error) { return parseReplyStdinFor(raw, "") }
+
+// parseReplyStdinFor is parseReplyStdin with an optional -event-id: the wait output may then
+// hold several messages and exactly one of them must carry that envelope id, and a bare
+// envelope must carry it too. Without a wanted id the input must be a single message.
+func parseReplyStdinFor(raw []byte, wantID string) (bus.Envelope, error) {
 	var env bus.Envelope
 	body := stripReplyDiagnostics(raw)
 	if len(bytes.TrimSpace(body)) == 0 {
@@ -646,18 +686,49 @@ func parseReplyStdin(raw []byte) (bus.Envelope, error) {
 		if err := json.Unmarshal(doc, &res); err != nil {
 			return env, err
 		}
-		if len(res.Messages) != 1 {
-			return env, fmt.Errorf("wait output holds %d messages; pass exactly one envelope (for example jq -c '.messages[0].envelope')", len(res.Messages))
+		idx, err := pickReplyMessage(res.Messages, wantID)
+		if err != nil {
+			return env, err
 		}
-		doc = res.Messages[0].Envelope
+		doc = res.Messages[idx].Envelope
 		if _, err := replyJSONObject(doc); err != nil {
-			return env, fmt.Errorf("messages[0].envelope: %w", err)
+			return env, fmt.Errorf("messages[%d].envelope: %w", idx, err)
 		}
 	}
 	if err := json.Unmarshal(doc, &env); err != nil {
 		return env, err
 	}
+	if wantID != "" && env.ID != wantID {
+		return env, fmt.Errorf("stdin envelope id %q does not match -event-id %q", env.ID, wantID)
+	}
 	return env, nil
+}
+
+// pickReplyMessage returns the index of the one message to answer. Without a wanted id there
+// must be exactly one; with one, exactly one message must carry that envelope id.
+func pickReplyMessage(msgs []waitItem, wantID string) (int, error) {
+	if wantID == "" {
+		if len(msgs) != 1 {
+			return 0, fmt.Errorf("wait output holds %d messages; pass exactly one envelope (select one with -event-id <id>, or jq -c '.messages[N].envelope')", len(msgs))
+		}
+		return 0, nil
+	}
+	var hits []int
+	for i, m := range msgs {
+		var head struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(m.Envelope, &head) == nil && head.ID == wantID {
+			hits = append(hits, i)
+		}
+	}
+	switch len(hits) {
+	case 1:
+		return hits[0], nil
+	case 0:
+		return 0, fmt.Errorf("no message with id %s in stdin (%d messages)", wantID, len(msgs))
+	}
+	return 0, fmt.Errorf("%d messages with id %s in stdin; pass exactly one", len(hits), wantID)
 }
 
 // replyJSONObject checks that doc is a JSON object and returns its top-level keys.
@@ -670,6 +741,31 @@ func replyJSONObject(doc json.RawMessage) (map[string]json.RawMessage, error) {
 		return nil, err
 	}
 	return obj, nil
+}
+
+// readReplySource parses the message being answered from -in <file> or stdin.
+func readReplySource(f replyFlags, stdin io.Reader) (bus.Envelope, error) {
+	src, label := stdin, "-stdin"
+	if f.inFile != "" {
+		file, err := os.Open(f.inFile)
+		if err != nil {
+			return bus.Envelope{}, fmt.Errorf("-in %q: %w", f.inFile, err)
+		}
+		defer file.Close()
+		src, label = file, fmt.Sprintf("-in %q", f.inFile)
+	}
+	raw, err := io.ReadAll(io.LimitReader(src, maxReplyStdinBytes+1))
+	if err != nil {
+		return bus.Envelope{}, err
+	}
+	if len(raw) > maxReplyStdinBytes {
+		return bus.Envelope{}, fmt.Errorf("parse %s envelope: exceeds %d byte limit", label, maxReplyStdinBytes)
+	}
+	parsed, err := parseReplyStdinFor(raw, f.eventID)
+	if err != nil {
+		return bus.Envelope{}, fmt.Errorf("parse %s envelope: %w", label, err)
+	}
+	return parsed, nil
 }
 
 func loadReplyOrigin(f replyFlags, stdin io.Reader) (bus.Envelope, error) {
@@ -697,19 +793,12 @@ func loadReplyOrigin(f replyFlags, stdin io.Reader) (bus.Envelope, error) {
 		orig.ReplyTo = &bus.ReplyTo{Team: rtTeam, WS: rtWS, Agent: rtAgent, CorrID: rtCorr, Mode: rtMode}
 	}
 	orig.NoReply = os.Getenv("MSGBUS_NO_REPLY") == "1"
-	if !f.readStdin {
+	if !f.readStdin && f.inFile == "" {
 		return orig, nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(stdin, maxReplyStdinBytes+1))
+	parsed, err := readReplySource(f, stdin)
 	if err != nil {
 		return orig, err
-	}
-	if len(raw) > maxReplyStdinBytes {
-		return orig, fmt.Errorf("parse -stdin envelope: exceeds %d byte limit", maxReplyStdinBytes)
-	}
-	parsed, err := parseReplyStdin(raw)
-	if err != nil {
-		return orig, fmt.Errorf("parse -stdin envelope: %w", err)
 	}
 	orig.ID = firstNonEmpty(orig.ID, parsed.ID)
 	orig.TraceID = firstNonEmpty(orig.TraceID, parsed.TraceID)
@@ -751,6 +840,58 @@ func applyReplyOverrides(env *bus.Envelope, f replyFlags) {
 	}
 }
 
+// validateReplyFlags checks the flag combinations before anything is read or sent.
+func validateReplyFlags(f replyFlags) error {
+	if f.readStdin && f.inFile != "" {
+		return errors.New("-stdin and -in are mutually exclusive")
+	}
+	if f.eventID != "" && !f.readStdin && f.inFile == "" {
+		return errors.New("-event-id requires -stdin or -in")
+	}
+	return validateReplyRoute(f)
+}
+
+// validateReplyRoute fails closed on a route override that would mix the original sender's
+// address into it: a direct override names team, workspace and agent together, a queue or
+// broadcast override names the team, and any of them needs an explicit -delivery.
+func validateReplyRoute(f replyFlags) error {
+	if f.delivery == "" && f.toTeam == "" && f.toWS == "" && f.to == "" {
+		return nil
+	}
+	switch f.delivery {
+	case "":
+		return errors.New("-to-team, -to-ws and -to need an explicit -delivery: use -delivery direct with all of -to-team, -to-ws and -to, or -delivery queue|broadcast with -to-team")
+	case bus.DeliveryDirect:
+		var missing []string
+		for _, p := range []struct{ flag, val string }{{"-to-team", f.toTeam}, {"-to-ws", f.toWS}, {"-to", f.to}} {
+			if p.val == "" {
+				missing = append(missing, p.flag)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("a direct reply override needs -to-team, -to-ws and -to together (missing %s); the request's sender address is never mixed in. Omit all of -delivery, -to-team, -to-ws and -to to answer the sender", strings.Join(missing, ", "))
+		}
+	case bus.DeliveryQueue, bus.DeliveryBroadcast:
+		if f.toTeam == "" {
+			return fmt.Errorf("-delivery %s needs -to-team (the request's sender team is never assumed)", f.delivery)
+		}
+		if f.toWS != "" || f.to != "" {
+			return fmt.Errorf("-to-ws and -to only address an agent with -delivery direct, not %s", f.delivery)
+		}
+	default:
+		return fmt.Errorf("unknown -delivery %q (queue|broadcast|direct)", f.delivery)
+	}
+	return nil
+}
+
+// refuseSelfDirect stops a direct reply addressed to the caller's own identity.
+func refuseSelfDirect(env *bus.Envelope, team, ws, agent string) error {
+	if env.Delivery == bus.DeliveryDirect && env.ToTeam != "" && env.ToTeam == team && env.ToWS == ws && env.To == agent {
+		return fmt.Errorf("refusing direct reply to yourself (%s/%s/%s)", team, ws, agent)
+	}
+	return nil
+}
+
 func cmdReply(ctx context.Context, args []string) error {
 	return cmdReplyFrom(ctx, args, os.Stdin)
 }
@@ -759,15 +900,26 @@ func cmdReplyFrom(ctx context.Context, args []string, stdin io.Reader) error {
 	fs := flag.NewFlagSet("reply", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
 	var f replyFlags
+	var summaryFile string
+	fs.StringVar(&summaryFile, "summary-file", "", "Read the reply summary from this UTF-8 file (max 64 KiB, one trailing newline dropped; - reads stdin, so not with -stdin) instead of a positional summary")
 	fs.StringVar(&f.delivery, "delivery", "", "Override reply delivery (queue|broadcast|direct); default follows reply_to.mode, else the request's delivery (a broadcast request is answered direct to its sender)")
-	fs.StringVar(&f.toTeam, "to-team", "", "Override reply target team")
-	fs.StringVar(&f.to, "to", "", "Override reply target agent (delivery=direct)")
-	fs.StringVar(&f.toWS, "to-ws", "", "Override reply target workspace (delivery=direct)")
+	fs.StringVar(&f.toTeam, "to-team", "", "Override reply target team (with -delivery direct, give all of -to-team, -to-ws and -to)")
+	fs.StringVar(&f.to, "to", "", "Override reply target agent (direct only; needs -to-team and -to-ws too)")
+	fs.StringVar(&f.toWS, "to-ws", "", "Override reply target workspace (direct only; needs -to-team and -to too)")
 	fs.StringVar(&f.corrID, "corr", "", "Correlation ID (defaults to MSGBUS_CORR_ID or MSGBUS_EVENT_ID)")
 	fs.StringVar(&f.traceID, "trace", "", "Trace ID (defaults to MSGBUS_TRACE_ID)")
 	fs.StringVar(&f.payloadJSON, "payload", "", "Optional JSON payload")
-	fs.BoolVar(&f.readStdin, "stdin", false, "Read the original message from stdin: a bare envelope JSON or one-message `wait` output (a captured file may keep leading/trailing warning:/hint:/notice: lines; max 128 KiB)")
+	fs.StringVar(&f.eventID, "event-id", "", "With -stdin or -in: answer the message with this envelope id out of a multi-message wait -max output (a bare envelope must carry it); fails closed on no match or more than one")
+	fs.StringVar(&f.inFile, "in", "", "Read the original message from this file (a wait -out file: bare envelope or wait output, same rules and 128 KiB limit as -stdin), leaving stdin free for -summary-file -; not with -stdin")
+	fs.BoolVar(&f.readStdin, "stdin", false, "Read the original message from stdin: a bare envelope JSON or one-message wait output (a captured file may keep leading/trailing warning:/hint:/notice: lines; max 128 KiB)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := validateReplyFlags(f); err != nil {
+		return err
+	}
+	summary, err := summaryFromArgs(fs.Args(), summaryFile, stdin, f.readStdin)
+	if err != nil {
 		return err
 	}
 	orig, err := loadReplyOrigin(f, stdin)
@@ -785,21 +937,21 @@ func cmdReplyFrom(ctx context.Context, args []string, stdin io.Reader) error {
 	if err != nil {
 		return err
 	}
-	summary := strings.Join(fs.Args(), " ")
 	env, ok := runner.BuildReplyEnvelope(team, ws, agent, &orig, []byte(summary))
 	if !ok {
 		return fmt.Errorf("reply summary is required")
 	}
 	applyReplyOverrides(env, f)
+	if err := refuseSelfDirect(env, team, ws, agent); err != nil {
+		return err
+	}
 	if f.payloadJSON != "" {
 		if err := bus.ValidatePayload(json.RawMessage(f.payloadJSON)); err != nil {
 			return fmt.Errorf("invalid -payload JSON: %w", err)
 		}
 		env.Payload = json.RawMessage(f.payloadJSON)
 	}
-	return printBridgeCall(ctx, func(c context.Context) (client.PublishResponse, error) {
-		return cli.PublishEvent(c, env)
-	})
+	return printPublished(ctx, cli, env)
 }
 
 // waitTarget is the team or direct (team+ws+agent) target a wait matches against.
@@ -813,6 +965,9 @@ type waitTarget struct {
 	// AutoRejoin lets wait publish one rejoin per invocation when a heartbeat is rejected
 	// for a released or stale lease, then continue with the returned generation.
 	AutoRejoin bool
+	// legacyHeartbeat makes heartbeats carry state idle and a summary, for a bridge that
+	// predates keepalive-only heartbeats. It is set once, on that bridge's first rejection.
+	legacyHeartbeat bool
 }
 
 // waitItem and waitResult keep the wait output shape: {consumer,max_deliver,messages:[{seq,subject,envelope}]}.
@@ -973,9 +1128,31 @@ type waitStreamInfo struct {
 // waitViaSSESince follows the stream from sinceSeq until a message matches. An optional
 // info receives the follower's reconnect and reset counts.
 func waitViaSSESince(ctx context.Context, cli *client.Client, q waitTarget, corr string, sinceSeq uint64, minTS time.Time, info ...*waitStreamInfo) (waitResult, error) {
-	var matched *waitItem
+	return waitViaSSEMax(ctx, cli, q, corr, sinceSeq, minTS, 1, info...)
+}
+
+// waitDrainGap is how long wait -max N keeps listening after the latest frame once a first
+// message matched, to pick up the rest of a burst.
+var waitDrainGap = 50 * time.Millisecond
+
+// waitViaSSEMax is waitViaSSESince returning up to maxMsgs matching messages. With maxMsgs 1
+// it returns on the first match. With more, it keeps reading after the first match until
+// maxMsgs matched or the stream stays quiet for waitDrainGap, and returns what it has.
+func waitViaSSEMax(ctx context.Context, cli *client.Client, q waitTarget, corr string, sinceSeq uint64, minTS time.Time, maxMsgs int, info ...*waitStreamInfo) (waitResult, error) {
+	var matched []waitItem
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var gap *time.Timer
+	defer func() {
+		if gap != nil {
+			gap.Stop()
+		}
+	}()
 	f := newStreamFollower(cli, client.StreamCursor{SinceSeq: &sinceSeq})
-	err := f.run(ctx, func(fr client.StreamFrame, _ *api.StreamResetEvent) (bool, error) {
+	err := f.run(runCtx, func(fr client.StreamFrame, _ *api.StreamResetEvent) (bool, error) {
+		if gap != nil {
+			gap.Reset(waitDrainGap) // any frame counts as the stream still being busy
+		}
 		if fr.Event != "msg" {
 			return false, nil
 		}
@@ -986,14 +1163,20 @@ func waitViaSSESince(ctx context.Context, cli *client.Client, q waitTarget, corr
 		if !matchWaitEnvelope(&env, q, corr, minTS) {
 			return false, nil
 		}
-		matched = &waitItem{Seq: fr.Seq, Envelope: fr.Data}
-		return true, nil
+		matched = append(matched, waitItem{Seq: fr.Seq, Envelope: fr.Data})
+		if len(matched) >= maxMsgs {
+			return true, nil
+		}
+		if gap == nil {
+			gap = time.AfterFunc(waitDrainGap, cancel)
+		}
+		return false, nil
 	})
 	if len(info) > 0 && info[0] != nil {
 		*info[0] = waitStreamInfo{reconnects: f.reconnects, resets: f.resets}
 	}
-	if matched != nil {
-		return waitResult{Messages: []waitItem{*matched}}, nil
+	if len(matched) > 0 {
+		return waitResult{Messages: matched}, nil
 	}
 	return waitResult{}, err
 }
@@ -1112,30 +1295,45 @@ func isPermanent4xx(err error) bool {
 }
 
 func sendWaitHeartbeat(ctx context.Context, cli *client.Client, q waitTarget, errOut io.Writer) bool {
-	ok, _ := waitHeartbeatAttempt(ctx, cli, q, errOut, true)
+	ok, _ := waitHeartbeatAttempt(ctx, cli, &q, errOut, true)
 	return ok
 }
 
-// waitHeartbeatAttempt publishes one heartbeat (one EOF retry) and reports whether the
-// presence loop should keep running, plus the error (nil on success). The rejoin hint is
-// printed only when the caller cannot auto-rejoin.
-func waitHeartbeatAttempt(ctx context.Context, cli *client.Client, q waitTarget, errOut io.Writer, suggestRejoin bool) (bool, error) {
+// publishWaitHeartbeat sends one heartbeat, retrying once on EOF. By default it is a
+// keepalive (no state, no summary): it renews the lease and never overwrites a state the
+// agent set with `nervebus state`.
+func publishWaitHeartbeat(ctx context.Context, cli *client.Client, q *waitTarget) error {
 	env := &bus.Envelope{
-		Team:      q.AgentTeam,
-		WS:        q.WS,
-		From:      q.Agent,
-		Kind:      bus.KindEvent,
-		EventType: bus.EventTypeHeartbeat,
-		State:     bus.StateIdle,
-		Summary:   "wait idle heartbeat",
-
+		Team:        q.AgentTeam,
+		WS:          q.WS,
+		From:        q.Agent,
+		Kind:        bus.KindEvent,
+		EventType:   bus.EventTypeHeartbeat,
 		PresenceGen: q.PresenceGen,
+	}
+	if q.legacyHeartbeat {
+		env.State = bus.StateIdle
+		env.Summary = "wait idle heartbeat"
 	}
 	_, err := cli.PublishEvent(ctx, env)
 	if errors.Is(err, io.EOF) && ctx.Err() == nil {
 		// A keep-alive connection the server closed between heartbeats: a heartbeat is
 		// idempotent, so one retry on a fresh connection is safe.
 		_, err = cli.PublishEvent(ctx, env)
+	}
+	return err
+}
+
+// waitHeartbeatAttempt publishes one heartbeat (one EOF retry) and reports whether the
+// presence loop should keep running, plus the error (nil on success). The rejoin hint is
+// printed only when the caller cannot auto-rejoin.
+func waitHeartbeatAttempt(ctx context.Context, cli *client.Client, q *waitTarget, errOut io.Writer, suggestRejoin bool) (bool, error) {
+	err := publishWaitHeartbeat(ctx, cli, q)
+	if err != nil && !q.legacyHeartbeat && ctx.Err() == nil && strings.Contains(err.Error(), "requires state idle or working") {
+		// An older bridge refuses a heartbeat without a state: send idle heartbeats for
+		// the rest of this wait, without a warning.
+		q.legacyHeartbeat = true
+		err = publishWaitHeartbeat(ctx, cli, q)
 	}
 	if err == nil {
 		return true, nil
@@ -1164,7 +1362,7 @@ type waitLease struct {
 }
 
 func (l *waitLease) beat(ctx context.Context) bool {
-	ok, err := waitHeartbeatAttempt(ctx, l.cli, l.q, l.errOut, !l.q.AutoRejoin)
+	ok, err := waitHeartbeatAttempt(ctx, l.cli, &l.q, l.errOut, !l.q.AutoRejoin)
 	if ok || err == nil || ctx.Err() != nil || !l.q.AutoRejoin || l.rejoined || !isLeaseError(err) {
 		return ok
 	}
@@ -1186,7 +1384,7 @@ func (l *waitLease) beat(ctx context.Context) bool {
 		l.q.PresenceGen = res.Seq
 	}
 	_, _ = fmt.Fprintf(l.errOut, "notice: wait rejoined after a released or stale lease (presence_gen %d)\n", l.q.PresenceGen)
-	retryOK, _ := waitHeartbeatAttempt(ctx, l.cli, l.q, l.errOut, false)
+	retryOK, _ := waitHeartbeatAttempt(ctx, l.cli, &l.q, l.errOut, false)
 	return retryOK
 }
 
@@ -1247,11 +1445,35 @@ func waitPresenceLoop(ctx context.Context, cli *client.Client, q waitTarget, int
 	}, nil
 }
 
+// saveWaitMatchCursor persists the highest returned seq, so the next wait resumes after the
+// whole batch.
 func saveWaitMatchCursor(path, epoch string, res waitResult) error {
-	if path == "" || len(res.Messages) == 0 || res.Messages[0].Seq == 0 {
+	var last uint64
+	for _, m := range res.Messages {
+		last = max(last, m.Seq)
+	}
+	if path == "" || last == 0 {
 		return nil
 	}
-	return writeWaitCursor(path, epoch, res.Messages[0].Seq)
+	return writeWaitCursor(path, epoch, last)
+}
+
+// emitWaitResult prints the wait result and, with out set, first writes the same bytes to
+// that file. The file lands before the stdout line, so a host woken by the output can read it.
+// A failed write returns an error with nothing printed and the cursor untouched, so the
+// message is seen again by the next wait.
+func emitWaitResult(res waitResult, out string) error {
+	data, err := marshalIndented(res)
+	if err != nil {
+		return err
+	}
+	if out != "" {
+		if err := writeFileAtomic(expandOutSeq(out, res), data, "out"); err != nil {
+			return err
+		}
+	}
+	_, err = os.Stdout.Write(data)
+	return err
 }
 
 type waitFlags struct {
@@ -1264,6 +1486,8 @@ type waitFlags struct {
 	presenceInterval time.Duration
 	presenceGen      uint64
 	rejoin           bool
+	out              string
+	maxMsgs          int
 	timeout          time.Duration
 	hasSince         bool
 	hasPresence      bool
@@ -1278,11 +1502,16 @@ func parseWaitFlags(args []string) (*waitFlags, error) {
 	fs.DurationVar(&w.sinceAgo, "since-ago", 2*time.Minute, "When -corr is set and neither -since nor a readable -cursor-file sets the start, check recent events within this window so fast replies are not missed (0 = future only); the lookback also scans at most the last 200 stream events")
 	fs.StringVar(&w.cursorFile, "cursor-file", "", "Persist the last matched stream seq here (written after every match, also with -since) and resume strictly after it. A readable file wins over -since-ago; an explicit -since wins over the file (single writer)")
 	fs.DurationVar(&w.presenceInterval, "presence-interval", runner.DefaultPresenceInterval, "Idle heartbeat interval during direct wait (team+ws+agent only; 0 disables); gen0 unless -presence-gen is set")
-	fs.Uint64Var(&w.presenceGen, "presence-gen", 0, "Lease generation for the presence heartbeats: the seq printed by `nervebus rejoin` (0 = gen0 lease)")
+	fs.Uint64Var(&w.presenceGen, "presence-gen", 0, "Lease generation for the presence heartbeats: the seq printed by nervebus rejoin (0 = gen0 lease)")
 	fs.BoolVar(&w.rejoin, "rejoin", false, "On a released or stale lease heartbeat (400), publish one rejoin and continue with its generation (direct identity only; at most once per wait; conflicts with -presence-gen)")
+	fs.StringVar(&w.out, "out", "", "Also write the matched JSON (exactly what is printed) to this file, atomically with mode 0600, before printing it; the directory is checked at startup, and a timeout or error leaves an existing file untouched. {seq} in the file name becomes the highest returned seq (wake-{seq}.json), so a re-armed wait never overwrites the previous wake. Feed the file to reply -in <file>")
+	fs.IntVar(&w.maxMsgs, "max", 1, "Return up to N matching messages (1-50). Above 1, wait keeps listening after the first match until N matched or the stream is quiet for 50ms, and -cursor-file advances to the last returned seq. reply -in <file> (or -stdin) answers one message of the burst: pick it with -event-id")
 	fs.DurationVar(&w.timeout, "timeout", 0, "Overall wait timeout (0 = wait until Ctrl+C; exits non-zero on timeout)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+	if w.maxMsgs < 1 || w.maxMsgs > 50 {
+		return nil, fmt.Errorf("-max must be between 1 and 50, got %d", w.maxMsgs)
 	}
 	fs.Visit(func(f *flag.Flag) {
 		w.hasSince = w.hasSince || f.Name == "since"
@@ -1300,6 +1529,9 @@ func parseWaitFlags(args []string) (*waitFlags, error) {
 func cmdWait(ctx context.Context, args []string) error {
 	w, err := parseWaitFlags(args)
 	if err != nil {
+		return err
+	}
+	if err := validateOutPath(w.out); err != nil {
 		return err
 	}
 	cli, err := w.opts.newClient(15 * time.Second)
@@ -1332,14 +1564,14 @@ func cmdWait(ctx context.Context, args []string) error {
 	}
 	defer stopHB()
 	var info waitStreamInfo
-	res, err := waitViaSSESince(ctx, cli, q, w.corr, startSeq, minTS, &info)
+	res, err := waitViaSSEMax(ctx, cli, q, w.corr, startSeq, minTS, w.maxMsgs, &info)
 	if err != nil {
 		return err
 	}
 	// Stop the heartbeats before printing so their stderr lines cannot interleave with the JSON
 	// when a host merges stderr into stdout; the deferred stopHB covers the error paths.
 	stopHB()
-	if err := printJSON(res); err != nil {
+	if err := emitWaitResult(res, w.out); err != nil {
 		return err
 	}
 	// Persist only after the matched message was printed; timeout/no-match never touches the file.

@@ -214,9 +214,26 @@ function dedupFilePath(url, team, ws, agent) {
   return dir ? pathJoin(dir, `nervebus-dedup-${base}.jsonl`) : pathJoin(tmpdir(), `nervebus-dedup-${base}.jsonl`)
 }
 
+// decodeErrorBody shows a bridge error body {"error":"text"} (the only key) as its text, so the
+// \u003e escapes and the JSON wrapper do not reach the model; any other body is kept as received.
+function decodeErrorBody(body) {
+  try {
+    const parsed = JSON.parse(body)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const keys = Object.keys(parsed)
+      const text = parsed.error
+      if (keys.length === 1 && keys[0] === 'error' && typeof text === 'string' && text.trim()) return text.trim()
+    }
+  } catch {
+    // not JSON, or cut at the display limit: keep the raw text
+  }
+  return body
+}
+
 class HttpError extends Error {
   constructor(status, body) {
-    super(`HTTP ${status}${body ? `: ${body}` : ''}`)
+    const shown = decodeErrorBody(body.trim()).slice(0, 200).replace(/\s+/g, ' ').trim()
+    super(`HTTP ${status}${shown ? `: ${shown}` : ''}`)
     this.status = status
   }
 }
@@ -225,7 +242,7 @@ async function fetchJson(url, init) {
   const res = await fetch(url, init)
   const text = await res.text()
   if (!res.ok) {
-    throw new HttpError(res.status, text.slice(0, 200).replace(/\s+/g, ' ').trim())
+    throw new HttpError(res.status, text)
   }
   try {
     return JSON.parse(text)
@@ -265,10 +282,10 @@ function formatPayloadBlock(payload) {
 }
 
 const REPLY_GUIDANCE =
-  "Reply ONCE via the nervebus_reply tool (auto-routes reply_to). Pass reply_to_id=<the id= value above, evt_...> when several messages are pending. Put structured JSON in the tool's payload argument, never inside summary. If the body says no reply is needed (or is a pure receipt, Rule 8), do NOT reply (the body wins over this footer). If forwarding/delegating a relay via nervebus_send, pass parent_id=<this id> and do NOT also call nervebus_reply — let the final agent reply."
+  "Reply ONCE via the nervebus_reply tool (auto-routes reply_to). Pass reply_to_id=<the id= value above, evt_...> when several messages are pending. Put structured JSON in the tool's payload argument, never inside summary. If the body says no reply is needed (or is a pure receipt, Rule 8), do NOT reply (the body wins over this footer). If forwarding/delegating a relay via nervebus_send, pass parent_id=<this id> with inherit_reply_to=true (keeps the original reply_to) and do NOT also call nervebus_reply — let the final agent reply."
 
 const FORWARD_NOTE =
-  'reply_to is not the sender: nervebus_reply (reply_to_id=<id>) answers reply_to directly; to forward the work instead, call nervebus_send with parent_id=<id> and send no reply.'
+  'reply_to is not the sender: nervebus_reply (reply_to_id=<id>) answers reply_to directly; to forward the work instead, call nervebus_send with parent_id=<id> and inherit_reply_to=true, and send no reply.'
 
 // formatHop shows the hop budget once a relay has started (hop > 0) or when it is not the default.
 function formatHop(env) {
@@ -282,6 +299,12 @@ function replyToElsewhere(env) {
   const rt = env.reply_to
   if (!rt) return false
   return rt.team !== env.team || (!!rt.ws && rt.ws !== env.ws) || (!!rt.agent && rt.agent !== env.from)
+}
+
+// hopBudgetExhausted reports a message that can be neither answered nor forwarded: a reply or
+// a relay is hop+1, and the bridge refuses hop >= max_hops.
+function hopBudgetExhausted(env) {
+  return (env.hop ?? 0) + 1 >= (env.max_hops && env.max_hops > 0 ? env.max_hops : DEFAULT_MAX_HOPS)
 }
 
 function formatHeader(src, self, meta) {
@@ -313,9 +336,15 @@ function formatIncoming(env, self) {
     lines.push('Receipt/event — do not reply unless the body asks a question or requests work/a reply (Rule 8).')
     lines.push(`Format (if replying): ${formatBody}`)
   } else {
-    lines.push(REPLY_GUIDANCE)
-    if (replyToElsewhere(env)) lines.push(FORWARD_NOTE)
-    lines.push(`Format: ${formatBody}`)
+    if (hopBudgetExhausted(env)) {
+      lines.push(`Hop budget reached (hop=${env.hop ?? 0}/${env.max_hops && env.max_hops > 0 ? env.max_hops : DEFAULT_MAX_HOPS}): do not call nervebus_reply or forward with parent_id=<id>; any further hop would exceed max_hops.`)
+    } else {
+      // The relay note comes first: reply_to is elsewhere, so "Reply ONCE" must not read as
+      // an order to answer the sender.
+      if (replyToElsewhere(env)) lines.push(FORWARD_NOTE)
+      lines.push(REPLY_GUIDANCE)
+      lines.push(`Format: ${formatBody}`)
+    }
   }
   return lines.join('\n')
 }
@@ -357,6 +386,10 @@ function createConnection(agent, config) {
     repliedOrder: [],
     noReplyIds: new Set(),
     noReplyOrder: [],
+    forwardedIds: new Set(),
+    forwardedOrder: [],
+    hopExhaustedIds: new Set(),
+    hopExhaustedOrder: [],
     inFlightReplyIds: new Set(),
     alive: true,
   }
@@ -473,12 +506,19 @@ function enqueueIncoming(conn, env) {
   return { rollback, evicted }
 }
 
-// queueForReply makes env replyable. A no_reply message never enters the pending-reply queue,
-// so nervebus_reply cannot pick it; its id is remembered to give a precise refusal.
+// queueForReply makes env replyable. A no_reply message and a message with no hop budget left
+// never enter the pending-reply queue, so a default nervebus_reply cannot pick them or be blocked
+// by them; their ids are remembered to give a precise refusal.
 function queueForReply(conn, env) {
-  if (!env.no_reply) return enqueueIncoming(conn, env)
-  recordNoReplyId(conn, env.id)
-  return { rollback: () => {}, evicted: [] }
+  if (env.no_reply) {
+    recordNoReplyId(conn, env.id)
+    return { rollback: () => {}, evicted: [] }
+  }
+  if (hopBudgetExhausted(env)) {
+    rememberBoundedId(conn.hopExhaustedIds, conn.hopExhaustedOrder, env.id)
+    return { rollback: () => {}, evicted: [] }
+  }
+  return enqueueIncoming(conn, env)
 }
 
 function selectReplyTarget(conn, replyToId) {
@@ -486,11 +526,17 @@ function selectReplyTarget(conn, replyToId) {
     if (conn.noReplyIds.has(replyToId)) {
       throw new Error(`Nervebus message ${replyToId} is marked no_reply; do not reply to it`)
     }
+    if (conn.hopExhaustedIds.has(replyToId)) {
+      throw new Error(`Hop budget exhausted for Nervebus message ${replyToId} (hop+1 >= max_hops): do not reply to it or forward it`)
+    }
     if (conn.inFlightReplyIds.has(replyToId)) {
       throw new Error(`Reply already in progress for Nervebus message ${replyToId}`)
     }
     if (conn.repliedIds.has(replyToId)) {
       throw new Error(`Already replied to Nervebus message ${replyToId}`)
+    }
+    if (conn.forwardedIds.has(replyToId)) {
+      throw new Error(`Already forwarded Nervebus message ${replyToId}; let the final recipient reply`)
     }
     const pending = conn.pendingReplies.find((entry) => entry.id === replyToId)
     if (pending) return pending
@@ -507,6 +553,18 @@ function selectReplyTarget(conn, replyToId) {
 
 function commitReplyTarget(conn, original) {
   recordRepliedId(conn, original.id)
+  removePending(conn, original)
+}
+
+// consumeForwarded takes a relay parent that was forwarded with inherit_reply_to out of the
+// pending replies: the final recipient answers it, so a later nervebus_reply must neither pick
+// it by default nor answer it by id.
+function consumeForwarded(conn, parent) {
+  rememberBoundedId(conn.forwardedIds, conn.forwardedOrder, parent.id)
+  removePending(conn, parent)
+}
+
+function removePending(conn, original) {
   const index = conn.pendingReplies.findIndex(
     (entry) => entry === original || (Boolean(original.id) && entry.id === original.id),
   )
@@ -514,6 +572,56 @@ function commitReplyTarget(conn, original) {
   if (conn.lastIncoming === original || (Boolean(original.id) && conn.lastIncoming?.id === original.id)) {
     conn.lastIncoming = conn.pendingReplies.length > 0 ? conn.pendingReplies[conn.pendingReplies.length - 1] : null
   }
+}
+
+// ReplyCarry is the reply state a rejoin of the same url+identity keeps: a message already
+// shown to the model stays repliable by id, and an answered or forwarded one stays refused.
+// An explicit leave drops it. Carries live per connections map and per session id.
+const replyCarryByConnections = new WeakMap()
+
+function replyCarryFor(connections) {
+  let carry = replyCarryByConnections.get(connections)
+  if (!carry) {
+    carry = new Map()
+    replyCarryByConnections.set(connections, carry)
+  }
+  return carry
+}
+
+function carryKey(url, team, ws, agent) {
+  return [url, team, ws, agent].join('\u0000')
+}
+
+function captureReplyCarry(conn, connections) {
+  if (!conn || !connections) return
+  replyCarryFor(connections).set(conn.id, {
+    key: carryKey(conn.url, conn.team, conn.ws, conn.agentName),
+    lastIncoming: conn.lastIncoming,
+    pendingReplies: conn.pendingReplies.slice(),
+    repliedIds: conn.repliedOrder.slice(),
+    noReplyIds: conn.noReplyOrder.slice(),
+    forwardedIds: conn.forwardedOrder.slice(),
+    hopExhaustedIds: conn.hopExhaustedOrder.slice(),
+  })
+}
+
+// restoreReplyCarry seeds a fresh connection with the carried reply state when it is the same
+// identity, and always consumes the carry.
+function restoreReplyCarry(conn, connections) {
+  const carries = replyCarryFor(connections)
+  const carry = carries.get(conn.id)
+  carries.delete(conn.id)
+  if (!carry || carry.key !== carryKey(conn.url, conn.team, conn.ws, conn.agentName)) return
+  conn.lastIncoming = carry.lastIncoming
+  conn.pendingReplies = carry.pendingReplies.slice()
+  for (const id of carry.repliedIds) rememberBoundedId(conn.repliedIds, conn.repliedOrder, id)
+  for (const id of carry.noReplyIds) rememberBoundedId(conn.noReplyIds, conn.noReplyOrder, id)
+  for (const id of carry.forwardedIds) rememberBoundedId(conn.forwardedIds, conn.forwardedOrder, id)
+  for (const id of carry.hopExhaustedIds) rememberBoundedId(conn.hopExhaustedIds, conn.hopExhaustedOrder, id)
+}
+
+function clearReplyCarry(connections, agentId) {
+  if (connections && agentId) replyCarryFor(connections).delete(agentId)
 }
 
 function eventSignals(conn, externalSignal, timeoutMs) {
@@ -646,7 +754,7 @@ async function runHubLoop(ctx, conn) {
       })
       if (!res.ok) {
         const text = await res.text()
-        throw new HttpError(res.status, text.slice(0, 200).replace(/\s+/g, ' ').trim())
+        throw new HttpError(res.status, text)
       }
       markConnHealthy(ctx, conn)
       backoff = 1_000
@@ -752,8 +860,10 @@ async function handlePollError(ctx, conn, err, backoff) {
 
 async function leaveSession(ctx, conn, options = {}) {
   if (!conn || !conn.alive) return
-  conn.alive = false
   const connections = options.connections ?? conn.connections
+  if (options.captureReplyCarry) captureReplyCarry(conn, connections)
+  else clearReplyCarry(connections, conn.id)
+  conn.alive = false
   if (connections?.get(conn.id) === conn) connections.delete(conn.id)
   conn.abort.abort()
   if (conn.hubAckTimer) clearInterval(conn.hubAckTimer)
@@ -847,7 +957,7 @@ async function joinSession(ctx, connections, agent, options = {}) {
   const ws = sanitizeToken(who.default_ws || options.ws || process.env.MSGBUS_WS || team, team)
   const agentName = sanitizeToken(who.name || options.agent || process.env.MSGBUS_AGENT || `dsh-${hostname()}`, 'dsh_agent')
 
-  await leaveSession(ctx, connections.get(agent.id), { connections, quiet: true })
+  await leaveSession(ctx, connections.get(agent.id), { connections, quiet: true, captureReplyCarry: true })
   assertCurrentJoin(options)
   const conn = createConnection(agent, { url, token, team, ws, agent: agentName })
   conn.ctx = ctx
@@ -855,6 +965,7 @@ async function joinSession(ctx, connections, agent, options = {}) {
   const dedup = new DurableDedup(dedupFilePath(url, team, ws, agentName), (message) => log(ctx, 'warn', message))
   for (const id of dedup.loaded) rememberBoundedId(conn.seenIds, conn.seenOrder, id)
   conn.dedup = dedup
+  restoreReplyCarry(conn, connections)
 
   try {
     await hubJoin(conn)
@@ -988,7 +1099,35 @@ const publishResultSchema = {
     subject: { type: 'string' },
     seq: { type: 'number' },
     duplicate: { type: 'boolean' },
+    // The metadata nervebus_send / nervebus_reply actually published; each key appears only
+    // when it has a value (no_reply only when true).
+    kind: { type: 'string' },
+    delivery: { type: 'string' },
+    to_team: { type: 'string' },
+    to_ws: { type: 'string' },
+    to: { type: 'string' },
+    trace_id: { type: 'string' },
+    corr_id: { type: 'string' },
+    parent_id: { type: 'string' },
+    hop: { type: 'number' },
+    max_hops: { type: 'number' },
+    reply_to: { type: 'object' },
+    no_reply: { type: 'boolean' },
   },
+}
+
+const ECHOED_KEYS = ['kind', 'delivery', 'to_team', 'to_ws', 'to', 'trace_id', 'corr_id', 'parent_id', 'hop', 'max_hops', 'reply_to']
+
+// echoPublished adds the metadata that was actually published to the publish result, so the
+// caller sees the effective routing and thread without a second lookup. Undefined values are
+// left out, and no_reply only when set.
+function echoPublished(result, sent) {
+  const echo = {}
+  for (const key of ECHOED_KEYS) {
+    if (sent[key] !== undefined) echo[key] = sent[key]
+  }
+  if (sent.no_reply) echo.no_reply = true
+  return { ...result, ...echo }
 }
 
 function publishResult(output) {
@@ -1018,6 +1157,9 @@ function assertHopBudget(hop, maxHops) {
 // Hops advance only on an explicit relay (parent_id) or nervebus_reply; a matching trace_id
 // or corr_id never inherits hop, max_hops or parent_id.
 function resolveSendHops(conn, args) {
+  if (args.parent_id && conn.hopExhaustedIds.has(args.parent_id)) {
+    throw new Error(`Hop budget exhausted for Nervebus message ${args.parent_id}: it cannot be forwarded`)
+  }
   if (args.hop !== undefined && (!Number.isInteger(args.hop) || args.hop < 0)) {
     throw new Error(`Invalid hop ${args.hop}: must be a non-negative integer`)
   }
@@ -1028,6 +1170,42 @@ function resolveSendHops(conn, args) {
   if (relayMax !== undefined && maxHops !== undefined && maxHops > relayMax) maxHops = relayMax
   assertHopBudget(hop, maxHops)
   return { hop, max_hops: maxHops, parent_id: args.parent_id }
+}
+
+// inheritRelay resolves inherit_reply_to for a forwarded relay. It fails closed before
+// publishing: parent_id must name a pending incoming message and no explicit reply_to_* field
+// may be set. The reply_to is the request's own, or the one that routes back to its sender.
+function inheritRelay(conn, args) {
+  if (!args.parent_id) throw new Error('inherit_reply_to requires parent_id')
+  if (args.reply_to_team || args.reply_to_ws || args.reply_to_agent || args.reply_to_corr || args.reply_to_mode) {
+    throw new Error('inherit_reply_to cannot be combined with explicit reply_to_* fields')
+  }
+  const noReply = 'inherit_reply_to cannot forward a no_reply message (no answer is expected)'
+  if (conn.noReplyIds.has(args.parent_id)) throw new Error(noReply)
+  const original = findPendingById(conn, args.parent_id)
+  if (!original) throw new Error(parentGoneReason(conn, args.parent_id))
+  if (original.no_reply) throw new Error(noReply)
+  let replyTo
+  if (original.reply_to) {
+    replyTo = { ...original.reply_to }
+  } else {
+    const route = originRoute(original)
+    if (!route.to_team) throw new Error('inherit_reply_to: the pending message has no sender team to route back to')
+    const direct = route.delivery === 'direct'
+    replyTo = { mode: direct ? 'direct' : 'queue', team: route.to_team }
+    if (direct) Object.assign(replyTo, { ws: route.to_ws, agent: route.to })
+    replyTo.corr_id = original.corr_id ?? original.id
+  }
+  return { parent: original, reply_to: replyTo, trace_id: args.trace_id ?? original.trace_id, corr_id: args.corr_id ?? original.corr_id }
+}
+
+// parentGoneReason says why parent_id is not a pending message, so the agent can tell an
+// answered or forwarded one from one it never received.
+function parentGoneReason(conn, id) {
+  if (conn.repliedIds.has(id)) return `inherit_reply_to: Nervebus message ${id} was already replied to, so it is no longer pending`
+  if (conn.forwardedIds.has(id)) return `inherit_reply_to: Nervebus message ${id} was already forwarded, so it is no longer pending`
+  if (conn.hopExhaustedIds.has(id)) return `inherit_reply_to: Nervebus message ${id} has no hop budget left (hop+1 >= max_hops) and cannot be forwarded`
+  return 'inherit_reply_to requires parent_id matching a pending incoming message'
 }
 
 // originRoute answers a request that carries no reply_to: direct and broadcast requests are
@@ -1053,7 +1231,9 @@ function assertNotSelfTarget(conn, route) {
 }
 
 // replyRoute picks the reply route: reply_to.mode when the request carries reply_to, else
-// originRoute. Explicit args override it; only delivery=direct keeps agent addressing.
+// originRoute. Explicit args override it; only delivery=direct keeps agent addressing, and a
+// direct route that is overridden at all must be fully explicit (to_team, to_ws and to), so a
+// partial override never splices the original sender's address into another route.
 function replyRoute(original, args) {
   const rt = original?.reply_to
   let route = {}
@@ -1062,14 +1242,60 @@ function replyRoute(original, args) {
   } else if (original) {
     route = originRoute(original)
   }
+  const overridden = args.delivery !== undefined || args.to_team !== undefined || args.to_ws !== undefined || args.to !== undefined
   route = {
     delivery: args.delivery ?? route.delivery,
     to_team: args.to_team ?? route.to_team,
     to_ws: args.to_ws ?? route.to_ws,
     to: args.to ?? route.to,
   }
+  if (route.delivery === 'direct' && overridden && !(args.to_team && args.to_ws && args.to)) {
+    throw new Error("A direct reply override needs to_team, to_ws and to together (the request's sender address is never mixed in); omit delivery, to_team, to_ws and to to answer the sender")
+  }
   if (route.delivery !== 'direct') route = { delivery: route.delivery, to_team: route.to_team }
   return route
+}
+
+// buildSendEnvelope validates a nervebus_send call and builds the envelope to publish. Every
+// refusal (conflicting flags, bad reply_to, hop budget, inherit_reply_to) happens here, before
+// anything is sent.
+function buildSendEnvelope(conn, args) {
+  const kind = args.kind ?? (args.artifact_type || args.review ? 'artifact' : 'request')
+  if (args.no_reply && args.reply_required) {
+    throw new Error('no_reply and reply_required are mutually exclusive')
+  }
+  // inherit_reply_to is checked first, as in the Pi plugin: combined with any reply_to_* field
+  // it must report the conflict, not a missing reply_to_mode.
+  const inherited = args.inherit_reply_to ? inheritRelay(conn, args) : undefined
+  if (args.reply_to_team && !args.reply_to_mode) {
+    throw new Error('reply_to_mode is required with reply_to_team (queue|direct)')
+  }
+  const replyTo = inherited?.reply_to ?? (args.reply_to_team
+    ? { team: args.reply_to_team, ws: args.reply_to_ws, agent: args.reply_to_agent, corr_id: args.reply_to_corr, mode: args.reply_to_mode }
+    : undefined)
+  const { hop, max_hops, parent_id } = resolveSendHops(conn, args)
+  const direct = args.delivery === 'direct'
+  const sent = {
+    kind,
+    delivery: args.delivery,
+    to_team: args.to_team,
+    to: direct ? args.to : undefined,
+    to_ws: direct ? args.to_ws : undefined,
+    artifact_type: args.artifact_type,
+    state: args.review ? 'pending_review' : undefined,
+    refs: args.ref ? [{ uri: args.ref }] : undefined,
+    payload: args.payload,
+    trace_id: args.trace_id ?? inherited?.trace_id,
+    corr_id: args.corr_id ?? inherited?.corr_id,
+    parent_id,
+    reply_to: replyTo,
+    hop,
+    max_hops,
+    summary: args.summary,
+    no_reply: args.no_reply || undefined,
+    reply_required: args.reply_required || undefined,
+  }
+  return { sent, inherited }
 }
 
 function makeTools(ctx, connections) {
@@ -1103,6 +1329,7 @@ function makeTools(ctx, connections) {
           reply_to_agent: { type: 'string', description: 'Where the final reply goes: agent (reply_to_mode=direct)' },
           reply_to_corr: { type: 'string', description: 'Origin corr_id for the final reply' },
           reply_to_mode: { type: 'string', enum: ['queue', 'direct'], description: 'Required with reply_to_team: queue (any agent of that team) or direct (team/ws/agent)' },
+          inherit_reply_to: { type: 'boolean', description: 'Relay forwarding: take reply_to (and trace_id/corr_id when omitted) from the pending message named by parent_id, so the final answer still reaches the original requester. Requires parent_id; cannot be combined with reply_to_*; refuses a no_reply parent. After it publishes, the parent leaves the pending replies: nervebus_reply to it is refused (the final recipient answers)' },
           parent_id: { type: 'string', description: 'Triggering event id for an explicit relay (hop = parent hop+1, max_hops clamped to the parent\'s). Omit for a fresh thread at hop 0; trace_id/corr_id never imply a parent' },
           hop: { type: 'number', description: 'Relay hop (default: parent hop+1 when parent_id is a pending message, else 0)' },
           max_hops: { type: 'number', description: 'Max relay hops (default 8; clamped to the parent\'s budget when parent_id is set)' },
@@ -1114,42 +1341,15 @@ function makeTools(ctx, connections) {
       host: 'independent',
       async execute(args, exec) {
         const conn = requireConnection(ctx, connections, exec?.agent)
-        const kind = args.kind ?? (args.artifact_type || args.review ? 'artifact' : 'request')
-        if (args.no_reply && args.reply_required) {
-          throw new Error('no_reply and reply_required are mutually exclusive')
-        }
-        if (args.reply_to_team && !args.reply_to_mode) {
-          throw new Error('reply_to_mode is required with reply_to_team (queue|direct)')
-        }
-        const replyTo = args.reply_to_team
-          ? { team: args.reply_to_team, ws: args.reply_to_ws, agent: args.reply_to_agent, corr_id: args.reply_to_corr, mode: args.reply_to_mode }
-          : undefined
-        const { hop, max_hops, parent_id } = resolveSendHops(conn, args)
-        return publishEvent(conn, {
-          kind,
-          delivery: args.delivery,
-          to_team: args.to_team,
-          to: args.delivery === 'direct' ? args.to : undefined,
-          to_ws: args.delivery === 'direct' ? args.to_ws : undefined,
-          artifact_type: args.artifact_type,
-          state: args.review ? 'pending_review' : undefined,
-          refs: args.ref ? [{ uri: args.ref }] : undefined,
-          payload: args.payload,
-          trace_id: args.trace_id,
-          corr_id: args.corr_id,
-          parent_id,
-          reply_to: replyTo,
-          hop,
-          max_hops,
-          summary: args.summary,
-          no_reply: args.no_reply || undefined,
-          reply_required: args.reply_required || undefined,
-        }, exec?.signal)
+        const { sent, inherited } = buildSendEnvelope(conn, args)
+        const res = echoPublished(await publishEvent(conn, sent, exec?.signal), sent)
+        if (inherited) consumeForwarded(conn, inherited.parent)
+        return res
       },
     },
     {
       name: 'nervebus_reply',
-      description: 'Reply once to an incoming Nervebus message. It prefers the oldest pending message or the one named by reply_to_id, preserves trace_id/corr_id and hop accounting, and routes to reply_to when one is set. OMIT delivery, to_team, to_ws and to: the reply then mirrors the request (direct request -> direct reply; a broadcast request is also answered direct to its sender). Pass them only to override the route on purpose. Do not also call nervebus_send to the same target. A subagent using its parent session\'s connection must pass reply_to_id.',
+      description: 'Reply once to an incoming Nervebus message. It prefers the oldest pending message or the one named by reply_to_id, preserves trace_id/corr_id and hop accounting, and routes to reply_to when one is set. OMIT delivery, to_team, to_ws and to: the reply then mirrors the request (direct request -> direct reply; a broadcast request is also answered direct to its sender). Pass them only to override the route on purpose, for example to forward an APPROVE to a third party: delivery=direct with to_team, to_ws and to all set (a partial direct override is rejected; replying to yourself is refused). The reply stays kind=response and keeps parent_id, hop and the no_reply guard. Do not also call nervebus_send to the same target. A subagent using its parent session\'s connection must pass reply_to_id.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1157,10 +1357,10 @@ function makeTools(ctx, connections) {
         properties: {
           summary: { type: 'string', description: 'Concise reply text' },
           reply_to_id: { type: 'string', description: 'Specific incoming message id=... to reply to' },
-          delivery: { type: 'string', enum: ['queue', 'broadcast', 'direct'], description: 'OMIT to mirror the request (reply_to.mode when set, else the request\'s delivery: direct -> direct, broadcast -> direct to the sender). Pass only to override the route on purpose.' },
+          delivery: { type: 'string', enum: ['queue', 'broadcast', 'direct'], description: 'OMIT to mirror the request (reply_to.mode when set, else the request\'s delivery: direct -> direct, broadcast -> direct to the sender). Pass only to override the route on purpose; direct needs to_team, to_ws and to together.' },
           to_team: { type: 'string', description: 'Override target team' },
-          to_ws: { type: 'string', description: 'Override target workspace (delivery=direct)' },
-          to: { type: 'string', description: 'Override target agent (delivery=direct)' },
+          to_ws: { type: 'string', description: 'Override target workspace (delivery=direct, with to_team and to)' },
+          to: { type: 'string', description: 'Override target agent (delivery=direct, with to_team and to_ws)' },
           payload: { description: 'Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit.' },
           trace_id: { type: 'string' },
           corr_id: { type: 'string' },
@@ -1186,7 +1386,7 @@ function makeTools(ctx, connections) {
           assertHopBudget(replyHop, original?.max_hops)
           const route = replyRoute(original, args)
           assertNotSelfTarget(conn, route)
-          const result = await publishEvent(conn, {
+          const sent = {
             kind: 'response',
             ...route,
             trace_id: args.trace_id ?? original?.trace_id,
@@ -1196,7 +1396,8 @@ function makeTools(ctx, connections) {
             max_hops: original?.max_hops,
             summary: args.summary,
             payload: args.payload,
-          }, exec?.signal)
+          }
+          const result = echoPublished(await publishEvent(conn, sent, exec?.signal), sent)
           if (original) commitReplyTarget(conn, original)
           return result
         } finally {
@@ -1269,6 +1470,7 @@ function makeCommand(ctx, connections, autoJoin) {
         autoJoin.gen += 1
         cancelAutoJoin(autoJoin)
         const conn = connections.get(agent.id)
+        clearReplyCarry(connections, agent.id)
         if (!conn?.alive) return { kind: 'success', text: 'Nervebus: not connected' }
         await leaveSession(ctx, conn, { connections })
         return { kind: 'success', text: `Left Nervebus (${conn.team}/${conn.agentName})` }
@@ -1333,6 +1535,7 @@ export function apply(ctx) {
     autoJoin.gen += 1
     if (autoJoin.agentId === agent.id) cancelAutoJoin(autoJoin)
     const conn = connections.get(agent.id)
+    clearReplyCarry(connections, agent.id)
     if (conn) void leaveSession(ctx, conn, { connections, quiet: true })
   })
   ctx.on('agent/status', ({ agent, status }) => {

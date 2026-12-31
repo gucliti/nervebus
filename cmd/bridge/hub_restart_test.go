@@ -11,6 +11,7 @@ import (
 	"github.com/gucliti/nervebus/internal/bus"
 	"github.com/gucliti/nervebus/internal/client"
 	"github.com/gucliti/nervebus/internal/testutil"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 func dropHubStream(h *hubStream) {
@@ -150,7 +151,9 @@ func publishAndAckBatch(t *testing.T, ctx context.Context, op *client.Client, s 
 // Acked ownership is terminal and must not accumulate in memory. Unacked ownership must
 // still rebuild from the fsynced ledger after a restart.
 func TestHubOwnershipPruned(t *testing.T) {
-	opts := newRestartOpts(t, "hub-own-prune", 5*time.Second)
+	// The first phase must not see JetStream redeliveries: publishing and acking 250 messages
+	// takes several seconds on a loaded machine, so its ack wait is far longer than that.
+	opts := newRestartOpts(t, "hub-own-prune", 30*time.Second)
 	st1 := startHubTest(t, opts)
 	s1 := openHubStream(t, st1.ts.URL, opts.agents[0].token)
 	op := client.New(st1.ts.URL, "tok-op", 2*time.Second)
@@ -198,6 +201,39 @@ func TestHubOwnershipPruned(t *testing.T) {
 		defer st2.hub.om.Unlock()
 		return len(st2.hub.owns) == 0
 	})
+}
+
+// A redelivered copy of an acked queue message (JetStream resends it when the ack outlives
+// the ack wait) is acknowledged again and must not be retained: nothing would ever prune it.
+func TestHubAckedRedelivery(t *testing.T) {
+	t.Parallel()
+	h := &hub{
+		owns: map[string]*ownRec{}, msgs: map[string]jetstream.Msg{},
+		msgKind: map[string]byte{}, msgSeq: map[string]uint64{},
+	}
+	h.om.Lock()
+	h.rememberAckedLocked("evt_pruned") // acked and pruned: only the recent-ack cache knows it
+	h.om.Unlock()
+	h.owns["evt_marked"] = &ownRec{ID: "evt_marked", Seq: 7, State: "acked", K: "q"}
+
+	for _, id := range []string{"evt_pruned", "evt_marked"} {
+		plan := batchPlan{h: h, cursors: map[string]uint64{}}
+		h.routeQueueItem(&item{id: id, seq: 9, kind: 'q'}, fakeJSMsg{}, "team-a", false, &plan)
+		if len(plan.acks) != 1 || len(plan.offers) != 0 {
+			t.Fatalf("%s: acks=%d offers=%d, want the redelivery acked and not offered", id, len(plan.acks), len(plan.offers))
+		}
+		if len(h.msgs) != 0 || len(h.msgKind) != 0 || len(h.msgSeq) != 0 {
+			t.Fatalf("%s retained: msgs=%d msgKind=%d msgSeq=%d", id, len(h.msgs), len(h.msgKind), len(h.msgSeq))
+		}
+	}
+
+	// A message that is not acked is still retained for its ack to find.
+	h.owns["evt_open"] = &ownRec{ID: "evt_open", Seq: 11, Owner: "team-a.ws.gone", State: "owned", K: "q"}
+	plan := batchPlan{h: h, cursors: map[string]uint64{}}
+	h.routeQueueItem(&item{id: "evt_open", seq: 11, kind: 'q'}, fakeJSMsg{}, "team-a", true, &plan)
+	if h.msgs["evt_open"] == nil || h.msgKind["evt_open"] != 'q' || h.msgSeq["evt_open"] != 11 {
+		t.Fatalf("an unacked redelivery must stay retained: msgs=%v kind=%v seq=%v", h.msgs["evt_open"], h.msgKind["evt_open"], h.msgSeq["evt_open"])
+	}
 }
 
 func assertOwnershipRebuilt(t *testing.T, h *hub, wantAcked int) {

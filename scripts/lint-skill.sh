@@ -56,5 +56,22 @@ for f in "${refs[@]}"; do
   grep -qxF "$rel" <<<"$linked" || err "orphan reference file: $rel"
 done
 
+# Fenced shell examples: fast greps for regressions that shipped before. The full flag
+# check against the real CLI lives in cmd/nervebus (TestSkillCommandExamplesMatchCLI).
+shell_examples() {
+  awk '/^```/ { if (infence) { infence = 0 } else if ($0 ~ /^```(bash|sh)[[:space:]]*$/) { infence = 1 } ; next }
+       infence { print FILENAME ":" FNR ": " $0 }' "$@" |
+    sed -E 's/[[:space:]]+#.*$//' | grep -vE '^[^:]+:[0-9]+: [[:space:]]*#' || true
+}
+lint_examples() {
+  local ex
+  ex="$(shell_examples "$SKILL" "${refs[@]}")"
+  grep -E 'heartbeat[^|]* -state' <<<"$ex" && err "heartbeat takes the state positionally (no -state flag)"
+  grep -E ' send .*-kind[ =](info|event|response)' <<<"$ex" && err "send -kind is request|artifact"
+  grep -E ' watch .*-last-n' <<<"$ex" | grep -vE -- '-once|-timeout' && err "watch -last-n without -once or -timeout hangs as a live tail"
+  return 0
+}
+lint_examples
+
 [ "$fail" -eq 0 ] || exit 1
 echo "lint-skill: ok (SKILL.md ${size}B/${MAX_BYTES}B, ${#refs[@]} references)"

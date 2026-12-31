@@ -38,6 +38,11 @@ type Entry struct {
 	AllowedTeams      []string `json:"allowed_teams,omitempty"`
 	AllowedWorkspaces []string `json:"allowed_workspaces"`
 	Role              string   `json:"role"` // "agent" | "operator" | "observer" | "admin"
+	// AllowedTargetTeams limits the teams an agent may address (to_team and reply_to.team)
+	// besides its own, which is always allowed. Absent (nil) means no limit. An explicit empty
+	// list and "*" are refused everywhere: the field is omitempty, so an empty list would be
+	// dropped by the next copy or write and silently become "no limit".
+	AllowedTargetTeams []string `json:"allowed_target_teams,omitempty"`
 }
 
 // ErrEmpty means the sources define no tokens at all. An empty set is never a valid
@@ -60,6 +65,9 @@ func (p *Entry) Validate() error {
 	}
 	if p.Name != "" && !bus.IsValidToken(p.Name) {
 		return fmt.Errorf("invalid name token %q", p.Name)
+	}
+	if p.Role != RoleAgent && p.AllowedTargetTeams != nil {
+		return fmt.Errorf("allowed_target_teams is only valid for role=agent")
 	}
 	switch p.Role {
 	case RoleAgent:
@@ -85,7 +93,31 @@ func (p *Entry) validateAgent() error {
 	case len(p.AllowedWorkspaces) == 0:
 		return fmt.Errorf("agent requires at least one allowed_workspaces entry")
 	case len(p.AllowedTeams) > 0:
-		return fmt.Errorf("allowed_teams is only valid for role=operator or role=observer (agents are always scoped to their own team)")
+		return fmt.Errorf("allowed_teams is only valid for role=operator or role=observer (agents are always scoped to their own team; to limit where an agent may send, use allowed_target_teams)")
+	}
+	return validateTargetTeams(p.AllowedTargetTeams)
+}
+
+// validateTargetTeams checks an allowed_target_teams list. Absent (nil) is valid and means no
+// limit; every other shape must be an explicit, exact list of distinct team tokens.
+func validateTargetTeams(list []string) error {
+	if list == nil {
+		return nil
+	}
+	if len(list) == 0 {
+		return fmt.Errorf("allowed_target_teams must not be an empty list (omit it for no limit)")
+	}
+	seen := make(map[string]bool, len(list))
+	for _, t := range list {
+		switch {
+		case t == "*":
+			return fmt.Errorf("allowed_target_teams does not take \"*\" (omit it for no limit)")
+		case !bus.IsValidToken(t):
+			return fmt.Errorf("invalid allowed_target_teams entry %q", t)
+		case seen[t]:
+			return fmt.Errorf("duplicate allowed_target_teams entry %q", t)
+		}
+		seen[t] = true
 	}
 	return nil
 }
@@ -330,6 +362,15 @@ type Diff struct {
 	Added, Removed, Changed []string
 }
 
+// targetFingerprint renders an allowed_target_teams list for Compare. Absent and present are
+// told apart so that adding or dropping the limit is always a change.
+func targetFingerprint(raw, sorted []string) string {
+	if raw == nil {
+		return "-"
+	}
+	return "+" + strings.Join(sorted, ",")
+}
+
 // Compare groups entries by identity and compares each group's full content. Tokens are
 // only used inside the in-memory fingerprint; they never reach the result.
 func Compare(oldE, newE []Entry) Diff {
@@ -339,10 +380,12 @@ func Compare(oldE, newE []Entry) Diff {
 			e := list[i]
 			ws := slices.Clone(e.AllowedWorkspaces)
 			at := slices.Clone(e.AllowedTeams)
+			tt := slices.Clone(e.AllowedTargetTeams)
 			sort.Strings(ws)
 			sort.Strings(at)
+			sort.Strings(tt)
 			raw[e.Identity()] = append(raw[e.Identity()],
-				strings.Join([]string{e.Token, e.Role, e.Team, e.Name, strings.Join(ws, ","), strings.Join(at, ",")}, "\x1f"))
+				strings.Join([]string{e.Token, e.Role, e.Team, e.Name, strings.Join(ws, ","), strings.Join(at, ","), targetFingerprint(e.AllowedTargetTeams, tt)}, "\x1f"))
 		}
 		out := make(map[string]string, len(raw))
 		for id, parts := range raw {

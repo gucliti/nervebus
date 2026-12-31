@@ -9,6 +9,15 @@ import http from 'node:http'
 
 import { apply } from './index.js'
 
+// The DSH side of testdata/client_contract.json, the shared contract every client runs (the Go
+// CLI in cmd/nervebus/client_contract_test.go and Pi in its own suite).
+const CONTRACT = JSON.parse(
+  readFileSync(new URL('../../testdata/client_contract.json', import.meta.url), 'utf8')
+    .replaceAll('$CALLER_TEAM', 'team-a')
+    .replaceAll('$CALLER_WS', 'ws-a')
+    .replaceAll('$CALLER_AGENT', 'dsh_test'),
+)
+
 // The plugin waits a fixed 250/500ms between publish retries and 1000ms before a hub
 // reconnect or auto-join retry. fastTimers() makes exactly those delays fire at once for the
 // section that calls it, and restore() (call it in that section's finally) puts the original
@@ -227,8 +236,8 @@ async function handleMockEventPost(req, res, events, state) {
   if (body.event_type === 'leave' && state.leaveDelayMs > 0) await new Promise((r) => setTimeout(r, state.leaveDelayMs))
   if (state.failSummary && body.summary === state.failSummary && state.failSummaryRemaining > 0) {
     state.failSummaryRemaining -= 1
-    res.writeHead(503, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ error: 'temporary' }))
+    res.writeHead(state.failStatus, { 'Content-Type': 'application/json' })
+    res.end(state.failBody ?? JSON.stringify({ error: 'temporary' }))
     return
   }
   const finish = () => {
@@ -257,6 +266,9 @@ async function startServer(options = {}) {
   const state = {
     failSummary: options.failSummary,
     failSummaryRemaining: options.failSummaryRemaining ?? 0,
+    failStatus: options.failStatus ?? 503,
+    failBody: options.failBody,
+    whoami: options.whoami ?? { team: 'team-a', default_ws: 'ws-a', name: 'dsh_test' },
     publishDelayMs: options.publishDelayMs ?? 0,
     leaveDelayMs: options.leaveDelayMs ?? 0,
     staleGen: options.staleGen,
@@ -271,6 +283,7 @@ async function startServer(options = {}) {
   const messagePayload = options.messagePayload
   const messageExtra = options.messageExtra ?? {}
   const laterMessages = options.laterMessages ?? []
+  const messages = options.messages
   const server = shimServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     if (url.pathname === '/healthz') {
@@ -287,7 +300,7 @@ async function startServer(options = {}) {
     if (url.pathname === '/api/whoami') {
       if (++whoamiCalls === 1 && options.firstWhoamiDelayMs > 0) await new Promise((r) => setTimeout(r, options.firstWhoamiDelayMs))
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ team: 'team-a', default_ws: 'ws-a', name: 'dsh_test', protocol_version: 1, bridge_version: 'test' }))
+      res.end(JSON.stringify({ ...state.whoami, protocol_version: 1, bridge_version: 'test' }))
       return
     }
     if (url.pathname === '/api/events' && req.method === 'POST') {
@@ -306,7 +319,13 @@ async function startServer(options = {}) {
       if (team) {
         const count = (teamCalls.get(team) ?? 0) + 1
         teamCalls.set(team, count)
-        if (team === messageTeam && count === 1) {
+        if (messages) {
+          if (count === 1 && messages.length > 0) {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ messages }))
+            return
+          }
+        } else if (team === messageTeam && count === 1) {
           const envelope = {
             id: 'evt_msg_1',
             team: 'team-x',
@@ -331,7 +350,7 @@ async function startServer(options = {}) {
           return
         }
       }
-      if (team && team === messageTeam && laterMessages.length > 0 && teamCalls.get(team) === 2) {
+      if (!messages && team && team === messageTeam && laterMessages.length > 0 && teamCalls.get(team) === 2) {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ messages: laterMessages }))
         return
@@ -1430,7 +1449,7 @@ try {
       stack.server.closeAllConnections?.()
       await new Promise((resolve) => stack.server.close(resolve))
     }
-    return { stack, followups, exec, tool: (n) => ctx.toolsMap.get(n), close }
+    return { stack, followups, exec, ctx, agent, command: ctx.commandsMap.get('nervebus'), tool: (n) => ctx.toolsMap.get(n), close }
   }
 
   {
@@ -1478,11 +1497,499 @@ try {
     await runIncoming('relay', { messageHops: { hop: 1, max_hops: 8 }, messageReplyTo: { team: 'master', ws: 'wm', agent: 'agy', corr_id: 'c', mode: 'direct' } }, async ({ content }) => {
       assert.match(content, /hop=1\/8/)
       assert.match(content, /reply_to is not the sender: nervebus_reply \(reply_to_id=<id>\) answers reply_to directly; to forward the work instead, call nervebus_send with parent_id=<id>/)
+      assert.ok(content.indexOf('reply_to is not the sender') >= 0 && content.indexOf('reply_to is not the sender') < content.indexOf('Reply ONCE'), 'the relay note must come before Reply ONCE')
+      assert.match(content, /parent_id=<id> and inherit_reply_to=true/)
     })
     await runIncoming('self-rt', { messageReplyTo: { team: 'team-x', ws: 'ws-x', agent: 'px', corr_id: 'c', mode: 'direct' } }, async ({ content }) => {
       assert.doesNotMatch(content, /reply_to is not the sender/, 'reply_to equal to the sender is not a relay')
     })
     console.log('  ok  broadcast reply direct, ref keeps request, header delivery/hop, relay footer')
+  }
+
+  // A direct reply override is all or nothing: the request sender's address is never mixed into
+  // another route, a refusal publishes nothing and leaves the message repliable by default, and
+  // a full third-party override stays a response in the same thread.
+  {
+    const hops = { hop: 1, max_hops: 4 }
+    const viaReplyTo = { team: 'master', ws: 'wm', agent: 'agy', corr_id: 'c-rt', mode: 'direct' }
+    const cases = [
+      { name: 'direct', opts: { messageExtra: { delivery: 'direct' }, messageHops: hops }, route: ['direct', 'team-x', 'ws-x', 'px'], corr: 'c1' },
+      { name: 'broadcast', opts: { messageExtra: { delivery: 'broadcast' }, messageHops: hops }, route: ['direct', 'team-x', 'ws-x', 'px'], corr: 'c1' },
+      { name: 'reply-to', opts: { messageExtra: { delivery: 'queue' }, messageReplyTo: viaReplyTo, messageHops: hops }, route: ['direct', 'master', 'wm', 'agy'], corr: 'c-rt' },
+    ]
+    const third = { delivery: 'direct', to_team: 'team-c', to_ws: 'wc', to: 'pc' }
+    const partials = [{ to_team: 'team-c' }, { to: 'pc' }, { to_ws: 'wc', to: 'pc' }, { delivery: 'direct' }, { delivery: 'direct', to_team: 'team-c', to_ws: 'wc' }]
+    const routeOf = (stack, summary) => {
+      const e = stack.events.find((ev) => ev.summary === summary)
+      return [e.delivery, e.to_team, e.to_ws, e.to]
+    }
+    const withIncoming = async (name, opts, fn) => {
+      const session = await joinSession(`ov-${name}`, opts)
+      try {
+        await waitFor(() => session.followups.length > 0)
+        await fn(session)
+      } finally {
+        await session.close()
+      }
+    }
+    for (const c of cases) {
+      await withIncoming(`${c.name}-refuse`, c.opts, async (session) => {
+        const reply = session.tool('nervebus_reply')
+        for (const [i, over] of partials.entries()) {
+          await assert.rejects(
+            () => reply.execute({ summary: `partial ${c.name} ${i}`, reply_to_id: 'evt_msg_1', ...over }, session.exec),
+            /needs to_team, to_ws and to together/,
+            `${c.name}: partial override ${JSON.stringify(over)} must be refused`,
+          )
+        }
+        await assert.rejects(
+          () => reply.execute({ summary: 'to me', reply_to_id: 'evt_msg_1', delivery: 'direct', to_team: 'team-a', to_ws: 'ws-a', to: 'dsh_test' }, session.exec),
+          /reply to myself/,
+        )
+        assert.equal(session.stack.events.filter((e) => /^(partial|to me)/.test(e.summary)).length, 0, `${c.name}: a refused reply must not publish`)
+        await reply.execute({ summary: 'default', reply_to_id: 'evt_msg_1' }, session.exec)
+        assert.deepEqual(routeOf(session.stack, 'default'), c.route, `${c.name}: the message is still repliable by its default route`)
+      })
+      await withIncoming(`${c.name}-third`, c.opts, async (session) => {
+        const reply = session.tool('nervebus_reply')
+        await reply.execute({ ...third, summary: 'third party', reply_to_id: 'evt_msg_1', payload: { verdict: 'ok' } }, session.exec)
+        const e = session.stack.events.find((ev) => ev.summary === 'third party')
+        assert.deepEqual([e.kind, e.delivery, e.to_team, e.to_ws, e.to], ['response', 'direct', 'team-c', 'wc', 'pc'], `${c.name}: third-party route`)
+        assert.deepEqual([e.trace_id, e.corr_id, e.parent_id, e.hop, e.max_hops], ['t1', c.corr, 'evt_msg_1', 2, 4], `${c.name}: the thread is kept`)
+        assert.deepEqual(e.payload, { verdict: 'ok' })
+        await assert.rejects(() => reply.execute({ ...third, summary: 'again', reply_to_id: 'evt_msg_1' }, session.exec), /Already replied to Nervebus message evt_msg_1/)
+      })
+    }
+    await withIncoming('no-reply', { messageExtra: { delivery: 'direct', no_reply: true } }, async (session) => {
+      await assert.rejects(
+        () => session.tool('nervebus_reply').execute({ ...third, summary: 'no way', reply_to_id: 'evt_msg_1' }, session.exec),
+        /marked no_reply/,
+      )
+      assert.ok(!session.stack.events.some((e) => e.summary === 'no way'), 'no_reply must not be answered by an override')
+    })
+    console.log('  ok  reply third-party override (full route, thread kept, partial/self/no_reply refused, default still works)')
+  }
+
+  // nervebus_send / nervebus_reply echo the metadata they published, and inherit_reply_to keeps
+  // the original requester reachable when a relay is forwarded.
+  {
+    const fwd = { delivery: 'direct', to_team: 'team-c', to_ws: 'wc', to: 'pc', summary: 'please take over' }
+    const withIncoming = async (name, opts, fn) => {
+      const session = await joinSession(`ir-${name}`, opts)
+      try {
+        await waitFor(() => session.followups.length > 0)
+        await fn(session)
+      } finally {
+        await session.close()
+      }
+    }
+    const publishedOf = (session, res) => new Map(session.stack.events.map((e) => [e.id, e])).get(res.id)
+
+    await withIncoming('relay', { messageHops: { hop: 1, max_hops: 6 }, messageReplyTo: { team: 'master', ws: 'wm', agent: 'agy', corr_id: 'c_master', mode: 'direct' } }, async (session) => {
+      const send = session.tool('nervebus_send')
+      const res = await send.execute({ ...fwd, parent_id: 'evt_msg_1', inherit_reply_to: true }, session.exec)
+      const p = publishedOf(session, res)
+      assert.deepEqual(p.reply_to, { team: 'master', ws: 'wm', agent: 'agy', corr_id: 'c_master', mode: 'direct' }, 'a relay keeps the request reply_to')
+      assert.deepEqual([p.trace_id, p.corr_id, p.parent_id, p.hop, p.max_hops], ['t1', 'c1', 'evt_msg_1', 2, 6])
+      assert.deepEqual(
+        [res.kind, res.delivery, res.to_team, res.to_ws, res.to, res.trace_id, res.corr_id, res.parent_id, res.hop, res.max_hops],
+        ['request', 'direct', 'team-c', 'wc', 'pc', 't1', 'c1', 'evt_msg_1', 2, 6],
+        'the result echoes what was published',
+      )
+      assert.deepEqual(res.reply_to, p.reply_to)
+      assert.ok(res.id && res.subject && res.seq !== undefined, 'the original publish fields stay')
+      assert.ok(!('no_reply' in res), 'no_reply is echoed only when set')
+
+      // Fail closed before publishing.
+      const before = session.stack.events.length
+      await assert.rejects(() => send.execute({ ...fwd, inherit_reply_to: true }, session.exec), /inherit_reply_to requires parent_id/)
+      await assert.rejects(
+        () => send.execute({ ...fwd, parent_id: 'evt_msg_1', inherit_reply_to: true, reply_to_team: 'x', reply_to_mode: 'queue' }, session.exec),
+        /cannot be combined with explicit reply_to_\* fields/,
+      )
+      // reply_to_team without reply_to_mode alone would ask for the mode; with inherit_reply_to it is a conflict.
+      await assert.rejects(
+        () => send.execute({ ...fwd, parent_id: 'evt_msg_1', inherit_reply_to: true, reply_to_team: 'x' }, session.exec),
+        /inherit_reply_to cannot be combined with explicit reply_to_\* fields/,
+      )
+      await assert.rejects(() => send.execute({ ...fwd, parent_id: 'evt_msg_1', reply_to_team: 'x' }, session.exec), /reply_to_mode is required with reply_to_team/)
+      await assert.rejects(() => send.execute({ ...fwd, parent_id: 'evt_unknown', inherit_reply_to: true }, session.exec), /matching a pending incoming message/)
+      assert.equal(session.stack.events.length, before, 'a refused relay must not publish')
+
+      // Without the flag, parent_id alone never attaches a reply_to.
+      const plain = await send.execute({ ...fwd, parent_id: 'evt_msg_1' }, session.exec)
+      assert.equal(publishedOf(session, plain).reply_to, undefined)
+      assert.ok(!('reply_to' in plain))
+    })
+    await withIncoming('direct', {
+      messageExtra: { delivery: 'direct' },
+      laterMessages: [{
+        seq: 2,
+        ack_token: 'ir2',
+        envelope: { id: 'evt_ir_2', team: 'team-x', ws: 'ws-x', from: 'px', kind: 'request', delivery: 'direct', trace_id: 't1', corr_id: 'c_ir_2', summary: 'answer me' },
+      }],
+    }, async (session) => {
+      const res = await session.tool('nervebus_send').execute({ ...fwd, parent_id: 'evt_msg_1', inherit_reply_to: true }, session.exec)
+      assert.deepEqual(res.reply_to, { mode: 'direct', team: 'team-x', ws: 'ws-x', agent: 'px', corr_id: 'c1' }, 'without reply_to the sender becomes the target')
+      await waitFor(() => session.followups.length >= 2)
+      const answer = await session.tool('nervebus_reply').execute({ summary: 'done', reply_to_id: 'evt_ir_2' }, session.exec)
+      assert.deepEqual([answer.kind, answer.delivery, answer.to_team, answer.to_ws, answer.to, answer.parent_id, answer.hop, answer.corr_id], ['response', 'direct', 'team-x', 'ws-x', 'px', 'evt_ir_2', 1, 'c_ir_2'])
+      assert.ok(!('reply_to' in answer) && !('no_reply' in answer))
+    })
+    await withIncoming('queue', { messageExtra: { delivery: 'queue' } }, async (session) => {
+      const res = await session.tool('nervebus_send').execute({ ...fwd, parent_id: 'evt_msg_1', inherit_reply_to: true }, session.exec)
+      assert.deepEqual(res.reply_to, { mode: 'queue', team: 'team-x', corr_id: 'c1' })
+      assert.ok(!('ws' in publishedOf(session, res).reply_to) && !('agent' in publishedOf(session, res).reply_to), 'a queue reply_to carries no ws or agent')
+    })
+    console.log('  ok  send inherit_reply_to (relay keeps requester, fail closed) and result metadata echo')
+  }
+
+  // A relay parent forwarded with inherit_reply_to leaves the pending replies: the final recipient
+  // answers it. A plain parent_id delegation keeps the parent repliable.
+  {
+    const base = { team: 'team-x', ws: 'ws-x', from: 'px', kind: 'request', delivery: 'direct', trace_id: 'tr_fw' }
+    const laterMessages = [
+      { seq: 2, ack_token: 'fw2', envelope: { ...base, id: 'evt_fw_2', corr_id: 'c_fw_2', summary: 'answer me' } },
+      { seq: 3, ack_token: 'fw3', envelope: { ...base, id: 'evt_fw_3', corr_id: 'c_fw_3', summary: 'delegate from me' } },
+    ]
+    const session = await joinSession('fw', {
+      messageSummary: 'forward me',
+      messageExtra: { delivery: 'direct' },
+      laterMessages,
+      failSummary: 'please take over',
+      failSummaryRemaining: 3,
+    })
+    const timers = fastTimers()
+    try {
+      await waitFor(() => session.followups.length >= 3)
+      const send = session.tool('nervebus_send')
+      const reply = session.tool('nervebus_reply')
+      const fwd = { delivery: 'direct', to_team: 'team-c', to_ws: 'wc', to: 'pc', summary: 'please take over' }
+
+      // A failed publish keeps the parent pending (the retry below can still forward it).
+      await assert.rejects(() => send.execute({ ...fwd, parent_id: 'evt_msg_1', inherit_reply_to: true }, session.exec), /HTTP 503/)
+      await send.execute({ ...fwd, parent_id: 'evt_msg_1', inherit_reply_to: true }, session.exec)
+      await assert.rejects(
+        () => reply.execute({ summary: 'too late', reply_to_id: 'evt_msg_1' }, session.exec),
+        /Already forwarded Nervebus message evt_msg_1; let the final recipient reply/,
+      )
+      const r2 = await reply.execute({ summary: 'default' }, session.exec)
+      assert.equal(r2.parent_id, 'evt_fw_2', 'a default reply must skip the forwarded parent')
+
+      await send.execute({ ...fwd, parent_id: 'evt_fw_3' }, session.exec)
+      const r3 = await reply.execute({ summary: 'back to the requester', reply_to_id: 'evt_fw_3' }, session.exec)
+      assert.equal(r3.parent_id, 'evt_fw_3', 'delegating without the flag keeps the parent repliable')
+
+      await assert.rejects(() => send.execute({ ...fwd, parent_id: 'evt_msg_1', inherit_reply_to: true }, session.exec), /was already forwarded/)
+      await assert.rejects(() => send.execute({ ...fwd, parent_id: 'evt_fw_2', inherit_reply_to: true }, session.exec), /was already replied to/)
+    } finally {
+      timers.restore()
+      await session.close()
+    }
+    console.log('  ok  relay forward consumes the parent (default reply skips it, plain delegation keeps it)')
+  }
+
+  // A message with no hop budget left (hop+1 >= max_hops) says so instead of "Reply ONCE", never
+  // enters the pending replies, and is refused clearly when addressed by id.
+  {
+    const base = { team: 'team-x', ws: 'ws-x', from: 'px', kind: 'request', delivery: 'direct', trace_id: 'tr_hc' }
+    const laterMessages = [
+      { seq: 2, ack_token: 'hc2', envelope: { ...base, id: 'evt_hc_2', corr_id: 'c_hc_2', summary: 'm2', hop: 1, max_hops: 4 } },
+      { seq: 3, ack_token: 'hc3', envelope: { ...base, id: 'evt_hc_3', corr_id: 'c_hc_3', summary: 'm3', hop: 7, max_hops: 8 } },
+    ]
+    const session = await joinSession('hc', {
+      messageSummary: 'm1',
+      messageExtra: { delivery: 'direct' },
+      messageHops: { hop: 3, max_hops: 4 },
+      laterMessages,
+    })
+    try {
+      await waitFor(() => session.followups.length >= 3)
+      const contentOf = (id) => session.followups.map((m) => m.content[0].text).find((c) => c.includes(`id=${id} `))
+      assert.match(contentOf('evt_msg_1'), /Hop budget reached \(hop=3\/4\): do not call nervebus_reply or forward with parent_id=<id>; any further hop would exceed max_hops\./)
+      assert.doesNotMatch(contentOf('evt_msg_1'), /Reply ONCE|reply_to is not the sender|Format:/)
+      assert.match(contentOf('evt_hc_3'), /Hop budget reached \(hop=7\/8\)/, 'the default budget of 8 counts too')
+      assert.match(contentOf('evt_hc_2'), /Reply ONCE/, 'a message with budget left keeps the reply guidance')
+
+      const send = session.tool('nervebus_send')
+      const reply = session.tool('nervebus_reply')
+      const res = await reply.execute({ summary: 'default' }, session.exec)
+      assert.equal(res.parent_id, 'evt_hc_2', 'a default reply must not pick the exhausted messages')
+      const fwd = { delivery: 'direct', to_team: 'team-c', to_ws: 'wc', to: 'pc', summary: 'x' }
+      await assert.rejects(() => reply.execute({ summary: 'x', reply_to_id: 'evt_msg_1' }, session.exec), /Hop budget exhausted for Nervebus message evt_msg_1/)
+      await assert.rejects(() => send.execute({ ...fwd, parent_id: 'evt_msg_1' }, session.exec), /Hop budget exhausted for Nervebus message evt_msg_1/)
+      await assert.rejects(() => send.execute({ ...fwd, parent_id: 'evt_msg_1', inherit_reply_to: true }, session.exec), /no hop budget left/)
+      await assert.rejects(() => reply.execute({ summary: 'none left' }, session.exec), /No pending Nervebus message to reply to/)
+      assert.ok(!session.stack.events.some((e) => e.summary === 'x' || e.summary === 'none left'), 'refused calls must not publish')
+    } finally {
+      await session.close()
+    }
+    console.log('  ok  hop ceiling (footer note, never pending, explicit refusals)')
+  }
+
+  // inherit_reply_to refuses a no_reply parent, and forwarded and hop-exhausted ids survive a
+  // same-identity rejoin like the rest of the reply state; an explicit leave drops them.
+  {
+    const base = { team: 'team-x', ws: 'ws-x', from: 'px', kind: 'request', delivery: 'direct', trace_id: 'tr_nc' }
+    const laterMessages = [
+      { seq: 2, ack_token: 'nc2', envelope: { ...base, id: 'evt_nc_2', corr_id: 'c_nc_2', summary: 'm2' } },
+      { seq: 3, ack_token: 'nc3', envelope: { ...base, id: 'evt_nc_3', corr_id: 'c_nc_3', summary: 'm3', hop: 3, max_hops: 4 } },
+    ]
+    const session = await joinSession('nc', {
+      messageSummary: 'm1',
+      messageExtra: { delivery: 'direct', no_reply: true },
+      laterMessages,
+    })
+    try {
+      await waitFor(() => session.followups.length >= 3)
+      const send = session.tool('nervebus_send')
+      const reply = session.tool('nervebus_reply')
+      const fwd = { delivery: 'direct', to_team: 'team-c', to_ws: 'wc', to: 'pc', summary: 'please take over', inherit_reply_to: true }
+      await assert.rejects(() => send.execute({ ...fwd, parent_id: 'evt_msg_1' }, session.exec), /inherit_reply_to cannot forward a no_reply message \(no answer is expected\)/)
+      assert.ok(!session.stack.events.some((e) => e.summary === 'please take over'), 'a refused relay must not publish')
+      await send.execute({ ...fwd, parent_id: 'evt_nc_2' }, session.exec)
+
+      const join = () => session.command.handler({
+        agent: session.agent,
+        rawInput: `join team-a dsh_test ws-a --url ${session.stack.url}`,
+        signal: new AbortController().signal,
+      })
+      const joined = await join() // same identity: the state carries over
+      assert.equal(joined.kind, 'success', joined.text)
+      await assert.rejects(() => reply.execute({ summary: 'x', reply_to_id: 'evt_nc_2' }, session.exec), /Already forwarded/)
+      await assert.rejects(() => reply.execute({ summary: 'x', reply_to_id: 'evt_nc_3' }, session.exec), /Hop budget exhausted/)
+      await assert.rejects(() => send.execute({ ...fwd, parent_id: 'evt_msg_1' }, session.exec), /no_reply/)
+
+      await session.command.handler({ agent: session.agent, rawInput: 'leave', signal: new AbortController().signal })
+      const rejoined = await join()
+      assert.equal(rejoined.kind, 'success', rejoined.text)
+      await assert.rejects(() => reply.execute({ summary: 'x', reply_to_id: 'evt_nc_2' }, session.exec), /No pending Nervebus message/)
+    } finally {
+      await session.close()
+    }
+    console.log('  ok  inherit_reply_to refuses no_reply; forwarded and hop-exhausted ids survive a rejoin')
+  }
+
+  // A bridge error body {"error":"..."} reaches the model as plain text (the \u003e escape is
+  // decoded, the JSON wrapper dropped); any other body is shown as received.
+  {
+    const session = await joinSession('he', { failSummary: 'fail probe', failSummaryRemaining: 3, failStatus: 400 })
+    try {
+      const send = session.tool('nervebus_send')
+      const fail = (body) => {
+        session.stack.state.failBody = body
+        return send.execute({ delivery: 'queue', to_team: 'team-b', summary: 'fail probe' }, session.exec)
+      }
+      await assert.rejects(
+        () => fail('{"error":"hop limit exceeded (hop 4 \\u003e= max_hops 4)"}'),
+        (err) => err.message.includes('HTTP 400: hop limit exceeded (hop 4 >= max_hops 4)')
+          && !err.message.includes('\\u003e')
+          && !err.message.includes('{"error"'),
+      )
+      await assert.rejects(() => fail('{"error":"a","detail":"b"}'), /HTTP 400: \{"error":"a","detail":"b"\}/)
+      await assert.rejects(() => fail('plain text'), /HTTP 400: plain text/)
+      assert.ok(!session.stack.events.some((e) => e.summary === 'fail probe'), 'failed publishes must not emit an event')
+    } finally {
+      await session.close()
+    }
+    console.log('  ok  single-field bridge error JSON is decoded; other bodies kept')
+  }
+
+  // A join as a different identity drops the carried reply state (pending, replied, no_reply,
+  // forwarded and hop-exhausted ids); only the same identity keeps it.
+  {
+    const base = { team: 'team-x', ws: 'ws-x', from: 'px', kind: 'request', delivery: 'direct', trace_id: 'tr_di' }
+    const laterMessages = [
+      { seq: 2, ack_token: 'di2', envelope: { ...base, id: 'evt_di_2', corr_id: 'c_di_2', summary: 'plain pending' } },
+      { seq: 3, ack_token: 'di3', envelope: { ...base, id: 'evt_di_3', corr_id: 'c_di_3', summary: 'no reply', no_reply: true } },
+      { seq: 4, ack_token: 'di4', envelope: { ...base, id: 'evt_di_4', corr_id: 'c_di_4', summary: 'forward me' } },
+      { seq: 5, ack_token: 'di5', envelope: { ...base, id: 'evt_di_5', corr_id: 'c_di_5', summary: 'hop exhausted', hop: 1, max_hops: 2 } },
+      { seq: 6, ack_token: 'di6', envelope: { ...base, id: 'evt_di_6', corr_id: 'c_di_6', summary: 'already answered' } },
+    ]
+    const session = await joinSession('di', { messageExtra: { delivery: 'direct' }, laterMessages })
+    try {
+      await waitFor(() => session.followups.length >= 6)
+      const send = session.tool('nervebus_send')
+      const reply = session.tool('nervebus_reply')
+      const fwd = { delivery: 'direct', to_team: 'team-c', to_ws: 'wc', to: 'pc', summary: 'forwarded to take over', inherit_reply_to: true }
+      await send.execute({ ...fwd, parent_id: 'evt_di_4' }, session.exec)
+      await reply.execute({ summary: 'answer', reply_to_id: 'evt_di_6' }, session.exec)
+
+      // The bridge now resolves the token to a different identity; rejoining drops the carry.
+      session.stack.state.whoami.name = 'dsh_other'
+      const joined = await session.command.handler({
+        agent: session.agent,
+        rawInput: `join team-a dsh_other ws-a --url ${session.stack.url}`,
+        signal: new AbortController().signal,
+      })
+      assert.equal(joined.kind, 'success', joined.text)
+      for (const id of ['evt_msg_1', 'evt_di_2', 'evt_di_3', 'evt_di_4', 'evt_di_5', 'evt_di_6']) {
+        await assert.rejects(
+          () => reply.execute({ summary: 'late', reply_to_id: id }, session.exec),
+          /No pending Nervebus message with id/,
+          `${id} must not leak across identities`,
+        )
+      }
+      assert.ok(!session.stack.events.some((e) => e.summary === 'late'), 'late replies must not publish')
+    } finally {
+      await session.close()
+    }
+    console.log('  ok  a join as a different identity drops the carried reply state')
+  }
+
+  // The shared cross-client contract (testdata/client_contract.json): all six sections against
+  // the DSH plugin, the same vectors the Go CLI and Pi run.
+  {
+    const contractEnvelope = (cs) => {
+      const from = cs.from ?? { team: CONTRACT.sender.team, ws: CONTRACT.sender.ws, agent: CONTRACT.sender.agent }
+      const env = {
+        id: 'evt_ct_in', kind: 'request', delivery: 'direct', trace_id: 'trc_ct', corr_id: 'corr_ct', hop: 1,
+        team: from.team, ws: from.ws, from: from.agent, to_team: 'team-a', ...cs.incoming,
+      }
+      if (env.delivery === 'direct') Object.assign(env, { to_ws: 'ws-a', to: 'dsh_test' })
+      return env
+    }
+    const withContractMessage = async (name, cs, fn) => {
+      const session = await joinSession(`ct-${name}`, {
+        messages: [{ seq: 1, ack_token: 'ct1', envelope: contractEnvelope(cs) }],
+      })
+      try {
+        await waitFor(() => session.followups.length >= 1)
+        await fn(session)
+      } finally {
+        await session.close()
+      }
+    }
+
+    // 1. Partial direct overrides are refused locally, publish nothing, and leave the message
+    // repliable.
+    for (const [i, cs] of CONTRACT.partial_direct_overrides.entries()) {
+      await withContractMessage(`p${i}`, cs, async (session) => {
+        const reply = session.tool('nervebus_reply')
+        await assert.rejects(
+          () => reply.execute({ summary: 'x', reply_to_id: 'evt_ct_in', ...cs.override }, session.exec),
+          undefined,
+          `partial override ${cs.name}`,
+        )
+        assert.equal(session.stack.events.length, 0, `${cs.name}: nothing may be published`)
+        await reply.execute({ summary: 'still repliable', reply_to_id: 'evt_ct_in' }, session.exec)
+        assert.equal(session.stack.events.length, 1, `${cs.name}: the message stays repliable`)
+      })
+    }
+    // 2. Self-direct replies are refused for the cases that apply to the DSH plugin; teammates
+    // differing in agent, workspace or team are allowed.
+    for (const [i, cs] of CONTRACT.self_direct_reply.refused
+      .filter((c) => !c.applies_to || c.applies_to.includes('dsh')).entries()) {
+      await withContractMessage(`sref${i}`, cs, async (session) => {
+        const reply = session.tool('nervebus_reply')
+        await assert.rejects(
+          () => reply.execute({ summary: 'x', reply_to_id: 'evt_ct_in', ...cs.override }, session.exec),
+          undefined,
+          cs.name,
+        )
+        assert.equal(session.stack.events.length, 0, `${cs.name}: nothing may be published`)
+      })
+    }
+    for (const [i, cs] of CONTRACT.self_direct_reply.allowed.entries()) {
+      await withContractMessage(`sok${i}`, cs, async (session) => {
+        const reply = session.tool('nervebus_reply')
+        await reply.execute({ summary: 'x', reply_to_id: 'evt_ct_in', ...cs.override }, session.exec)
+        assert.equal(session.stack.events.length, 1, `${cs.name} must be allowed`)
+      })
+    }
+    // 3. Reply routing: direct, broadcast->direct, queue->queue, and a reply_to override with
+    // its own corr_id, all at hop+1.
+    for (const [i, cs] of CONTRACT.reply_routing.entries()) {
+      await withContractMessage(`rt${i}`, cs, async (session) => {
+        await session.tool('nervebus_reply').execute({ summary: 'x' }, session.exec)
+        const got = session.stack.events[0]
+        for (const [k, want] of Object.entries(cs.expect)) assert.equal(got[k], want, `${cs.name}: ${k}`)
+        assert.equal(got.parent_id, 'evt_ct_in', `${cs.name}: parent_id`)
+      })
+    }
+    // 4. A no_reply message is never answered.
+    await withContractMessage('nr', CONTRACT.no_reply_refusal, async (session) => {
+      await assert.rejects(
+        () => session.tool('nervebus_reply').execute({ summary: 'x', reply_to_id: 'evt_ct_in' }, session.exec),
+        /no_reply/,
+      )
+      assert.equal(session.stack.events.length, 0, 'a no_reply message must not be answered')
+    })
+    // 5. Bridge error bodies: a single-field {"error":"..."} is decoded; multi-field JSON and
+    // plain text stay as received.
+    {
+      const cases = CONTRACT.http_error_decode
+      const session = await joinSession('ct-err', {
+        messages: [],
+        failSummary: 'fail probe',
+        failSummaryRemaining: cases.length,
+        failStatus: cases[0].status,
+      })
+      try {
+        const send = session.tool('nervebus_send')
+        for (const cs of cases) {
+          session.stack.state.failStatus = cs.status
+          session.stack.state.failBody = cs.body
+          await assert.rejects(
+            () => send.execute({ delivery: 'queue', to_team: 'team-b', summary: 'fail probe' }, session.exec),
+            (err) => cs.contains.every((s) => err.message.includes(s)) && cs.absent.every((s) => !err.message.includes(s)),
+            cs.name,
+          )
+        }
+      } finally {
+        await session.close()
+      }
+    }
+    // 6. Plugin relay/hop/carry scenarios: message delivery and footer text first, then
+    // tool-neutral steps (forward/reply/rejoin).
+    {
+      const playStep = async (session, step, sc) => {
+        const where = `${sc.name}: ${step.do}`
+        if (step.do === 'rejoin') {
+          const name = step.same_identity ? 'dsh_test' : 'dsh_other'
+          session.stack.state.whoami.name = name
+          const joined = await session.command.handler({
+            agent: session.agent,
+            rawInput: `join team-a ${name} ws-a --url ${session.stack.url}`,
+            signal: new AbortController().signal,
+          })
+          assert.equal(joined.kind, 'success', joined.text)
+          return
+        }
+        const tool = session.tool(step.do === 'forward' ? 'nervebus_send' : 'nervebus_reply')
+        const params = step.do === 'forward'
+          ? { delivery: 'direct', to_team: 'team-c', to_ws: 'wc', to: 'pc', summary: 'relay', parent_id: step.parent, inherit_reply_to: step.inherit_reply_to }
+          : { summary: 'answer', ...(step.reply_to_id ? { reply_to_id: step.reply_to_id } : {}) }
+        if (step.expect_error) {
+          return assert.rejects(
+            () => tool.execute(params, session.exec),
+            { message: new RegExp(step.expect_error.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) },
+            where,
+          )
+        }
+        const res = await tool.execute(params, session.exec)
+        if (step.expect_parent) assert.equal(res.parent_id, step.expect_parent, where)
+      }
+      for (const [i, sc] of CONTRACT.plugin_relay_and_hop.entries()) {
+        const base = { team: 'team-x', ws: 'ws-x', from: 'px', kind: 'request', delivery: 'direct', trace_id: 'tr_ct' }
+        const messages = sc.incoming.map((m, j) => ({
+          seq: j + 1,
+          ack_token: `sc${j}`,
+          envelope: { ...base, corr_id: `c_${m.id}`, summary: m.id, ...m },
+        }))
+        const session = await joinSession(`ct-sc${i}`, { messages })
+        try {
+          await waitFor(() => session.followups.length >= sc.incoming.length)
+          const contentOf = (id) => session.followups.map((m) => m.content[0].text).find((c) => c.includes(`id=${id} `))
+          for (const [id, text] of Object.entries(sc.footer_contains ?? {})) assert.ok(contentOf(id)?.includes(text), `${sc.name}: ${id} must say ${text}`)
+          for (const [id, text] of Object.entries(sc.footer_absent ?? {})) assert.ok(!contentOf(id)?.includes(text), `${sc.name}: ${id} must not say ${text}`)
+          for (const step of sc.steps) await playStep(session, step, sc)
+        } finally {
+          await session.close()
+        }
+      }
+    }
+    console.log('  ok  shared client contract (refusals, routing, error decode, relay/hop/carry)')
   }
 
   // no_reply drops the reply instruction and makes nervebus_reply refuse the message; a session

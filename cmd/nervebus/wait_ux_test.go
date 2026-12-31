@@ -127,7 +127,7 @@ func newHeartbeatTestServer(t *testing.T, status int) (*httptest.Server, func() 
 	}
 }
 
-// TestWaitHeartbeat covers Gap 3: gen0 idle heartbeats during direct wait and stop conditions.
+// TestWaitHeartbeat covers Gap 3: gen0 keepalive heartbeats during direct wait and stop conditions.
 func TestWaitHeartbeat(t *testing.T) {
 	srv, gotEvents := newHeartbeatTestServer(t, http.StatusOK)
 	_ = cmdWait(context.Background(), []string{
@@ -139,7 +139,7 @@ func TestWaitHeartbeat(t *testing.T) {
 		t.Fatalf("expected >=1 gen0 idle heartbeat, got %d", len(evs))
 	}
 	for _, ev := range evs {
-		if ev.Kind != bus.KindEvent || ev.EventType != bus.EventTypeHeartbeat || ev.State != bus.StateIdle || ev.Team != "team-a" || ev.WS != "wa" || ev.From != "a1" {
+		if ev.Kind != bus.KindEvent || ev.EventType != bus.EventTypeHeartbeat || ev.State != "" || ev.Summary != "" || ev.Team != "team-a" || ev.WS != "wa" || ev.From != "a1" {
 			t.Fatalf("unexpected heartbeat envelope: %+v", ev)
 		}
 	}

@@ -304,6 +304,9 @@ func authorizeAgentPublish(p *Principal, env *bus.Envelope) error {
 	if isReservedHumanSender(env.From) {
 		return fmt.Errorf("forbidden: agent tokens cannot use reserved human sender %q", env.From)
 	}
+	if err := p.authorizeTargetTeams(env); err != nil {
+		return err
+	}
 	// Review fields (approved_by, rejected_by, draft_id, state=rejected) are already
 	// blocked for all callers in AuthorizePublish above.
 	// Server-enforced L2 outbound gate: agent cross-team artifacts must enter pending_review.
@@ -315,6 +318,30 @@ func authorizeAgentPublish(p *Principal, env *bus.Envelope) error {
 		return fmt.Errorf("forbidden: token cannot target workspace %q", env.ToWS)
 	}
 	return nil
+}
+
+// authorizeTargetTeams enforces an agent's allowed_target_teams on every kind of event: the
+// teams it addresses (to_team) and the team its answer is routed to (reply_to.team, or a
+// relay could launder a message through an allowed team). The gate keys on the list being
+// present, never on its length. The agent's own team is always allowed. The error echoes the
+// team the caller sent and nothing of the allowlist.
+func (p *Principal) authorizeTargetTeams(env *bus.Envelope) error {
+	if p.AllowedTargetTeams == nil {
+		return nil
+	}
+	if !p.targetTeamAllowed(env.ToTeam) {
+		return fmt.Errorf("forbidden: token cannot target team %q", env.ToTeam)
+	}
+	if env.ReplyTo != nil && !p.targetTeamAllowed(env.ReplyTo.Team) {
+		return fmt.Errorf("forbidden: token cannot target team %q as reply_to", env.ReplyTo.Team)
+	}
+	return nil
+}
+
+// targetTeamAllowed reports whether an agent with an allowed_target_teams list may address
+// team. No team named (an intra-team message) and its own team always pass; the match is exact.
+func (p *Principal) targetTeamAllowed(team string) bool {
+	return team == "" || team == p.Team || slices.Contains(p.AllowedTargetTeams, team)
 }
 
 func (a *AuthStore) AuthorizeOperator(p *Principal) error {

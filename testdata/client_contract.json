@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "comment": "One contract for every client (Go CLI, Pi, DSH). $CALLER_TEAM, $CALLER_WS and $CALLER_AGENT stand for the identity the client runs as. A client that does not apply a case lists it out in applies_to.",
+  "sender": {"team": "team-x", "ws": "ws-x", "agent": "agent-x"},
+  "partial_direct_overrides": [
+    {"name": "direct alone", "override": {"delivery": "direct"}},
+    {"name": "missing to_ws", "override": {"delivery": "direct", "to_team": "team-y", "to": "agent-y"}},
+    {"name": "missing to_team", "override": {"delivery": "direct", "to_ws": "ws-y", "to": "agent-y"}},
+    {"name": "missing to", "override": {"delivery": "direct", "to_team": "team-y", "to_ws": "ws-y"}}
+  ],
+  "self_direct_reply": {
+    "refused": [
+      {"name": "default route back to a message the caller sent", "applies_to": ["cli"], "from": {"team": "$CALLER_TEAM", "ws": "$CALLER_WS", "agent": "$CALLER_AGENT"}, "override": {}},
+      {"name": "explicit direct override to the caller", "override": {"delivery": "direct", "to_team": "$CALLER_TEAM", "to_ws": "$CALLER_WS", "to": "$CALLER_AGENT"}}
+    ],
+    "allowed": [
+      {"name": "teammate with another agent name", "override": {"delivery": "direct", "to_team": "$CALLER_TEAM", "to_ws": "$CALLER_WS", "to": "teammate"}},
+      {"name": "same agent name in another workspace", "override": {"delivery": "direct", "to_team": "$CALLER_TEAM", "to_ws": "other-ws", "to": "$CALLER_AGENT"}},
+      {"name": "same agent name in another team", "override": {"delivery": "direct", "to_team": "other-team", "to_ws": "$CALLER_WS", "to": "$CALLER_AGENT"}}
+    ]
+  },
+  "reply_routing": [
+    {"name": "direct request is answered direct to the sender", "incoming": {"delivery": "direct"},
+     "expect": {"delivery": "direct", "to_team": "team-x", "to_ws": "ws-x", "to": "agent-x", "hop": 2}},
+    {"name": "broadcast request is answered direct to the sender", "incoming": {"delivery": "broadcast"},
+     "expect": {"delivery": "direct", "to_team": "team-x", "to_ws": "ws-x", "to": "agent-x", "hop": 2}},
+    {"name": "queue request is answered on the sender's team queue", "incoming": {"delivery": "queue"},
+     "expect": {"delivery": "queue", "to_team": "team-x", "hop": 2}},
+    {"name": "reply_to wins over the sender", "incoming": {"delivery": "direct", "reply_to": {"team": "team-r", "ws": "ws-r", "agent": "agent-r", "corr_id": "corr_rt", "mode": "direct"}},
+     "expect": {"delivery": "direct", "to_team": "team-r", "to_ws": "ws-r", "to": "agent-r", "corr_id": "corr_rt", "hop": 2}}
+  ],
+  "no_reply_refusal": {"incoming": {"delivery": "direct", "no_reply": true}},
+  "http_error_decode": [
+    {"name": "single-field error is decoded", "status": 400, "body": "{\"error\":\"hop limit exceeded (hop 4 \\u003e= max_hops 4)\"}",
+     "contains": ["hop limit exceeded (hop 4 >= max_hops 4)"], "absent": ["{\"error\"", "\\u003e"]},
+    {"name": "multi-field error is kept as received", "status": 400, "body": "{\"error\":\"a\",\"detail\":\"b\"}",
+     "contains": ["{\"error\":\"a\",\"detail\":\"b\"}"], "absent": []},
+    {"name": "plain text is kept", "status": 400, "body": "plain text",
+     "contains": ["plain text"], "absent": []}
+  ],
+  "plugin_relay_and_hop": [
+    {"name": "forwarding consumes the parent",
+     "incoming": [{"id": "evt_ct_f1"}, {"id": "evt_ct_f2"}],
+     "steps": [
+       {"do": "forward", "parent": "evt_ct_f1", "inherit_reply_to": true, "expect": "ok"},
+       {"do": "reply", "reply_to_id": "evt_ct_f1", "expect_error": "Already forwarded"},
+       {"do": "reply", "expect_parent": "evt_ct_f2"}
+     ]},
+    {"name": "a plain delegation keeps the parent repliable",
+     "incoming": [{"id": "evt_ct_d1"}],
+     "steps": [
+       {"do": "forward", "parent": "evt_ct_d1", "inherit_reply_to": false, "expect": "ok"},
+       {"do": "reply", "reply_to_id": "evt_ct_d1", "expect_parent": "evt_ct_d1"}
+     ]},
+    {"name": "a no_reply parent cannot be forwarded",
+     "incoming": [{"id": "evt_ct_n1", "no_reply": true}],
+     "steps": [
+       {"do": "forward", "parent": "evt_ct_n1", "inherit_reply_to": true, "expect_error": "inherit_reply_to cannot forward a no_reply message"}
+     ]},
+    {"name": "no hop budget left: never pending, replies and forwards refused",
+     "incoming": [{"id": "evt_ct_h1", "hop": 3, "max_hops": 4}, {"id": "evt_ct_h2", "hop": 1, "max_hops": 4}],
+     "footer_contains": {"evt_ct_h1": "Hop budget reached (hop=3/4)"},
+     "footer_absent": {"evt_ct_h1": "Reply ONCE"},
+     "steps": [
+       {"do": "reply", "expect_parent": "evt_ct_h2"},
+       {"do": "reply", "reply_to_id": "evt_ct_h1", "expect_error": "Hop budget exhausted"},
+       {"do": "forward", "parent": "evt_ct_h1", "inherit_reply_to": true, "expect_error": "no hop budget left"},
+       {"do": "reply", "expect_error": "No pending"}
+     ]},
+    {"name": "a rejoin of the same identity keeps the reply state; leave or another identity clears it",
+     "incoming": [{"id": "evt_ct_c1"}, {"id": "evt_ct_c2"}],
+     "steps": [
+       {"do": "reply", "reply_to_id": "evt_ct_c1", "expect_parent": "evt_ct_c1"},
+       {"do": "rejoin", "same_identity": true},
+       {"do": "reply", "reply_to_id": "evt_ct_c1", "expect_error": "Already replied"},
+       {"do": "reply", "reply_to_id": "evt_ct_c2", "expect_parent": "evt_ct_c2"},
+       {"do": "rejoin", "same_identity": false},
+       {"do": "reply", "reply_to_id": "evt_ct_c2", "expect_error": "No pending"}
+     ]}
+  ]
+}

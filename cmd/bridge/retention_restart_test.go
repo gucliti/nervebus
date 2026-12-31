@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/gucliti/nervebus/internal/client"
 	"github.com/gucliti/nervebus/internal/runner"
 	"github.com/gucliti/nervebus/internal/testutil"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 type logSink struct {
@@ -46,6 +48,24 @@ func (s *logSink) Contains(sub string) bool {
 	}
 }
 
+// publishFillerAsync queues one filler message. When the server falls behind acknowledging
+// earlier ones, PublishAsync refuses with ErrTooManyStalledMsgs; that is back-pressure, so the
+// same message is retried after a pause rather than failing the test.
+func publishFillerAsync(t *testing.T, srv *Server, i int) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		_, err := srv.js.PublishAsync("agents.inbox.filler-team.request", []byte("{}"))
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, jetstream.ErrTooManyStalledMsgs) || time.Now().After(deadline) {
+			t.Fatalf("publish filler %d: %v", i, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestRetentionRestart(t *testing.T) {
 	natsURL := testutil.StartNATS(t)
 	ctx := context.Background()
@@ -62,9 +82,7 @@ func TestRetentionRestart(t *testing.T) {
 		t.Fatalf("publish parent: %v", err)
 	}
 	for i := 0; i < 10_001; i++ {
-		if _, err := srv.js.PublishAsync("agents.inbox.filler-team.request", []byte("{}")); err != nil {
-			t.Fatalf("publish filler %d: %v", i, err)
-		}
+		publishFillerAsync(t, srv, i)
 	}
 	select {
 	case <-srv.js.PublishAsyncComplete():
@@ -132,7 +150,7 @@ func TestRetentionRestart(t *testing.T) {
 			DedupFile:  filepath.Join(t.TempDir(), "w1-dedup.jsonl"), DedupLimit: 100,
 		}
 	}
-	startRunner := func(cfg runner.Config, out *logSink) func() {
+	startRunner := func(cfg runner.Config, out *logSink) (func(), *runner.DedupStore) {
 		dedup, err := runner.OpenDedupStore(cfg.DedupFile, cfg.DedupLimit)
 		if err != nil {
 			t.Fatalf("open dedup: %v", err)
@@ -156,7 +174,7 @@ func TestRetentionRestart(t *testing.T) {
 			}
 		}
 		t.Cleanup(stop)
-		return stop
+		return stop, dedup
 	}
 	hubConnected := func(h *hub) int {
 		rec := httptest.NewRecorder()
@@ -169,7 +187,7 @@ func TestRetentionRestart(t *testing.T) {
 	}
 	cfg1 := makeCfg(ts2.URL)
 	cfg1.DedupFile = filepath.Join(t.TempDir(), "w1-dedup.jsonl")
-	stop1 := startRunner(cfg1, newLogSink())
+	stop1, dedup1 := startRunner(cfg1, newLogSink())
 	testutil.WaitUntil(t, 10*time.Second, "runner 1 connected to hub", func() bool {
 		return hubConnected(srv2.hub) == 1
 	})
@@ -182,6 +200,12 @@ func TestRetentionRestart(t *testing.T) {
 	testutil.WaitUntil(t, 15*time.Second, "runner child execution", func() bool {
 		b, err := os.ReadFile(marker)
 		return err == nil && strings.Contains(string(b), "ran")
+	})
+	// The child writes the marker before the runner records the ID as done (it reports its
+	// state to the bridge in between), and stopping earlier would lose the dedup entry. Stop only
+	// once the ID is recorded: Close flushes what is recorded to the dedup file.
+	testutil.WaitUntil(t, 15*time.Second, "runner 1 recorded the child as done", func() bool {
+		return dedup1.Has("evt_w1_dedup")
 	})
 	stop1()
 	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
@@ -203,7 +227,7 @@ func TestRetentionRestart(t *testing.T) {
 	cfg2 := makeCfg(ts3.URL)
 	cfg2.DedupFile = cfg1.DedupFile
 	out2 := newLogSink()
-	stop2 := startRunner(cfg2, out2)
+	stop2, _ := startRunner(cfg2, out2)
 	testutil.WaitUntil(t, 15*time.Second, "runner dedup reload hit", func() bool {
 		return out2.Contains("dedup_hit")
 	})

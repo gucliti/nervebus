@@ -11,22 +11,24 @@ export interface PrincipalForm {
   team: string;
   teams: string;
   ws: string;
+  targets: string; // allowed_target_teams, agents only
   ttl: string; // minutes, enrollments only
 }
 
-export const EMPTY_FORM: PrincipalForm = { role: 'agent', name: '', team: '', teams: '', ws: '', ttl: '5' };
+export const EMPTY_FORM: PrincipalForm = { role: 'agent', name: '', team: '', teams: '', ws: '', targets: '', ttl: '5' };
 
 export interface FieldSet {
   team: boolean;
   teams: boolean;
   ws: boolean;
+  targets: boolean;
 }
 
 const SCOPE: Record<FormRole, FieldSet> = {
-  agent: { team: true, teams: false, ws: true },
-  operator: { team: false, teams: true, ws: true },
-  observer: { team: false, teams: true, ws: true },
-  admin: { team: false, teams: false, ws: false },
+  agent: { team: true, teams: false, ws: true, targets: true },
+  operator: { team: false, teams: true, ws: true, targets: false },
+  observer: { team: false, teams: true, ws: true, targets: false },
+  admin: { team: false, teams: false, ws: false, targets: false },
 };
 
 /** Roles a form may offer: an invitation never grants admin. */
@@ -41,7 +43,7 @@ export function fieldsFor(role: FormRole): FieldSet {
 /** Switching role drops every field the new role does not take, so nothing hidden is submitted. */
 export function switchRole(f: PrincipalForm, role: FormRole): PrincipalForm {
   const keep = SCOPE[role];
-  return { ...f, role, team: keep.team ? f.team : '', teams: keep.teams ? f.teams : '', ws: keep.ws ? f.ws : '' };
+  return { ...f, role, team: keep.team ? f.team : '', teams: keep.teams ? f.teams : '', ws: keep.ws ? f.ws : '', targets: keep.targets ? f.targets : '' };
 }
 
 export function splitList(raw: string): string[] {
@@ -83,6 +85,18 @@ function scopeError(f: PrincipalForm, team: string, teams: string[], ws: string[
   return badWs === null ? null : `invalid workspace "${badWs}"`;
 }
 
+// targetError mirrors the bridge for allowed_target_teams: agents only, no "*" (blank means no
+// limit), every item a valid token, no duplicates (exact, case-sensitive).
+function targetError(role: FormRole, targets: string[]): string | null {
+  if (targets.length === 0) return null;
+  if (!SCOPE[role].targets) return `${role} takes no allowed target teams`;
+  if (targets.includes('*')) return 'allowed target teams cannot be "*"; leave it blank for no limit';
+  const bad = badItems(targets, false);
+  if (bad !== null) return `invalid target team "${bad}"`;
+  const dup = targets.find((v, i) => targets.indexOf(v) !== i);
+  return dup === undefined ? null : `duplicate target team "${dup}"`;
+}
+
 function ttlSecondsOf(raw: string): number | null | undefined {
   if (raw.trim() === '') return undefined;
   const minutes = Number(raw);
@@ -98,12 +112,14 @@ export function validateForm(f: PrincipalForm, kind: FormKind): FormResult {
   const team = f.team.trim();
   const teams = splitList(f.teams);
   const ws = splitList(f.ws);
-  const bad = scopeError(f, team, teams, ws);
+  const targets = splitList(f.targets);
+  const bad = scopeError(f, team, teams, ws) ?? targetError(f.role, targets);
   if (bad) return fail(bad);
   const request: PrincipalRequest = { role: f.role, name };
   if (team) request.team = team;
   if (teams.length) request.allowed_teams = teams;
   if (ws.length) request.allowed_workspaces = ws;
+  if (targets.length) request.allowed_target_teams = targets;
   if (kind === 'entry') return { ok: true, request };
   const ttlSeconds = ttlSecondsOf(f.ttl);
   if (ttlSeconds === null) return fail('ttl must be between 1 and 1440 minutes');

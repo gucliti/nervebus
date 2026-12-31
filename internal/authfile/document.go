@@ -38,6 +38,8 @@ type Enrollment struct {
 	AllowedWorkspaces []string  `json:"allowed_workspaces,omitempty"`
 	CreatedBy         string    `json:"created_by"`
 	ExpiresAt         time.Time `json:"expires_at"`
+	// AllowedTargetTeams is copied into the entry this enrollment grants (agents only).
+	AllowedTargetTeams []string `json:"allowed_target_teams,omitempty"`
 }
 
 // Document is the single KV value that holds every principal and pending enrollment.
@@ -72,7 +74,8 @@ func NewEnrollment() (code, id, codeHash string, err error) {
 // Entry builds the auth entry this enrollment grants once redeemed with token.
 func (e *Enrollment) Entry(token string) Entry {
 	return Entry{Token: token, Name: e.Name, Team: e.Team, Role: e.Role,
-		AllowedTeams: e.AllowedTeams, AllowedWorkspaces: e.AllowedWorkspaces}
+		AllowedTeams: e.AllowedTeams, AllowedWorkspaces: e.AllowedWorkspaces,
+		AllowedTargetTeams: e.AllowedTargetTeams}
 }
 
 // Validate checks that the enrollment would grant a valid, non-admin entry.

@@ -286,6 +286,9 @@ func (l *presenceLeaseRegistry) renewLocked(team, ws, agent string, gen uint64, 
 		if l.bootstrapTeamFullLocked(team, now, maxTeam) {
 			return renewTeamFull
 		}
+		if state == "" {
+			state = bus.StateIdle // a keepalive that opens a lease still exposes a valid state
+		}
 		l.entries[k] = presenceLeaseEntry{status: leaseActive, team: team, ws: ws, agent: agent, state: state, summary: summary, seen: now, appliedSeq: e.appliedSeq}
 		l.noteMaxLocked(team, now)
 		return renewOK

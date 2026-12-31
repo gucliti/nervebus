@@ -31,7 +31,9 @@ type authSessions = sync.Map
 func principalEqual(a, b Principal) bool {
 	return a.Role == b.Role && a.Team == b.Team && a.Name == b.Name &&
 		slices.Equal(a.AllowedTeams, b.AllowedTeams) &&
-		slices.Equal(a.AllowedWorkspaces, b.AllowedWorkspaces)
+		slices.Equal(a.AllowedWorkspaces, b.AllowedWorkspaces) &&
+		slices.Equal(a.AllowedTargetTeams, b.AllowedTargetTeams) &&
+		(a.AllowedTargetTeams == nil) == (b.AllowedTargetTeams == nil)
 }
 
 // lookup returns the principal currently registered for token.

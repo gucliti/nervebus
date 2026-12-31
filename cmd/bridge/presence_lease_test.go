@@ -317,3 +317,72 @@ func TestHeartbeatTeamCapHTTP(t *testing.T) {
 		t.Fatal("rejected heartbeat must not create a presence lease")
 	}
 }
+
+func snapshotEntry(t *testing.T, reg *presenceLeaseRegistry, agent string) (state, summary string) {
+	t.Helper()
+	for _, e := range reg.snapshot() {
+		if e.Agent == agent {
+			return e.State, e.Summary
+		}
+	}
+	t.Fatalf("agent %s not in presence snapshot", agent)
+	return "", ""
+}
+
+// A keepalive heartbeat (no state, no summary) refreshes the lease and leaves what the agent
+// last presented; an explicit heartbeat still replaces it; a keepalive that opens a lease
+// presents idle.
+func TestKeepaliveHeartbeatKeepsState(t *testing.T) {
+	t.Parallel()
+	reg, now := newLeaseRegistryForTest()
+	if !reg.RenewTeamState("", "ws_a", "agent_a", 0, "", "") {
+		t.Fatal("keepalive must bootstrap an unseen gen0 agent")
+	}
+	if st, _ := snapshotEntry(t, reg, "agent_a"); st != bus.StateIdle {
+		t.Fatalf("bootstrapped keepalive state = %q, want idle", st)
+	}
+	if !reg.UpdateState("", "ws_a", "agent_a", 0, bus.StateWorking, "busy") {
+		t.Fatal("explicit state update refused")
+	}
+	*now = now.Add(bus.PresenceMaxAge / 2)
+	if !reg.RenewTeamState("", "ws_a", "agent_a", 0, "", "") {
+		t.Fatal("keepalive must renew the lease")
+	}
+	if st, sum := snapshotEntry(t, reg, "agent_a"); st != bus.StateWorking || sum != "busy" {
+		t.Fatalf("keepalive changed presentation to %q/%q, want working/busy", st, sum)
+	}
+	// The keepalive refreshed seen: the lease is still alive past the original expiry.
+	*now = now.Add(bus.PresenceMaxAge * 3 / 4)
+	if !reg.RenewTeamState("", "ws_a", "agent_a", 0, bus.StateIdle, "done") {
+		t.Fatal("explicit heartbeat refused")
+	}
+	if st, sum := snapshotEntry(t, reg, "agent_a"); st != bus.StateIdle || sum != "done" {
+		t.Fatalf("explicit heartbeat gave %q/%q, want idle/done", st, sum)
+	}
+}
+
+// Over HTTP: a keepalive is accepted, other heartbeat states are still refused.
+func TestKeepaliveHeartbeatHTTP(t *testing.T) {
+	t.Parallel()
+	ts, srv := startBridgeTestServer(t, testBridgeOpts{})
+	if code, body := leasePost(t, ts.URL, "evt_ka_boot", bus.EventTypeHeartbeat, "", 0); code != http.StatusAccepted {
+		t.Fatalf("keepalive bootstrap = %d (%v), want 202", code, body)
+	}
+	if code, body := leasePost(t, ts.URL, "evt_ka_state", "", bus.StateWorking, 0); code != http.StatusAccepted {
+		t.Fatalf("state event = %d (%v), want 202", code, body)
+	}
+	if code, body := leasePost(t, ts.URL, "evt_ka_again", bus.EventTypeHeartbeat, "", 0); code != http.StatusAccepted {
+		t.Fatalf("keepalive renewal = %d (%v), want 202", code, body)
+	}
+	if st, _ := snapshotEntry(t, srv.presenceLeases(), "pi_fe"); st != bus.StateWorking {
+		t.Fatalf("state after keepalive = %q, want working", st)
+	}
+	for _, bad := range []string{bus.StateError, bus.StateOffline, bus.StateBlocked} {
+		if code, _ := leasePost(t, ts.URL, "evt_ka_bad_"+bad, bus.EventTypeHeartbeat, bad, 0); code != http.StatusBadRequest {
+			t.Fatalf("heartbeat with state %q = %d, want 400", bad, code)
+		}
+	}
+	if code, _ := leasePost(t, ts.URL, "evt_ka_join", bus.EventTypeJoin, "", 0); code != http.StatusBadRequest {
+		t.Fatalf("join without state = %d, want 400", code)
+	}
+}
