@@ -115,9 +115,8 @@ const EventListItem = React.memo(({
     </div>
 
     <div className="mt-1.5 truncate font-mono text-sm font-semibold text-slate-900">
-      {env.from}
-      {env.to ? ` → ${env.to}` : ''}
-      <span className="ml-1.5 text-xs font-normal text-slate-500">({env.ws})</span>
+      {env.from} <span className="text-xs font-normal text-slate-500">({env.ws})</span>
+      {env.to ? <> → {env.to}{env.to_ws ? <span className="text-xs font-normal text-slate-500"> ({env.to_ws})</span> : null}</> : null}
     </div>
 
     {env.summary && (
@@ -147,17 +146,19 @@ interface EventDetailPaneProps {
   onStartResizeV: (e: React.PointerEvent) => void;
   onClose: () => void;
   operatorToken?: string;
+  identity?: WhoAmI;
   deliveryEnabled?: boolean;
   onNotice: (msg: string) => void;
 }
 
-const EventDetailPane: React.FC<EventDetailPaneProps> = ({
+export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
   event,
   height,
   resizingV,
   onStartResizeV,
   onClose,
   operatorToken,
+  identity,
   deliveryEnabled,
   onNotice,
 }) => {
@@ -245,32 +246,38 @@ const EventDetailPane: React.FC<EventDetailPaneProps> = ({
         {safeFormatJSON(event)}
       </pre>
 
-      <form onSubmit={handleSendReply} className="mt-2.5 shrink-0">
-        <div className="mb-1.5 text-xs text-slate-600">
-          L1 Reply / Unblock as <span className="font-semibold text-sky-700">human</span> →{' '}
-          <span className="font-mono font-semibold text-slate-900">
-            {event.ws}/{event.from}
-          </span>
+      {identity?.role === 'observer' ? (
+        <div className="mt-2.5 shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-500">
+          Read-only observer: L1 Reply / Unblock is disabled.
         </div>
-        <div className="flex gap-2">
-          <input
-            value={replyText}
-            onChange={(e) => setReplyText(e.target.value)}
-            placeholder="Type decision or reply..."
-            className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={sending || !replyText.trim() || !built.ok}
-            title={built.ok ? undefined : built.reason}
-            className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50"
-          >
-            <Send className="h-3.5 w-3.5" />
-            Reply
-          </button>
-        </div>
-        {!built.ok && <div className="mt-1 text-xs text-rose-600">Cannot reply: {built.reason}</div>}
-      </form>
+      ) : (
+        <form onSubmit={handleSendReply} className="mt-2.5 shrink-0">
+          <div className="mb-1.5 text-xs text-slate-600">
+            L1 Reply / Unblock as <span className="font-semibold text-sky-700">human</span> →{' '}
+            <span className="font-mono font-semibold text-slate-900">
+              {event.ws}/{event.from}
+            </span>
+          </div>
+          <div className="flex gap-2">
+            <input
+              value={replyText}
+              onChange={(e) => setReplyText(e.target.value)}
+              placeholder="Type decision or reply..."
+              className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={sending || !replyText.trim() || !built.ok}
+              title={built.ok ? undefined : built.reason}
+              className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" />
+              Reply
+            </button>
+          </div>
+          {!built.ok && <div className="mt-1 text-xs text-rose-600">Cannot reply: {built.reason}</div>}
+        </form>
+      )}
     </div>
   );
 };
@@ -789,6 +796,7 @@ export const InspectorDrawer: React.FC<Props> = (props) => {
               onStartResizeV={layout.startResizeVertical}
               onClose={() => setSelectedId(null)}
               operatorToken={operatorToken}
+              identity={props.identity}
               deliveryEnabled={props.deliveryEnabled}
               onNotice={onNotice}
             />

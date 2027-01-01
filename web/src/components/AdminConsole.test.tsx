@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { AdminConsole, RevealCard } from './AdminConsole';
+import { AdminConsole, EnrollmentRevokeButton, EntryDeleteButton, RevealCard } from './AdminConsole';
 import type { WhoAmI } from '../api';
+import type { AdminEnrollment, AdminEntry } from '../adminApi';
 
 const who = (extra: Partial<WhoAmI>): WhoAmI => ({
   auth_enabled: true,
@@ -49,5 +50,21 @@ describe('RevealCard', () => {
   it('shows the send limit next to the credential when there is one', () => {
     const reveal = { title: 'Token for agent a', label: 'Token', value: 'nb_once', detail: 'Send limit: own team and team-b' };
     expect(renderToStaticMarkup(<RevealCard reveal={reveal} onClose={() => {}} />)).toContain('Send limit: own team and team-b');
+  });
+});
+
+describe('AdminConsole row action accessible names', () => {
+  it('names the Delete button after the entry', () => {
+    const entry = { id: 'entry-1', role: 'agent', name: 'obs_tmp_audit' } as AdminEntry;
+    const html = renderToStaticMarkup(<EntryDeleteButton entry={entry} busy={false} onDelete={() => {}} />);
+    expect(html).toContain('aria-label="Delete obs_tmp_audit"');
+    expect(html).toContain('>Delete</button>');
+  });
+
+  it('names the Revoke button after the enrollment id', () => {
+    const enrollment = { id: 'enr_abc123', role: 'agent', name: 'tmp', created_by: 'admin:root', expires_at: '2027-01-01T00:00:00Z' } as AdminEnrollment;
+    const html = renderToStaticMarkup(<EnrollmentRevokeButton enrollment={enrollment} busy={false} onRevoke={() => {}} />);
+    expect(html).toContain('aria-label="Revoke enr_abc123"');
+    expect(html).toContain('>Revoke</button>');
   });
 });

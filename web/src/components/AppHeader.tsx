@@ -24,7 +24,7 @@ const PillButton: React.FC<{
     type="button"
     onClick={onClick}
     title={title}
-    className={`flex items-center gap-1 rounded-full border px-3 py-1 font-medium transition ${tone}`}
+    className={`flex shrink-0 items-center gap-1 rounded-full border px-3 py-1 font-medium transition ${tone}`}
   >
     {children}
   </button>
@@ -180,8 +180,8 @@ export interface AppHeaderProps {
 }
 
 export const AppHeader: React.FC<AppHeaderProps> = (p) => (
-  <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4 shadow-xs">
-    <div className="flex items-center gap-3">
+  <header className="flex h-14 shrink-0 items-center justify-between gap-3 overflow-x-auto whitespace-nowrap border-b border-slate-200 bg-white px-4 shadow-xs">
+    <div className="flex shrink-0 items-center gap-3">
       <div className="flex items-center gap-2 font-mono text-base font-bold tracking-tight text-slate-900">
         <Radio className="h-4 w-4 text-sky-600" />
         Nervebus
@@ -189,7 +189,7 @@ export const AppHeader: React.FC<AppHeaderProps> = (p) => (
       <ViewCrumb view={p.view} onGlobal={p.onGlobal} />
     </div>
 
-    <div className="flex items-center gap-2.5 text-sm">
+    <div className="flex shrink-0 items-center gap-2.5 text-sm">
       <span className="flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 font-medium text-slate-700">
         <Activity className="h-3.5 w-3.5 text-emerald-600" />
         {p.metrics.online}/{p.metrics.total} online

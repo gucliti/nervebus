@@ -161,6 +161,10 @@ function upsertSenderAgent(
 ): string {
   const srcKey = `${env.ws}/${env.from}`;
   const prevSrc = agents.get(srcKey);
+  // Don't let older backfill events overwrite newer agent timestamps.
+  const authorityMs = authorityTs ? Date.parse(authorityTs) : NaN;
+  const prevSeenMs = prevSrc?.lastSeenAt ? Date.parse(prevSrc.lastSeenAt) : NaN;
+  const useAuthority = !prevSrc || Number.isNaN(prevSeenMs) || Number.isNaN(authorityMs) || authorityMs >= prevSeenMs;
   const nextSrc: AgentRecord = {
     key: srcKey,
     ws: env.ws,
@@ -169,10 +173,10 @@ function upsertSenderAgent(
     state: prevSrc?.state ?? 'unknown',
     summary: prevSrc?.summary ?? '',
     stateUpdatedAt: prevSrc?.stateUpdatedAt ?? null,
-    lastSeenAt: authorityTs || prevSrc?.lastSeenAt || null,
-    lastSeenServerAt: authorityTs || prevSrc?.lastSeenServerAt || null,
+    lastSeenAt: useAuthority ? (authorityTs || prevSrc?.lastSeenAt || null) : (prevSrc?.lastSeenAt || null),
+    lastSeenServerAt: useAuthority ? (authorityTs || prevSrc?.lastSeenServerAt || null) : (prevSrc?.lastSeenServerAt || null),
   };
-  if (env.kind === 'event' && isValidAgentState(env.state)) {
+  if (env.kind === 'event' && isValidAgentState(env.state) && useAuthority) {
     // Heartbeats refresh liveness without clobbering blocked/error/done/offline state.
     const preserveState =
       isHeartbeatEvent(env) &&
@@ -341,6 +345,8 @@ function updateMutableReview(
   opts: MutableApplyOptions,
 ): void {
   if (isPendingReview) {
+    const existing = state.reviews.get(env.id);
+    if (existing && existing.status !== 'pending') return;
     const rec: ReviewRecord = { draftId: env.id, draft: env, status: 'pending' };
     state.reviews.set(env.id, rec);
     opts.onReviewChange?.(env.id, rec);
@@ -389,7 +395,7 @@ function applyMutableRetained(
     if (env.kind === 'response' || isTerminalAuditEvent(env)) {
       state.pendingCorrs.delete(key);
       if (env.corr_id && env.corr_id !== key) state.pendingCorrs.delete(env.corr_id);
-    } else if (env.kind === 'request' || (env.kind === 'artifact' && derived.isCrossTeam && !derived.isPendingReview)) {
+    } else if (!env.no_reply && (env.kind === 'request' || (env.kind === 'artifact' && derived.isCrossTeam && !derived.isPendingReview))) {
       if (!state.pendingCorrs.has(key)) state.pendingCorrs.set(key, env);
     }
   }
@@ -450,7 +456,8 @@ function shouldSkipExistingPresence(
   entryMs: number,
   effectiveLastSeenMs: number,
 ): boolean {
-  if (existing.state === 'offline') return true;
+  if (existing.state === 'offline' && existing.lastSeenServerAt && entryMs <= Date.parse(existing.lastSeenServerAt)) return true;
+  if (existing.state === 'offline' && !existing.lastSeenServerAt && existing.stateUpdatedAt && entryMs <= Date.parse(existing.stateUpdatedAt)) return true;
   if (existing.stateUpdatedAt && entryMs < Date.parse(existing.stateUpdatedAt)) return true;
   if (existing.lastSeenServerAt) return entryMs <= Date.parse(existing.lastSeenServerAt);
   return Boolean(existing.lastSeenAt && effectiveLastSeenMs <= Date.parse(existing.lastSeenAt));

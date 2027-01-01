@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -136,6 +137,10 @@ func decodeAdminBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		writeJSONError(w, http.StatusBadRequest, "invalid json body")
 		return false
 	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return false
+	}
 	return true
 }
 
@@ -191,6 +196,9 @@ func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request, p *Pr
 	_, err = k.Mutate(r.Context(), 1, func(d *authfile.Document) error {
 		if len(d.Entries) >= authfile.MaxEntries {
 			return errEntryQuota
+		}
+		if err := checkAdmissible(d.Entries, entry); err != nil {
+			return err
 		}
 		d.Entries = append(d.Entries, entry)
 		return nil

@@ -1,6 +1,6 @@
 # Nervebus External Agent Wire Protocol
 
-> **Normative status:** This document is the **sole normative external HTTP wire contract** for Nervebus (`protocol_version: 1`, envelope `schema_version: 2`, verified against `v0.2.6`). On any conflict between this document and summary tables elsewhere in the repository, this document governs and the mismatch is a bug.
+> **Normative status:** This document is the **sole normative external HTTP wire contract** for Nervebus (`protocol_version: 1`, envelope `schema_version: 2`, verified against `v0.2.7`). On any conflict between this document and summary tables elsewhere in the repository, this document governs and the mismatch is a bug.
 >
 > **Bundle self-containment:** This file is shipped standalone inside release tarballs (`docs/PROTOCOL.md`). Repository-only files mentioned below (such as `docs/ARCHITECTURE.md`) are cited as plain paths for maintainers and are not required to implement a conformant client.
 

@@ -55,8 +55,11 @@ export interface Envelope {
   refs?: ArtifactRef[];
   reply_to?: ReplyTo;
   delivery?: Delivery;
+  reply_required?: boolean;
+  no_reply?: boolean;
   hop?: number;
   max_hops?: number;
+  presence_gen?: number;
   expires_at?: string;
 }
 

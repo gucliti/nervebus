@@ -176,17 +176,30 @@ func TestAdminEntriesLifecycle(t *testing.T) {
 		t.Fatalf("new token rejected: %d", c)
 	}
 	for name, body := range map[string]string{
-		"duplicate identity": `{"role":"agent","name":"fresh","team":"team-a","allowed_workspaces":["ws"]}`,
 		"admin with scope":   `{"role":"admin","name":"x","team":"team-a"}`,
 		"human admin":        `{"role":"admin","name":"human_x"}`,
 		"unknown field":      `{"role":"observer","name":"o","allowed_teams":["*"],"allowed_workspaces":["*"],"token":"mine"}`,
 		"reserved inbox ws":  `{"role":"agent","name":"r1","team":"team-a","allowed_workspaces":["inbox"]}`,
 		"reserved bcast ws":  `{"role":"agent","name":"r2","team":"team-a","allowed_workspaces":["bcast"]}`,
 		"reserved direct ws": `{"role":"observer","name":"r3","allowed_teams":["*"],"allowed_workspaces":["direct"]}`,
+		"trailing garbage":   `{"role":"observer","name":"trail_tmp","allowed_teams":["*"],"allowed_workspaces":["*"]} GARBAGE`,
+		"second json value":  `{"role":"observer","name":"trail_tmp2","allowed_teams":["*"],"allowed_workspaces":["*"]}{"x":1}`,
 	} {
 		if c, _, _ := s.call(t, http.MethodPost, "/api/admin/entries", tokAdmin, body); c != http.StatusBadRequest {
 			t.Errorf("%s: status %d, want 400", name, c)
 		}
+	}
+	if _, raw, _ := s.call(t, http.MethodGet, "/api/admin/entries", tokAdmin, ""); strings.Contains(string(raw), "trail_tmp") {
+		t.Fatalf("trailing body must not create an entry: %s", raw)
+	}
+	if c, raw, _ := s.call(t, http.MethodPost, "/api/admin/enrollments", tokAdmin, `{"role":"observer","name":"trail_enr","allowed_teams":["*"],"allowed_workspaces":["*"]} GARBAGE`); c != http.StatusBadRequest {
+		t.Errorf("enrollment trailing garbage: status %d body %s, want 400", c, raw)
+	}
+	if _, raw, _ := s.call(t, http.MethodGet, "/api/admin/enrollments", tokAdmin, ""); strings.Contains(string(raw), "trail_enr") {
+		t.Fatalf("trailing enrollment body must not create an enrollment: %s", raw)
+	}
+	if c, raw, _ := s.call(t, http.MethodPost, "/api/admin/entries", tokAdmin, `{"role":"agent","name":"fresh","team":"team-a","allowed_workspaces":["ws"]}`); c != http.StatusConflict || !strings.Contains(string(raw), "already defined") {
+		t.Errorf("duplicate identity: status %d body %s, want 409 conflict", c, raw)
 	}
 	if c, _, _ := s.call(t, http.MethodDelete, "/api/admin/entries/"+made.ID, tokAdmin, ""); c != http.StatusNoContent {
 		t.Fatalf("delete: %d", c)

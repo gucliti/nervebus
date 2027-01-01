@@ -56,6 +56,10 @@ export function splitList(raw: string): string[] {
 const TOKEN_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const isHuman = (n: string) => /^human([_-]|$)/i.test(n);
 
+/** Mirrors internal/bus reserved mail-subject workspace tokens (exact, case-sensitive). */
+export const RESERVED_WORKSPACES = ['inbox', 'bcast', 'direct'] as const;
+const isReservedWorkspace = (ws: string) => (RESERVED_WORKSPACES as readonly string[]).includes(ws);
+
 function badItems(list: string[], allowStar: boolean): string | null {
   const bad = list.find((v) => !(allowStar && v === '*') && !TOKEN_RE.test(v));
   return bad === undefined ? null : bad;
@@ -82,7 +86,9 @@ function scopeError(f: PrincipalForm, team: string, teams: string[], ws: string[
   const badTeam = badItems(teams, f.role === 'observer');
   if (badTeam !== null) return `invalid team "${badTeam}"`;
   const badWs = badItems(ws, true);
-  return badWs === null ? null : `invalid workspace "${badWs}"`;
+  if (badWs !== null) return `invalid workspace "${badWs}"`;
+  const reservedWs = ws.find(isReservedWorkspace);
+  return reservedWs === undefined ? null : `workspace "${reservedWs}" is reserved for mail subjects`;
 }
 
 // targetError mirrors the bridge for allowed_target_teams: agents only, no "*" (blank means no

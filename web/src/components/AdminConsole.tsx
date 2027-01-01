@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { KeyRound, LogOut, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { WhoAmI } from '../api';
+import type { AdminEnrollment, AdminEntry } from '../adminApi';
 import { AdminController, Reveal } from '../adminController';
 import { describeScope } from '../scope';
 import {
@@ -98,6 +99,38 @@ const PrincipalFormView: React.FC<{
   );
 };
 
+export const EntryDeleteButton: React.FC<{ entry: AdminEntry; busy: boolean; onDelete: (id: string) => void }> = ({
+  entry,
+  busy,
+  onDelete,
+}) => (
+  <button
+    type="button"
+    disabled={busy}
+    aria-label={`Delete ${entry.name}`}
+    onClick={() => onDelete(entry.id)}
+    className="rounded border border-rose-300 px-2 py-0.5 text-rose-700 hover:bg-rose-50"
+  >
+    Delete
+  </button>
+);
+
+export const EnrollmentRevokeButton: React.FC<{
+  enrollment: AdminEnrollment;
+  busy: boolean;
+  onRevoke: (id: string) => void;
+}> = ({ enrollment, busy, onRevoke }) => (
+  <button
+    type="button"
+    disabled={busy}
+    aria-label={`Revoke ${enrollment.id}`}
+    onClick={() => onRevoke(enrollment.id)}
+    className="rounded border border-slate-300 px-2 py-0.5 hover:bg-slate-100"
+  >
+    Revoke
+  </button>
+);
+
 const Row: React.FC<{ cells: string[]; action: React.ReactNode }> = ({ cells, action }) => (
   <tr className="border-t border-slate-100">
     {cells.map((c, i) => (
@@ -159,9 +192,7 @@ export const AdminConsole: React.FC<{ token: string; who: WhoAmI; onSignOut: () 
                   key={e.id}
                   cells={[e.role, e.name, describeScope(e), e.id]}
                   action={
-                    <button type="button" disabled={s.busy} onClick={() => void ctl.removeEntry(e.id)} className="rounded border border-rose-300 px-2 py-0.5 text-rose-700 hover:bg-rose-50">
-                      Delete
-                    </button>
+                    <EntryDeleteButton entry={e} busy={s.busy} onDelete={(id) => void ctl.removeEntry(id)} />
                   }
                 />
               ))}
@@ -177,9 +208,7 @@ export const AdminConsole: React.FC<{ token: string; who: WhoAmI; onSignOut: () 
                   key={e.id}
                   cells={[e.role, e.name, describeScope(e), `expires ${e.expires_at}`]}
                   action={
-                    <button type="button" disabled={s.busy} onClick={() => void ctl.removeEnrollment(e.id)} className="rounded border border-slate-300 px-2 py-0.5 hover:bg-slate-100">
-                      Revoke
-                    </button>
+                    <EnrollmentRevokeButton enrollment={e} busy={s.busy} onRevoke={(id) => void ctl.removeEnrollment(id)} />
                   }
                 />
               ))}

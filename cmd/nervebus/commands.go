@@ -54,6 +54,9 @@ func cmdQuery(ctx context.Context, name string, args []string, bind func(*flag.F
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	cli, err := opts.newClient(10 * time.Second)
 	if err != nil {
 		return err
@@ -86,6 +89,7 @@ func cmdHealth(ctx context.Context, args []string) error {
 		return res.ProtocolVersion, err
 	})
 }
+
 // cmdDelivery prints the bridge's delivery receipt for one event id. It is a single read-only
 // GET: it reads no local file and never joins, acks or opens a stream.
 func cmdDelivery(ctx context.Context, args []string) error {

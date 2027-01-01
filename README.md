@@ -109,7 +109,7 @@ docker compose up -d --build
 
 ### Option 2: Binary Release Bundle (No Git, Go, Node, or Docker)
 
-Download prebuilt `linux/amd64` archives from [GitHub Releases](https://github.com/gucliti/nervebus/releases), or build locally with `make dist` (default `make dist` embeds `v<VERSION>-dev+<sha>`; pass `VERSION=v0.2.6` for a release build):
+Download prebuilt `linux/amd64` archives from [GitHub Releases](https://github.com/gucliti/nervebus/releases), or build locally with `make dist` (default `make dist` embeds `v<VERSION>-dev+<sha>`; pass `VERSION=v0.2.7` for a release build):
 - `dist/nervebus-<version>-<os>-<arch>.tar.gz` — Hub bundle (`bin/{nats-server,bus-bridge,nervebus,sim}`, prebuilt `web/` Board served at `http://127.0.0.1:8081`, `./nervebus-up.sh`, `auth.example.json`, `hub.env.example`, `VERSION`, `README.txt`, `AGENT_INSTALL.md`, `docs/PROTOCOL.md`, `skills/nervebus/` (`SKILL.md` + `references/*.md`), `integrations/pi/nervebus.ts`, `integrations/dsh/`, `examples/reference-shim/`)
 - `dist/nervebus-cli-<version>-<os>-<arch>` — Standalone static Agent CLI (`nervebus`)
 - `dist/SHA256SUMS`

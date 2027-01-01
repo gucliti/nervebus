@@ -29,3 +29,33 @@ func TestSendBridgeErrorText(t *testing.T) {
 		t.Fatalf("a 400 must still count as permanent: %v", err)
 	}
 }
+
+func TestCLIQueryRejectsExtraPositionalArgs(t *testing.T) {
+	for name, fn := range map[string]func(context.Context, []string) error{
+		"health":   cmdHealth,
+		"whoami":   cmdWhoAmI,
+		"presence": cmdPresence,
+	} {
+		err := fn(context.Background(), []string{"extra-arg"})
+		if err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+			t.Errorf("%s with extra positional arg: got %v, want unexpected positional arguments", name, err)
+		}
+	}
+}
+
+func TestCLIAdminRejectsExtraPositionalArgs(t *testing.T) {
+	cases := [][]string{
+		{"entries", "list", "extra"},
+		{"enroll", "list", "extra"},
+		{"entries", "add", "-role", "agent", "-name", "x", "-team", "t", "-ws", "w", "extra"},
+		{"enroll", "create", "-role", "agent", "-name", "x", "-team", "t", "-ws", "w", "extra"},
+		{"entries", "rm", "-id", "abc", "extra"},
+		{"enroll", "rm", "-id", "abc", "extra"},
+	}
+	for _, args := range cases {
+		err := cmdAdmin(context.Background(), args)
+		if err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+			t.Errorf("admin %v: got %v, want unexpected positional arguments", args, err)
+		}
+	}
+}

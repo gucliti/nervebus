@@ -33,6 +33,16 @@ describe('LoginShell element tree', () => {
   });
 });
 
+describe('TokenInput accessible label', () => {
+  it('uses label htmlFor linked to input id', () => {
+    const html = renderToStaticMarkup(<TokenInput token="" onChange={noop} />);
+    expect(html).toContain('<label');
+    expect(html).toContain('for="nervebus-token-input"');
+    expect(html).toContain('id="nervebus-token-input"');
+    expect(html).not.toContain('<span class="font-medium text-slate-600">Operator Bearer Token');
+  });
+});
+
 describe('IdentityStatus', () => {
   it('shows a polite status while checking and no Retry', () => {
     const html = renderToStaticMarkup(<IdentityStatus state={pending} onRetry={noop} />);

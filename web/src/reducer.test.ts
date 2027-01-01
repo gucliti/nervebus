@@ -302,6 +302,27 @@ describe('reducer', () => {
     expect(s.reviews.get('evt_withdraw_1')?.status).toBe('withdrawn');
   });
 
+  it('does not let SSE pending_review overwrite withdrawn/approved/rejected reviews', () => {
+    let s = createInitialBusState();
+    const draft = makeEnv({ id: 'evt_wd', kind: 'artifact', state: 'pending_review', to_team: 'platform-team', from: 'pi_fe' });
+    applyEnvelopeMutable(s, draft, 1, NOW);
+    expect(s.reviews.get('evt_wd')?.status).toBe('pending');
+    // Simulate fetchReviews returning withdrawn
+    s = replaceReviews(s, [{ draftId: 'evt_wd', draft, status: 'withdrawn', withdrawnBy: 'pi_fe', withdrawnAt: '2026-12-16T12:01:00Z' }]);
+    expect(s.reviews.get('evt_wd')?.status).toBe('withdrawn');
+    // SSE replays the same pending_review envelope — must NOT overwrite withdrawn
+    applyEnvelopeMutable(s, draft, 2, NOW);
+    expect(s.reviews.get('evt_wd')?.status).toBe('withdrawn');
+    // Same for approved/rejected
+    for (const status of ['approved', 'rejected'] as const) {
+      let s2 = createInitialBusState();
+      applyEnvelopeMutable(s2, draft, 1, NOW);
+      s2 = replaceReviews(s2, [{ draftId: 'evt_wd', draft, status }]);
+      applyEnvelopeMutable(s2, draft, 2, NOW);
+      expect(s2.reviews.get('evt_wd')?.status).toBe(status);
+    }
+  });
+
   it('does not let heartbeats clobber blocked, error, done, or offline states', () => {
     for (const initial of ['blocked', 'error', 'done', 'offline'] as const) {
       const s = createInitialBusState();
@@ -425,13 +446,24 @@ describe('reducer', () => {
       wantAccept: false,
     },
     {
-      name: 'rejects offline existing agent',
+      name: 'rejects stale presence for offline existing agent',
+      entry: { team: 't', ws: 'ws_a', agent: 'a', state: 'idle', ts: new Date(NOW - 20_000).toISOString() },
+      existing: {
+        key: 'ws_a/a', ws: 'ws_a', team: 't', id: 'a', state: 'offline',
+        summary: 'bye', stateUpdatedAt: new Date(NOW - 10_000).toISOString(), lastSeenAt: new Date(NOW - 10_000).toISOString(),
+        lastSeenServerAt: new Date(NOW - 10_000).toISOString(),
+      },
+      wantAccept: false,
+    },
+    {
+      name: 'accepts newer presence for offline agent that came back online',
       entry: { team: 't', ws: 'ws_a', agent: 'a', state: 'idle', ts: new Date(NOW).toISOString() },
       existing: {
         key: 'ws_a/a', ws: 'ws_a', team: 't', id: 'a', state: 'offline',
         summary: 'bye', stateUpdatedAt: new Date(NOW - 10_000).toISOString(), lastSeenAt: new Date(NOW - 10_000).toISOString(),
+        lastSeenServerAt: new Date(NOW - 10_000).toISOString(),
       },
-      wantAccept: false,
+      wantAccept: true,
     },
     {
       name: 'accepts fresh update and preserves blocked state on apply',
@@ -450,7 +482,8 @@ describe('reducer', () => {
       if (existing) agents.set(evald.key, existing);
       const workspaces = new Map<string, { ws: string; team: string }>();
       applyPresenceEntry(agents, workspaces, entry, evald);
-      expect(agents.get(evald.key)?.state).toBe(existing ? existing.state : 'idle');
+      const expectedState = existing?.state === 'offline' ? 'idle' : (existing ? existing.state : 'idle');
+      expect(agents.get(evald.key)?.state).toBe(expectedState);
       expect(workspaces.has(entry.ws)).toBe(true);
     }
   });
@@ -571,6 +604,89 @@ describe('reducer', () => {
     applyEnvelopeMutable(s, makeEnv({ id: 'evt_hijack', kind: 'response', team: 'Workers', ws: 'Workers', to_team: 'master', to_ws: 'dsh-team', from: 'w' }), 4, NOW);
     expect(s.workspaces.get('dsh-team')?.team).toBe('dsh-team');
     expect(s.crossWs.has('Workers->dsh-team')).toBe(false);
+  });
+
+  it('no_reply requests never enter pendingCorrs, while normal requests do and clear on response/hop_limit_exceeded', () => {
+    // no_reply:true with corr_id must NOT enter pendingCorrs
+    const s = createInitialBusState();
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_nr', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b', corr_id: 'c_nr', no_reply: true }), 1, NOW);
+    expect(s.pendingCorrs.has('c_nr')).toBe(false);
+    expect(s.pendingCorrs.size).toBe(0);
+    // no_reply:true without corr_id (key falls back to id) must also NOT enter
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_nr2', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b', no_reply: true }), 2, NOW);
+    expect(s.pendingCorrs.has('evt_nr2')).toBe(false);
+    expect(s.pendingCorrs.size).toBe(0);
+    // no_reply:true with reply_to.corr_id must NOT enter
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_nr3', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b', reply_to: { team: 'team-a', mode: 'queue', corr_id: 'c_rt' }, no_reply: true }), 3, NOW);
+    expect(s.pendingCorrs.has('c_rt')).toBe(false);
+    expect(s.pendingCorrs.size).toBe(0);
+    // Normal request (no no_reply) enters pendingCorrs
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_ok', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b', corr_id: 'c_ok' }), 4, NOW);
+    expect(s.pendingCorrs.has('c_ok')).toBe(true);
+    // Response clears it
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_resp_ok', kind: 'response', team: 'team-b', ws: 'ws_b', from: 'pi_b', corr_id: 'c_ok' }), 5, NOW);
+    expect(s.pendingCorrs.has('c_ok')).toBe(false);
+    // Normal request cleared by hop_limit_exceeded audit event
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_ok2', kind: 'request', team: 'team-a', ws: 'ws_a', to_team: 'team-b', corr_id: 'c_ok2' }), 6, NOW);
+    expect(s.pendingCorrs.has('c_ok2')).toBe(true);
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_hop', kind: 'event', state: 'error', team: 'team-b', ws: 'ws_b', corr_id: 'c_ok2', payload: { reason: 'hop_limit_exceeded' } }), 7, NOW);
+    expect(s.pendingCorrs.has('c_ok2')).toBe(false);
+    // kind=event must never enter pendingCorrs
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_evt', kind: 'event', state: 'working' }), 8, NOW);
+    expect(s.pendingCorrs.size).toBe(0);
+    // cross-team pending_review artifact must NOT enter pendingCorrs (only non-pending_review artifacts do)
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_art_pending', kind: 'artifact', state: 'pending_review', team: 'team-a', ws: 'ws_a', to_team: 'team-b' }), 9, NOW);
+    expect(s.pendingCorrs.size).toBe(0);
+  });
+
+  it('older backfill events do not overwrite newer agent timestamps', () => {
+    let s = createInitialBusState();
+    const recentTs = new Date(NOW - 5_000).toISOString();
+    const oldTs = new Date(NOW - 100_000).toISOString();
+    // Recent event creates agent with fresh timestamp
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_recent', kind: 'event', state: 'working', from: 'a_recent', ts: recentTs, received_at: recentTs }), 1, NOW);
+    expect(s.agents.get('web_ui/a_recent')?.lastSeenAt).toBe(recentTs);
+    expect(s.agents.get('web_ui/a_recent')?.state).toBe('working');
+    expect(isAgentOnline(s.agents.get('web_ui/a_recent')!, NOW)).toBe(true);
+    // Older backfill event should NOT overwrite newer timestamp/state
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_old2', kind: 'event', state: 'idle', from: 'a_recent', ts: oldTs, received_at: oldTs }), 2, NOW);
+    expect(s.agents.get('web_ui/a_recent')?.lastSeenAt).toBe(recentTs);
+    expect(s.agents.get('web_ui/a_recent')?.state).toBe('working');
+    expect(isAgentOnline(s.agents.get('web_ui/a_recent')!, NOW)).toBe(true);
+    // Older backfill offline should NOT overwrite newer presence idle
+    let s2 = createInitialBusState();
+    const presenceTs = new Date(NOW - 2_000).toISOString();
+    const serverTs = new Date(NOW).toISOString();
+    applyEnvelopeMutable(s2, makeEnv({ id: 'evt_recent2', kind: 'event', state: 'working', from: 'a2', ts: recentTs, received_at: recentTs }), 1, NOW);
+    // Presence makes it idle with newer ts
+    s2 = mergePresence(s2, { server_ts: serverTs, ttl_seconds: 180, agents: [{ team: 'frontend-squad', ws: 'web_ui', agent: 'a2', state: 'idle', ts: presenceTs }] }, NOW);
+    expect(s2.agents.get('web_ui/a2')?.state).toBe('idle');
+    expect(isAgentOnline(s2.agents.get('web_ui/a2')!, NOW)).toBe(true);
+    // Older offline backfill should NOT overwrite newer idle presence
+    applyEnvelopeMutable(s2, makeEnv({ id: 'evt_off_old', kind: 'event', state: 'offline', from: 'a2', ts: oldTs, received_at: oldTs }), 2, NOW);
+    expect(s2.agents.get('web_ui/a2')?.state).toBe('idle');
+    expect(isAgentOnline(s2.agents.get('web_ui/a2')!, NOW)).toBe(true);
+  });
+
+  it('presence idle updates offline agents when presence ts is newer than offline ts', () => {
+    let s = createInitialBusState();
+    // SSE offline event makes agent offline
+    const offlineTs = new Date(NOW - 10_000).toISOString();
+    applyEnvelopeMutable(s, makeEnv({ id: 'evt_off', kind: 'event', state: 'offline', from: 'a_off', ts: offlineTs }), 1, NOW);
+    expect(s.agents.get('web_ui/a_off')?.state).toBe('offline');
+    expect(isAgentOnline(s.agents.get('web_ui/a_off')!, NOW)).toBe(false);
+    // Presence says agent is idle with newer ts — should update to online
+    const presenceTs = new Date(NOW - 2_000).toISOString();
+    const serverTs = new Date(NOW).toISOString();
+    s = mergePresence(s, { server_ts: serverTs, ttl_seconds: 180, agents: [{ team: 'frontend-squad', ws: 'web_ui', agent: 'a_off', state: 'idle', ts: presenceTs }] }, NOW);
+    expect(s.agents.get('web_ui/a_off')?.state).toBe('idle');
+    expect(isAgentOnline(s.agents.get('web_ui/a_off')!, NOW)).toBe(true);
+    // But stale presence (older than offline) should NOT update
+    let s2 = createInitialBusState();
+    applyEnvelopeMutable(s2, makeEnv({ id: 'evt_off2', kind: 'event', state: 'offline', from: 'a_off2', ts: offlineTs, received_at: offlineTs }), 1, NOW);
+    const staleTs = new Date(NOW - 20_000).toISOString();
+    s2 = mergePresence(s2, { server_ts: serverTs, ttl_seconds: 180, agents: [{ team: 'frontend-squad', ws: 'web_ui', agent: 'a_off2', state: 'idle', ts: staleTs }] }, NOW);
+    expect(s2.agents.get('web_ui/a_off2')?.state).toBe('offline');
   });
 
   it('prunes evicted events from traces and pendingCorrs past maxEvents', () => {

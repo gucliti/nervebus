@@ -79,6 +79,23 @@ describe('validation mirrors internal/authfile', () => {
     expect(r.ok && r.ttlSeconds).toBe(120);
   });
 
+  it.each(['inbox', 'bcast', 'direct'])('rejects reserved workspace %s client-side for every role', (ws) => {
+    const cases: Array<Partial<PrincipalForm>> = [
+      { role: 'agent', team: 't', ws },
+      { role: 'operator', ws },
+      { role: 'observer', teams: '*', ws },
+    ];
+    for (const extra of cases) {
+      expect(errorOf(form(extra)), `${extra.role}:${ws}`).toMatch(/reserved for mail subjects/);
+    }
+  });
+
+  it('allows near-miss workspace names next to reserved tokens', () => {
+    for (const ws of ['bcast-1', 'direct2', 'Inbox', 'inbox_x']) {
+      expect(errorOf(form({ role: 'agent', team: 't', ws })), ws).toBeNull();
+    }
+  });
+
   it('builds a request with only the fields that were given', () => {
     const r = validateForm(form({ role: 'agent', team: ' t ', ws: 'a, b' }), 'entry');
     expect(r).toEqual({ ok: true, request: { role: 'agent', name: 'x', team: 't', allowed_workspaces: ['a', 'b'] } });

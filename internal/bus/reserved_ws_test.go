@@ -1,6 +1,11 @@
 package bus
 
-import "testing"
+import (
+	"os"
+	"regexp"
+	"slices"
+	"testing"
+)
 
 // A workspace named like a mail subject root would be routed as mail, so ws and to_ws refuse
 // inbox, bcast and direct (exact match); longer names are fine.
@@ -25,5 +30,29 @@ func TestReservedWorkspaceTokens(t *testing.T) {
 		if IsReservedWorkspace(ws) {
 			t.Errorf("%q must stay valid", ws)
 		}
+	}
+}
+
+// TestReservedWorkspaceParityWithWebForm keeps the console's client-side mirror list in sync
+// with the Go mail-subject tokens so the form cannot drift back into accepting them.
+func TestReservedWorkspaceParityWithWebForm(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("../../web/src/principalForm.ts")
+	if err != nil {
+		t.Fatalf("read web principalForm.ts: %v", err)
+	}
+	m := regexp.MustCompile(`RESERVED_WORKSPACES\s*=\s*\[([^\]]*)\]`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("web/src/principalForm.ts must declare RESERVED_WORKSPACES = [...]")
+	}
+	var webTokens []string
+	for _, q := range regexp.MustCompile(`['"]([^'"]+)['"]`).FindAllSubmatch(m[1], -1) {
+		webTokens = append(webTokens, string(q[1]))
+	}
+	goTokens := []string{ReservedInboxToken, ReservedBcastToken, ReservedDirectToken}
+	slices.Sort(webTokens)
+	slices.Sort(goTokens)
+	if !slices.Equal(webTokens, goTokens) {
+		t.Fatalf("web RESERVED_WORKSPACES = %v, internal/bus reserved tokens = %v", webTokens, goTokens)
 	}
 }

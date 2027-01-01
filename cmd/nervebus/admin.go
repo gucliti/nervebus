@@ -78,6 +78,9 @@ func adminClient(fs *flag.FlagSet, o *commonOpts, args []string) (*client.Client
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	if fs.NArg() > 0 {
+		return nil, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	return o.newClient(15 * time.Second)
 }
 
