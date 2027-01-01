@@ -5,8 +5,8 @@ without shelling out to the CLI.
 
 The Host-only bundle adds:
 
-- the `nervebus_send`, `nervebus_reply`, and `nervebus_state` tools;
-- the `/nervebus join|leave|send|status` command;
+- the `nervebus_send`, `nervebus_reply`, `nervebus_state`, and `nervebus_status` tools;
+- the `/nervebus join|leave|send (queue-only)|status` command;
 - one persistent hub stream per session (queue, direct and broadcast); incoming
   messages wake the session through `agent.followup()` when it is idle.
 

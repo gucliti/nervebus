@@ -130,6 +130,37 @@ func TestWatchOnceNoFrames(t *testing.T) {
 	}
 }
 
+func TestDeliveryUsageHeader(t *testing.T) {
+	var err error
+	usage := runWithStderrFile(t, func() { err = cmdDelivery(context.Background(), []string{"-h"}) })
+	if err == nil || !isHelp(err) {
+		t.Fatalf("delivery -h must exit via ErrHelp: %v", err)
+	}
+	if !strings.Contains(usage, "Usage: nervebus delivery [flags] <event-id>") {
+		t.Fatalf("delivery -h must show positional <event-id>:\n%s", usage)
+	}
+}
+
+func TestVersionNoFlags(t *testing.T) {
+	// version takes no flags: -h/--help anywhere before "--" prints help, unknown flag fails, no env-file is loaded.
+	for _, h := range [][]string{[]string{"-h"}, []string{"--help"}} {
+		var err error
+		usage := runWithStderrFile(t, func() { err = cmdVersion(context.Background(), h) })
+		if !isHelp(err) {
+				t.Fatalf("version %v: %v", h, err)
+		}
+		if !strings.Contains(usage, "Usage: nervebus version") || !strings.Contains(usage, "Takes no flags") {
+			t.Fatalf("version %v usage must mention no-flags:\n%s", h, usage)
+		}
+	}
+	if err := cmdVersion(context.Background(), []string{"-env-file", "/tmp/x"}); err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+		t.Fatalf("version must reject -env-file: %v", err)
+	}
+	if err := cmdVersion(context.Background(), []string{"extra"}); err == nil {
+		t.Fatalf("version must reject positional arg")
+	}
+}
+
 // -h and --help exit cleanly everywhere; the usage text names -env-file and has no
 // placeholder words from a stray backtick.
 func TestHelpExitsCleanly(t *testing.T) {

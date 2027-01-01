@@ -71,12 +71,7 @@ func cmdAdmin(ctx context.Context, args []string) error {
 // defaults (and their MSGBUS_* variables) describe the calling agent, not the principal an
 // admin is creating, so they must not leak in.
 func bindAdminFlags(fs *flag.FlagSet) *commonOpts {
-	o := &commonOpts{fs: fs, url: envOrDefault("MSGBUS_URL", defaultBridgeURL)}
-	fs.StringVar(&o.url, "url", o.url, "bus-bridge URL")
-	fs.StringVar(&o.token, "token", "", "admin Bearer token (overrides -token-file and MSGBUS_TOKEN)")
-	fs.StringVar(&o.tokenFile, "token-file", "", "file containing the admin Bearer token")
-	bindEnvFileFlag(fs)
-	return o
+	return bindConnFlags(fs, "bus-bridge URL", "admin Bearer token (overrides -token-file and MSGBUS_TOKEN)", "file containing the admin Bearer token")
 }
 
 func adminClient(fs *flag.FlagSet, o *commonOpts, args []string) (*client.Client, error) {

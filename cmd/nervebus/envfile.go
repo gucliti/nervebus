@@ -123,15 +123,96 @@ func envFileValue(v string) (string, error) {
 	return v, nil
 }
 
+// snapshotEnvFileVars captures the original MSGBUS_* values before any env-file is applied,
+// so a later file can overwrite an earlier file's values (last wins) without overwriting
+// a value the user already had in the process environment.
+func snapshotEnvFileVars() map[string]string {
+	m := make(map[string]string, len(envFileKeys))
+	for k := range envFileKeys {
+		if v := os.Getenv(k); v != "" {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+var originalEnvSnapshot map[string]string
+
+// isEnvFileFlag reports whether arg is -env-file / --env-file (with optional =value).
+func isEnvFileFlag(arg string) bool {
+	name := strings.TrimLeft(arg, "-")
+	if len(name) == len(arg) || len(arg)-len(name) > 2 {
+		return false
+	}
+	key, _, _ := strings.Cut(name, "=")
+	return key == "env-file"
+}
+
+// extractLeadingEnvFile pulls a leading -env-file / --env-file [path] (or -env-file=path)
+// off the front of args, before the subcommand, so `nervebus -env-file <f> <cmd> ...` works
+// in addition to the subcommand position. It returns the path, the remaining args (subcommand
+// first), and any error. A missing path is an error. A non-env-file first arg is returned
+// untouched.
+func extractLeadingEnvFile(args []string) (string, []string, error) {
+	if len(args) == 0 {
+		return "", args, nil
+	}
+	a := args[0]
+	name := strings.TrimLeft(a, "-")
+	if len(name) == len(a) || len(a)-len(name) > 2 {
+		return "", args, nil
+	}
+	key, val, hasVal := strings.Cut(name, "=")
+	if key != "env-file" {
+		return "", args, nil
+	}
+	if hasVal {
+		if val == "" {
+			return "", args, errors.New("-env-file needs a path")
+		}
+		return val, args[1:], nil
+	}
+	if len(args) < 2 {
+		return "", args, errors.New("-env-file needs a path")
+	}
+	if args[1] == "" {
+		return "", args, errors.New("-env-file needs a path")
+	}
+	return args[1], args[2:], nil
+}
+
+// hasHelpBeforeDDSep reports whether args contains -h or --help before a "--" terminator.
+func hasHelpBeforeDDSep(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
 // applyEnvFile loads the -env-file named in args, if any, into the process environment for
 // every allowlisted key that is still unset or empty. Because the command then reads its
 // defaults from the environment, the precedence is flag > process environment > env file >
 // built-in default, and for the token -token > -token-file > environment > env file.
+// If -h/--help appears before "--", env-file loading is skipped so help always wins.
 func applyEnvFile(args []string) error {
+	if hasHelpBeforeDDSep(args) {
+		return nil
+	}
 	path, found, err := envFileArg(args)
 	if err != nil || !found {
 		return err
 	}
+	return applyEnvFileByPath(path)
+}
+
+// applyEnvFileByPath loads one env file by path. It is the shared body of applyEnvFile and
+// the leading -env-file handled in main before dispatch.
+func applyEnvFileByPath(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("-env-file: %w", err)
@@ -149,7 +230,17 @@ func applyEnvFile(args []string) error {
 		return fmt.Errorf("-env-file %s: %w", path, err)
 	}
 	for k, v := range vars {
-		if v == "" || os.Getenv(k) != "" {
+		if v == "" {
+			continue
+		}
+		// Last -env-file wins: only skip if the key was already set in the original
+		// process environment before any env-file was applied. Values set by an
+		// earlier env-file (leading position) may be overwritten by a later one.
+		if originalEnvSnapshot != nil {
+			if _, wasSet := originalEnvSnapshot[k]; wasSet {
+				continue
+			}
+		} else if os.Getenv(k) != "" {
 			continue
 		}
 		if err := os.Setenv(k, v); err != nil {

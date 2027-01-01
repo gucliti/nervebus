@@ -550,7 +550,7 @@ try {
     const { agent, followups } = makeAgent()
     const ctx = createMockCtx(agent)
     apply(ctx)
-    assert.deepEqual([...ctx.toolsMap.keys()].sort(), ['nervebus_reply', 'nervebus_send', 'nervebus_state'])
+    assert.deepEqual([...ctx.toolsMap.keys()].sort(), ['nervebus_reply', 'nervebus_send', 'nervebus_state', 'nervebus_status'])
     assert.ok(ctx.commandsMap.has('nervebus'))
     const replyTool = ctx.toolsMap.get('nervebus_reply')
     assert.match(replyTool.description, /OMIT delivery, to_team, to_ws and to/)
@@ -656,6 +656,134 @@ try {
     pctx.dispose()
   } finally {
     await payloadStack.close()
+  }
+
+  // payload normalization: a JSON-encoded string that parses to a plain object is published as
+  // that object; a real object, a non-object JSON string, a plain string, a JSON array string
+  // and invalid JSON all stay as they are. The reply path normalizes identically.
+  {
+    const normStack = await startServer()
+    try {
+      const { agent } = makeAgent('session-norm')
+      const nctx = createMockCtx(agent)
+      apply(nctx)
+      const command = nctx.commandsMap.get('nervebus')
+      const joined = await command.handler({
+        agent,
+        rawInput: `join team-a dsh_norm ws-a --url ${normStack.url}`,
+        signal: new AbortController().signal,
+      })
+      assert.equal(joined.kind, 'success', joined.text)
+
+      const send = (summary, payload) => nctx.toolsMap.get('nervebus_send').execute(
+        { to_team: 'team-z', summary, payload },
+        { agent, signal: new AbortController().signal },
+      )
+      const payloadOf = (summary) => normStack.events.find((e) => e.summary === summary).payload
+
+      await send('norm stringified object', '{"a":1,"b":"x"}')
+      assert.deepEqual(payloadOf('norm stringified object'), { a: 1, b: 'x' }, 'a JSON object string must be parsed to an object')
+
+      await send('norm real object', { a: 1 })
+      assert.deepEqual(payloadOf('norm real object'), { a: 1 }, 'a real object passes through')
+
+      await send('norm json number', '42')
+      assert.equal(payloadOf('norm json number'), '42', 'a non-object JSON string stays a string')
+
+      await send('norm plain string', 'hello')
+      assert.equal(payloadOf('norm plain string'), 'hello', 'a non-JSON string stays a string')
+
+      await send('norm array string', '[1,2]')
+      assert.equal(payloadOf('norm array string'), '[1,2]', 'a JSON array string is not a plain object')
+
+      await send('norm invalid json', '{not json')
+      assert.equal(payloadOf('norm invalid json'), '{not json', 'invalid JSON stays a string')
+
+      await send('norm no payload')
+      assert.ok(!('payload' in normStack.events.find((e) => e.summary === 'norm no payload')), 'payload stays omitted when unset')
+
+      const nudged = await nctx.toolsMap.get('nervebus_send').execute(
+        { to_team: 'team-z', summary: 'norm whitespace object', payload: '  {"a":1}  ' },
+        { agent, signal: new AbortController().signal },
+      )
+      assert.ok(nudged.id)
+      assert.deepEqual(payloadOf('norm whitespace object'), { a: 1 }, 'surrounding whitespace is trimmed before parsing')
+
+      await nctx.toolsMap.get('nervebus_reply').execute(
+        { summary: 'norm reply object', payload: '{"verdict":"ok"}' },
+        { agent, signal: new AbortController().signal },
+      )
+      assert.deepEqual(payloadOf('norm reply object'), { verdict: 'ok' }, 'the reply path normalizes too')
+
+      console.log('  ok  payload normalization (string object -> object; plain/number/array/invalid/real as-is)')
+      nctx.dispose()
+    } finally {
+      await normStack.close()
+    }
+  }
+
+  // nervebus_status is a read-only self-status: identity + health, never a token, env value or
+  // file path, and a subagent reports the session connection it inherits from its parent.
+  {
+    const statusStack = await startServer()
+    try {
+      const { agent } = makeAgent('session-status')
+      const sctx = createMockCtx(agent)
+      apply(sctx)
+      const status = sctx.toolsMap.get('nervebus_status')
+      assert.ok(status, 'nervebus_status must be registered')
+      assert.deepEqual(status.parameters.properties, {}, 'nervebus_status takes no arguments')
+
+      const before = await status.execute({}, { agent, signal: new AbortController().signal })
+      assert.deepEqual(before, { connected: false }, 'a session without a connection reports connected:false')
+
+      const command = sctx.commandsMap.get('nervebus')
+      const joined = await command.handler({
+        agent,
+        rawInput: `join team-a dsh_status ws-a --url ${statusStack.url}`,
+        signal: new AbortController().signal,
+      })
+      assert.equal(joined.kind, 'success', joined.text)
+
+      const after = await status.execute({}, { agent, signal: new AbortController().signal })
+      assert.equal(after.connected, true)
+      assert.equal(after.team, 'team-a')
+      assert.equal(after.ws, 'ws-a')
+      // whoami wins over the join argument (the hub binds the token identity), and the mock's
+      // default whoami names this agent dsh_test.
+      assert.equal(after.agent, 'dsh_test')
+      assert.equal(after.url, statusStack.url)
+      assert.equal(after.healthy, true)
+      assert.equal(typeof after.busy, 'boolean')
+      assert.ok(!('last_error' in after), 'last_error is omitted while healthy')
+
+      // The only keys are the documented non-secret ones: no token, env value or file path.
+      assert.deepEqual(
+        Object.keys(after).sort(),
+        ['agent', 'busy', 'connected', 'healthy', 'team', 'url', 'ws'],
+        'nervebus_status returns exactly the non-secret fields',
+      )
+      const text = JSON.stringify(after)
+      assert.doesNotMatch(text, /Bearer|MSGBUS_TOKEN|token|dedup|\/tmp\//i, 'the status text must not leak a token, env value or path')
+
+      // A subagent inherits the parent's session connection (same public lookup as the tools).
+      const childAgent = {
+        id: 'session-status-child',
+        status: 'running',
+        session: { header: { origin: 'subagent', delegationDepth: 1, parentSession: agent.id } },
+      }
+      sctx.agents.list = () => [agent, childAgent]
+      sctx.agents.get = (id) => (id === agent.id ? agent : id === childAgent.id ? childAgent : undefined)
+      const inherited = await status.execute({}, { agent: childAgent, signal: new AbortController().signal })
+      assert.equal(inherited.connected, true, 'a subagent inherits the parent session connection')
+      assert.equal(inherited.team, 'team-a')
+      assert.equal(inherited.agent, 'dsh_test', 'the inherited connection keeps the parent identity')
+
+      console.log('  ok  nervebus_status (disconnected, connected, non-secret fields, subagent inheritance)')
+      sctx.dispose()
+    } finally {
+      await statusStack.close()
+    }
   }
 
   // Reply target guards: unknown ids, publish rollback, manual overrides, and consume-once.

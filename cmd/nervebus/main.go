@@ -59,6 +59,67 @@ func bindCommonFlags(fs *flag.FlagSet) *commonOpts {
 	return o
 }
 
+// bindConnFlags registers the connection flags shared by the query and admin commands: url,
+// token, token-file and env-file. It omits -team/-ws/-agent because these commands never
+// address the calling agent; identity comes from the token via /api/whoami (query) or the
+// principal being created (admin). The help texts are parameterized so the two callers stay
+// distinct without duplicating the flag bodies.
+func bindConnFlags(fs *flag.FlagSet, urlHelp, tokenHelp, tokenFileHelp string) *commonOpts {
+	o := &commonOpts{
+		fs:  fs,
+		url: envOrDefault("MSGBUS_URL", defaultBridgeURL),
+	}
+	fs.StringVar(&o.url, "url", o.url, urlHelp)
+	fs.StringVar(&o.token, "token", "", tokenHelp)
+	fs.StringVar(&o.tokenFile, "token-file", "", tokenFileHelp)
+	bindEnvFileFlag(fs)
+	return o
+}
+
+// bindQueryFlags binds the flags a read-only query command needs: url, token, token-file and
+// env-file. It omits -team/-ws/-agent because these commands never address an agent; identity
+// comes from the token via /api/whoami.
+func bindQueryFlags(fs *flag.FlagSet) *commonOpts {
+	return bindConnFlags(fs, "bus-bridge URL (default 8081 local dev; use 8080 for Docker Compose)", "Bearer token (overrides -token-file and MSGBUS_TOKEN)", "Optional file containing Bearer token (reloaded on 401)")
+}
+
+// bindHealthFlags binds only url and env-file: health is an open, tokenless probe, so it takes
+// no -token/-token-file and no -team/-ws/-agent.
+func bindHealthFlags(fs *flag.FlagSet) *commonOpts {
+	o := &commonOpts{
+		fs:  fs,
+		url: envOrDefault("MSGBUS_URL", defaultBridgeURL),
+	}
+	fs.StringVar(&o.url, "url", o.url, "bus-bridge URL (default 8081 local dev; use 8080 for Docker Compose)")
+	bindEnvFileFlag(fs)
+	return o
+}
+
+// usageHeaderArgs maps a command name to its positional syntax for -h headers.
+var usageHeaderArgs = map[string]string{
+	"delivery":  "<event-id>",
+	"state":     "<idle|working|blocked|done|error|offline> [summary]",
+	"heartbeat": "<idle|working> [summary]",
+	"rejoin":    "[summary]",
+	"leave":     "[summary]",
+	"send":      "[summary]",
+	"reply":     "[summary]",
+	"run":       "-- <cmd> [args...]",
+}
+
+// setUsageHeader makes fs.Usage print a positional-argument usage line before the flag
+// defaults, so `nervebus <cmd> -h` shows how to pass the command's positional arguments.
+func setUsageHeader(fs *flag.FlagSet, cmd string) {
+	pos := usageHeaderArgs[cmd]
+	if pos == "" {
+		pos = "<args>"
+	}
+	fs.Usage = func() {
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: nervebus %s [flags] %s\n\n", cmd, pos)
+		fs.PrintDefaults()
+	}
+}
+
 func (o *commonOpts) newClient(timeout time.Duration) (*client.Client, error) {
 	return client.NewFromTokenFlags(o.url, o.fs, o.token, o.tokenFile, timeout)
 }
@@ -143,7 +204,7 @@ func printJSON(v any) error {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `Usage: nervebus <command> [flags] [args...]
+	fmt.Fprint(os.Stderr, `Usage: nervebus [-env-file <file>] <command> [flags] [args...]
 
 Commands:
   health      Check bus-bridge & JetStream readiness (/healthz)
@@ -193,11 +254,76 @@ var commands = map[string]cmdFunc{
 	"version":   cmdVersion,
 }
 
-func cmdVersion(_ context.Context, _ []string) error {
+func cmdVersion(_ context.Context, args []string) error {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.Usage = func() {
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: nervebus version\n\nPrints the CLI and protocol version as JSON. Also available as `nervebus -v` / `nervebus --version`. Takes no flags and reads no MSGBUS_* variables.\n")
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		fs.Usage()
+		return fmt.Errorf("unknown argument %q", fs.Arg(0))
+	}
 	return printJSON(map[string]any{
 		"cli_version":      version,
 		"protocol_version": bus.ProtocolVersion,
 	})
+}
+
+func isVersionInvocation(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	// Strip at most one leading -env-file <file> (or -env-file=<file>); version
+	// must not honor it (reads no MSGBUS_* variables), but we still detect it
+	// so "nervebus -env-file /missing version" goes to dispatch as version
+	// instead of trying to load the file.
+	rest := args
+	if n := leadingEnvFileLen(args); n > 0 {
+		rest = args[n:]
+		if len(rest) == 0 {
+			return false
+		}
+	}
+	return subcommandAlias(rest[0]) == "version"
+}
+
+func leadingEnvFileLen(args []string) int {
+	if len(args) == 0 {
+		return 0
+	}
+	name := strings.TrimLeft(args[0], "-")
+	if len(name) == len(args[0]) || len(args[0])-len(name) > 2 {
+		return 0
+	}
+	key, val, hasVal := strings.Cut(name, "=")
+	if key != "env-file" {
+		return 0
+	}
+	if hasVal {
+		if val == "" {
+			return 0
+		}
+		return 1
+	}
+	if len(args) < 2 || args[1] == "" {
+		return 0
+	}
+	return 2
+}
+
+func hasHelpAnywhere(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 // subcommandAlias maps the conventional version flags onto the version subcommand.
@@ -227,11 +353,54 @@ func missingTokenHint(err error, args []string, envToken string) string {
 }
 
 func main() {
-	if len(os.Args) < 2 {
+	args := os.Args[1:]
+	originalEnvSnapshot = snapshotEnvFileVars()
+	// If the leading arg is -env-file with an empty path, report it immediately
+	// (so "nervebus -env-file \"\" -h" says "-env-file needs a path", not
+	// "unknown command: -env-file").
+	if len(args) >= 1 && isEnvFileFlag(args[0]) {
+		if _, _, err := extractLeadingEnvFile(args); err != nil {
+			fmt.Fprintf(os.Stderr, "nervebus: %v\n", err)
+			usage()
+			os.Exit(2)
+		}
+	}
+	// version takes no flags and reads no MSGBUS_* variables: skip any leading
+	// -env-file entirely (so "nervebus -env-file /missing version" still runs
+	// version, and a missing file does not block it).
+	if isVersionInvocation(args) {
+		if n := leadingEnvFileLen(args); n > 0 {
+			args = args[n:]
+		}
+		goto dispatch
+	}
+	// If help is requested anywhere, skip env-file loading so help always wins
+	// (so "nervebus -env-file /missing send -h" still shows help).
+	if hasHelpAnywhere(args) {
+		if n := leadingEnvFileLen(args); n > 0 {
+			args = args[n:]
+		}
+		goto dispatch
+	}
+	// A leading -env-file before the subcommand (nervebus -env-file <f> <cmd> ...) is applied
+	// before dispatch, so the subcommand's defaults already see the file's values.
+	if path, rest, err := extractLeadingEnvFile(args); err != nil {
+		fmt.Fprintf(os.Stderr, "nervebus: %v\n", err)
+		usage()
+		os.Exit(2)
+	} else if path != "" {
+		if err := applyEnvFileByPath(path); err != nil {
+			fmt.Fprintf(os.Stderr, "nervebus: %v\n", err)
+			os.Exit(2)
+		}
+		args = rest
+	}
+dispatch:
+	if len(args) < 1 {
 		usage()
 		os.Exit(2)
 	}
-	sub := subcommandAlias(os.Args[1])
+	sub := subcommandAlias(args[0])
 	if sub == "help" || sub == "-h" || sub == "--help" {
 		usage()
 		return
@@ -244,7 +413,14 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if code := reportError(os.Stderr, sub, os.Args[2:], runCommand(ctx, fn, os.Args[2:])); code != 0 {
+	// version takes no flags and reads no MSGBUS_* variables: skip env-file loading.
+	if sub == "version" {
+		if code := reportError(os.Stderr, sub, args[1:], fn(ctx, args[1:])); code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
+	if code := reportError(os.Stderr, sub, args[1:], runCommand(ctx, fn, args[1:])); code != 0 {
 		os.Exit(code)
 	}
 }

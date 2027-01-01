@@ -72,6 +72,95 @@ func TestParseEnvFileErrors(t *testing.T) {
 	}
 }
 
+// A leading -env-file before the subcommand is extracted, applied and dropped, so the
+// subcommand position and the leading position behave the same.
+func TestExtractLeadingEnvFile(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args    []string
+		path    string
+		rest    []string
+		wantErr bool
+	}{
+		"space":          {[]string{"-env-file", "p.env", "whoami"}, "p.env", []string{"whoami"}, false},
+		"double dash":    {[]string{"--env-file", "p.env", "whoami"}, "p.env", []string{"whoami"}, false},
+		"equals":         {[]string{"-env-file=p.env", "whoami"}, "p.env", []string{"whoami"}, false},
+		"equals empty":   {[]string{"-env-file=", "whoami"}, "", nil, true},
+		"no path":        {[]string{"-env-file"}, "", nil, true},
+		"empty value":    {[]string{"-env-file", "", "whoami"}, "", nil, true},
+		"not env-file":   {[]string{"whoami", "-env-file", "p.env"}, "", []string{"whoami", "-env-file", "p.env"}, false},
+		"empty":          {[]string{}, "", []string{}, false},
+		"similar prefix": {[]string{"-env-files", "x"}, "", []string{"-env-files", "x"}, false},
+	} {
+		path, rest, err := extractLeadingEnvFile(tc.args)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("%s: want error", name)
+			}
+			continue
+		}
+		if err != nil || path != tc.path {
+			t.Errorf("%s: got %q %v, want %q", name, path, err, tc.path)
+		}
+		if len(rest) != len(tc.rest) {
+			t.Errorf("%s: rest %v, want %v", name, rest, tc.rest)
+			continue
+		}
+		for i := range rest {
+			if rest[i] != tc.rest[i] {
+				t.Errorf("%s: rest %v, want %v", name, rest, tc.rest)
+			}
+		}
+	}
+}
+
+// The leading position applies the file before dispatch: the subcommand's defaults see the
+// file's values, and the file flag is not passed on to the subcommand.
+func TestLeadingEnvFilePrecedence(t *testing.T) {
+	files := writeEnvFiles(t, map[string]string{
+		"agent.env": "MSGBUS_URL=http://file.example\nMSGBUS_TOKEN=tok-file\nMSGBUS_TEAM=team-file\nMSGBUS_WS=ws-file\nMSGBUS_AGENT=agent-file\n",
+		"tok":       "tok-from-token-file\n",
+	})
+	for name, tc := range map[string]struct {
+		env       map[string]string
+		args      []string
+		url, tok  string
+		tokenFile string
+		team, ws  string
+		agent     string
+	}{
+		"leading file only": {nil, []string{"-env-file", files["agent.env"], "whoami"}, "http://file.example", "tok-file", "", "team-file", "ws-file", "agent-file"},
+		"leading equals":    {nil, []string{"-env-file=" + files["agent.env"], "whoami"}, "http://file.example", "tok-file", "", "team-file", "ws-file", "agent-file"},
+		"process env wins":  {map[string]string{"MSGBUS_URL": "http://env.example", "MSGBUS_TOKEN": "tok-env", "MSGBUS_TEAM": "team-env", "MSGBUS_WS": "ws-env", "MSGBUS_AGENT": "agent-env"}, []string{"-env-file", files["agent.env"], "whoami"}, "http://env.example", "tok-env", "", "team-env", "ws-env", "agent-env"},
+		"flags win":         {map[string]string{"MSGBUS_TOKEN": "tok-env"}, []string{"-env-file", files["agent.env"], "whoami", "-url", "http://flag.example", "-token", "tok-flag", "-team", "team-flag", "-ws", "ws-flag", "-agent", "agent-flag"}, "http://flag.example", "tok-flag", "", "team-flag", "ws-flag", "agent-flag"},
+		"token-file wins":   {nil, []string{"-env-file", files["agent.env"], "whoami", "-token-file", files["tok"]}, "http://file.example", "", files["tok"], "team-file", "ws-file", "agent-file"},
+	} {
+		clearEnvFileVars(t)
+		for k, v := range tc.env {
+			t.Setenv(k, v)
+		}
+		path, rest, err := extractLeadingEnvFile(tc.args)
+		if err != nil || path == "" {
+			t.Fatalf("%s: extract: %q %v", name, path, err)
+		}
+		if err := applyEnvFileByPath(path); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		fs := flag.NewFlagSet("x", flag.ContinueOnError)
+		o := bindCommonFlags(fs)
+		if err := fs.Parse(rest[1:]); err != nil {
+			t.Fatalf("%s: parse: %v", name, err)
+		}
+		tok, tokenFile := client.ResolveTokenSource(fs, o.token, o.tokenFile)
+		got := []string{o.url, tok, tokenFile, o.team, o.ws, o.agent}
+		want := []string{tc.url, tc.tok, tc.tokenFile, tc.team, tc.ws, tc.agent}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("%s: field %d = %q, want %q (all: %q)", name, i, got[i], want[i], got)
+			}
+		}
+	}
+}
+
 func TestEnvFileArg(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args  []string
@@ -186,6 +275,69 @@ func TestEnvFileRunCommand(t *testing.T) {
 	}
 	if os.Getenv("MSGBUS_TOKEN") != "" {
 		t.Fatal("a rejected file must not set anything")
+	}
+}
+
+// Leading + trailing -env-file: last wins; original process env still wins over any file.
+func TestEnvFileDoublePrecedence(t *testing.T) {
+	files := writeEnvFiles(t, map[string]string{
+		"a.env": "MSGBUS_TEAM=team-a\nMSGBUS_WS=ws-a\n",
+		"b.env": "MSGBUS_TEAM=team-b\n",
+	})
+	// Without original env, trailing B wins.
+	clearEnvFileVars(t)
+	originalEnvSnapshot = snapshotEnvFileVars()
+	if err := applyEnvFileByPath(files["a.env"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyEnvFile([]string{"-env-file", files["b.env"]}); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("MSGBUS_TEAM"); got != "team-b" {
+		t.Fatalf("trailing -env-file must win: MSGBUS_TEAM=%q want %q", got, "team-b")
+	}
+	if got := os.Getenv("MSGBUS_WS"); got != "ws-a" {
+		t.Fatalf("leading value not overwritten by trailing file: MSGBUS_WS=%q want %q", got, "ws-a")
+	}
+	// With original env, it wins over both files.
+	clearEnvFileVars(t)
+	t.Setenv("MSGBUS_TEAM", "team-env")
+	originalEnvSnapshot = snapshotEnvFileVars()
+	if err := applyEnvFileByPath(files["a.env"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyEnvFile([]string{"-env-file", files["b.env"]}); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("MSGBUS_TEAM"); got != "team-env" {
+		t.Fatalf("original env must win over files: MSGBUS_TEAM=%q want %q", got, "team-env")
+	}
+	originalEnvSnapshot = nil
+}
+
+// -h/--help before "--" wins over -env-file loading.
+func TestHelpWinsOverEnvFile(t *testing.T) {
+	files := writeEnvFiles(t, map[string]string{"bad.env": "MSGBUS_TOKEN tok-SECRET\n"})
+	for _, args := range [][]string{
+		{"send", "-h", "-env-file", files["bad.env"]},
+		{"send", "--help", "-env-file", files["bad.env"]},
+		{"send", "-env-file", files["bad.env"], "-h"},
+	} {
+		clearEnvFileVars(t)
+		if err := applyEnvFile(args); err != nil {
+			t.Fatalf("%v: help must win over -env-file, got %v", args, err)
+		}
+		if os.Getenv("MSGBUS_TOKEN") != "" {
+			t.Fatalf("%v: must not load file when help is present", args)
+		}
+	}
+	// After "--", -h is positional and does not suppress, but env-file after "--" is also ignored (wrapped command).
+	clearEnvFileVars(t)
+	if err := applyEnvFile([]string{"send", "--", "-h", "-env-file", files["bad.env"]}); err != nil {
+		t.Fatalf("after --, -env-file must be ignored: %v", err)
+	}
+	if os.Getenv("MSGBUS_TOKEN") != "" {
+		t.Fatalf("after --, env-file must not be loaded")
 	}
 }
 

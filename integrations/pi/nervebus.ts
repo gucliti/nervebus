@@ -8,7 +8,7 @@
  *   - Queues gracefully as `followUp` when Pi is mid-turn
  *   - Presence is held by the hub lease (join on connect, leave on shutdown)
  *   - Built-in loop guard (`hop >= max_hops` -> audit event + human notice, no turn triggered)
- *   - Tools: `nervebus_send`, `nervebus_reply`, `nervebus_state`
+ *   - Tools: `nervebus_send`, `nervebus_reply`, `nervebus_state`, `nervebus_status`
  *   - Commands: `/nervebus join <team> [agent] [ws] [--url <url>]`, `/nervebus send <to_team> <msg>`,
  *               `/nervebus leave`, `/nervebus status`
  *   - Fail-fast `/healthz` + `/api/whoami` probe before joining (never silently joins a dead/wrong port)
@@ -128,6 +128,8 @@ interface ConnState {
 	agent: string;
 	hubAckPending: string[];
 	hubAckTimer?: ReturnType<typeof setInterval>;
+	/** Bounded fallback that un-sticks busy if a triggered turn never reaches agent_start. */
+	busySelfHealTimer?: ReturnType<typeof setTimeout>;
 	dedup?: DurableDedup;
 	abort: AbortController;
 	busy: boolean;
@@ -389,6 +391,25 @@ function formatReplyTo(rt: ReplyToRef | undefined): string {
 // block so a reply does not paste it into the summary.
 function formatPayloadBlock(payload: unknown): string[] {
 	return ["[received envelope.payload (structured data; do NOT paste it into your summary)]", JSON.stringify(payload), "[end envelope.payload]"];
+}
+
+// normalizePayload pins the wire contract for the `payload` argument to a JSON value that is
+// not a string. Models sometimes pass a JSON-encoded string ("{\"a\":1}") instead of the object
+// {a:1}; the bridge accepts both, so the stored payload would be inconsistent. A string that
+// parses to a plain object ({...}) is parsed to that object before publish. A string that is
+// not a JSON object (a number, a bare string, an array, or invalid JSON) is left as-is: it is
+// a legitimate JSON value, not a mis-encoded object.
+function normalizePayload(payload: unknown): unknown {
+	if (typeof payload !== "string") return payload;
+	const trimmed = payload.trim();
+	if (!trimmed.startsWith("{")) return payload;
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+	} catch {
+		// Not valid JSON: keep the string as a literal JSON value.
+	}
+	return payload;
 }
 
 const REPLY_GUIDANCE =
@@ -831,6 +852,43 @@ function isOwnMail(c: ConnState, env: Envelope): boolean {
 	return (env.delivery === "broadcast" || env.delivery === "direct") && env.from === c.agent && env.ws === c.ws && (env.team ?? c.team) === c.team;
 }
 
+// busySelfHealMs is the bounded window after which a synchronously-set busy flag is cleared if
+// the triggered turn never reached agent_start. It is generous (a real turn's agent_start fires
+// almost immediately, before the LLM request) so it only trips when the turn genuinely failed to
+// start. Overridable via MSGBUS_BUSY_SELF_HEAL_MS for tests.
+function busySelfHealMs(): number {
+	const n = Number(process.env.MSGBUS_BUSY_SELF_HEAL_MS);
+	return Number.isFinite(n) && n > 0 ? n : 5_000;
+}
+
+// clearBusySelfHeal cancels the pending self-heal timer, if any.
+function clearBusySelfHeal(c: ConnState) {
+	if (c.busySelfHealTimer) {
+		clearTimeout(c.busySelfHealTimer);
+		c.busySelfHealTimer = undefined;
+	}
+}
+
+// armBusySelfHeal starts a bounded fallback that un-sticks c.busy if a triggered turn never
+// reaches agent_start (e.g. it fails before the agent loop starts). Without it, the synchronous
+// busy set in handleIncomingMessage would persist forever and every later message would queue as
+// a followUp instead of starting a new turn. The timer is cleared on agent_start/agent_end and on
+// teardown, so it never leaks and never clears a legitimately busy turn.
+function armBusySelfHeal(c: ConnState) {
+	clearBusySelfHeal(c);
+	const t = setTimeout(() => {
+		c.busySelfHealTimer = undefined;
+		if (c.abort.signal.aborted) return;
+		if (c.busy) {
+			c.busy = false;
+			c.lastCtx?.ui?.notify?.("Nervebus: triggered turn never started; self-healed the busy flag", "warning");
+			emitState(c, "idle", "busy self-healed (triggered turn never started)");
+		}
+	}, busySelfHealMs());
+	c.busySelfHealTimer = t;
+	t.unref?.();
+}
+
 async function handleIncomingMessage(pi: ExtensionAPI, c: ConnState, item: DeliveryItem) {
 	const env = item.envelope;
 	if (env.id && c.seenIds.has(env.id)) {
@@ -868,11 +926,21 @@ async function handleIncomingMessage(pi: ExtensionAPI, c: ConnState, item: Deliv
 	}
 
 	const { rollback, evicted } = queueForReply(c, env);
+	// Decide the delivery mode once, then mark the turn pending synchronously. A triggerTurn
+	// that starts a new turn does not set c.busy until agent_start fires, which is after this
+	// function returns; a burst frame 2..N landing in that window would otherwise see
+	// busy=false and trigger a second turn instead of queueing as a followUp. agent_start
+	// re-asserts busy and agent_end clears it, so the early set is safe.
+	const wasBusy = c.busy;
 	try {
 		pi.sendMessage(
 			{ customType: "nervebus", content: formatIncoming(env, [c.team, c.ws, c.agent].filter(Boolean).join("/")), display: true, details: env },
-			c.busy ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: true },
+			wasBusy ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: true },
 		);
+		if (!wasBusy) {
+			c.busy = true;
+			armBusySelfHeal(c);
+		}
 	} catch (err) {
 		// Commit-after-effect: undo local state and leave the item unacked so redelivery retries.
 		rollback();
@@ -933,6 +1001,7 @@ async function teardownConn(rt: Runtime, ctx?: ExtensionContext) {
 	};
 	old.abort.abort();
 	if (old.hubAckTimer) clearInterval(old.hubAckTimer);
+	if (old.busySelfHealTimer) clearTimeout(old.busySelfHealTimer);
 	await flushHubAcks(old);
 	old.dedup?.close();
 	try {
@@ -1147,7 +1216,7 @@ function parseJoinArgs(parts: string[]): JoinOptions {
 }
 
 function requireConn(rt: Runtime): ConnState {
-	if (!rt.conn) throw new Error("Not joined to Nervebus; run /nervebus join <team> [agent] [--url <url>]");
+	if (!rt.conn) throw new Error("Not joined to Nervebus; run /nervebus join <team> [agent] [ws] [--url <url>]");
 	return rt.conn;
 }
 
@@ -1178,7 +1247,7 @@ function registerNervebusCommand(pi: ExtensionAPI, rt: Runtime) {
 					return;
 				}
 				if (!rt.conn) {
-					ctx.ui.notify("Not connected. Run /nervebus join <team> [agent] [--url <url>]", "warning");
+					ctx.ui.notify("Not connected. Run /nervebus join <team> [agent] [ws] [--url <url>]", "warning");
 					return;
 				}
 				try {
@@ -1258,11 +1327,11 @@ const SEND_PARAMS = Type.Object({
 	to_team: Type.String({ description: "Target team (your own team for intra-team messages)" }),
 	to: Type.Optional(Type.String({ description: "Target agent (delivery=direct only)" })),
 	to_ws: Type.Optional(Type.String({ description: "Target workspace (delivery=direct only)" })),
-	kind: Type.Optional(Type.Union([Type.Literal("request"), Type.Literal("artifact")])),
+	kind: Type.Optional(Type.Union([Type.Literal("request"), Type.Literal("artifact")], { description: "request: any request, report, status update or discussion (even with a ref). artifact: only cross-team deliverables held in the L2 review gate (with -review); an agent's cross-team artifact without it is refused 403" })),
 	artifact_type: Type.Optional(Type.String({ description: "Sub-topic for kind=artifact" })),
 	review: Type.Optional(Type.Boolean({ description: "Set true to send cross-team artifact to L2 Review Gate" })),
 	ref: Type.Optional(Type.String({ description: "External artifact URI (for payloads >64 KiB)" })),
-	payload: Type.Optional(Type.Unknown({ description: "Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit." })),
+	payload: Type.Optional(Type.Unknown({ description: "Optional JSON payload: pass a JSON object (or other JSON value), NOT a JSON-encoded string. A string that parses to a plain object is auto-parsed before publish. Bridge enforces the 64 KiB envelope limit." })),
 	trace_id: Type.Optional(Type.String()),
 	corr_id: Type.Optional(Type.String()),
 	reply_to_team: Type.Optional(Type.String({ description: "Where the final reply goes: team" })),
@@ -1363,7 +1432,7 @@ async function executeSend(c: ConnState, params: Static<typeof SEND_PARAMS>) {
 		artifact_type: params.artifact_type,
 		state: params.review ? "pending_review" : undefined,
 		refs: params.ref ? [{ uri: params.ref }] : undefined,
-		payload: params.payload,
+		payload: normalizePayload(params.payload),
 		trace_id: params.trace_id ?? inherited?.trace_id,
 		corr_id: params.corr_id ?? inherited?.corr_id,
 		parent_id,
@@ -1464,7 +1533,7 @@ function buildReplyEnvelope(c: ConnState, orig: Envelope | null, params: ReplyPa
 		hop,
 		max_hops: orig?.max_hops,
 		summary: params.summary,
-		payload: params.payload,
+		payload: normalizePayload(params.payload),
 	};
 }
 
@@ -1498,7 +1567,7 @@ function registerReplyTool(pi: ExtensionAPI, rt: Runtime) {
 			to_team: Type.Optional(Type.String({ description: "Override target team. With delivery=direct it is the direct qualifier and must come with to_ws and to; OMIT to answer the sender." })),
 			to_ws: Type.Optional(Type.String({ description: "Override target workspace (delivery=direct, with to_team and to)" })),
 			to: Type.Optional(Type.String({ description: "Override target agent (delivery=direct, with to_team and to_ws)" })),
-			payload: Type.Optional(Type.Unknown({ description: "Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit." })),
+			payload: Type.Optional(Type.Unknown({ description: "Optional JSON payload: pass a JSON object (or other JSON value), NOT a JSON-encoded string. A string that parses to a plain object is auto-parsed before publish. Bridge enforces the 64 KiB envelope limit." })),
 			trace_id: Type.Optional(Type.String({ description: "Override the thread trace_id. OMIT to keep the request's trace_id (the normal case)." })),
 			corr_id: Type.Optional(Type.String({ description: "Override the correlation id that pairs this response with its request. OMIT to keep the request's corr_id (reply_to.corr_id when set)." })),
 		}),
@@ -1539,6 +1608,34 @@ function registerStateTool(pi: ExtensionAPI, rt: Runtime) {
 	});
 }
 
+// registerSelfStatusTool exposes a read-only self-status: the agent's own identity and connection
+// health, so it never has to read auth.json or env files to learn who it is. It returns only
+// non-secret fields (never a token, env value, or file path).
+function registerSelfStatusTool(pi: ExtensionAPI, rt: Runtime) {
+	pi.registerTool({
+		name: "nervebus_status",
+		label: "Nervebus Status",
+		description: "Read-only self-status: this session's Nervebus identity (team/ws/agent), bridge URL, connection health and busy flag. Use it to confirm you are joined and who you are; it never returns tokens, env values or file paths.",
+		parameters: Type.Object({}),
+		async execute() {
+			const c = rt.conn;
+			const status = c
+				? {
+						connected: true,
+						team: c.team,
+						ws: c.ws,
+						agent: c.agent,
+						url: c.url,
+						healthy: c.healthy,
+						busy: c.busy,
+						last_error: c.lastError || undefined,
+					}
+				: { connected: false };
+			return { content: [{ type: "text", text: JSON.stringify(status) }], details: status };
+		},
+	});
+}
+
 export default function nervebusExtension(pi: ExtensionAPI) {
 	const rt: Runtime = { conn: null, gen: 0 };
 	pi.on("session_start", async (_ev, ctx) => {
@@ -1549,12 +1646,14 @@ export default function nervebusExtension(pi: ExtensionAPI) {
 	});
 	pi.on("agent_start", (_ev, ctx) => {
 		if (!rt.conn) return;
+		clearBusySelfHeal(rt.conn);
 		rt.conn.lastCtx = ctx;
 		rt.conn.busy = true;
 		emitState(rt.conn, "working", "pi turn active");
 	});
 	pi.on("agent_end", () => {
 		if (!rt.conn) return;
+		clearBusySelfHeal(rt.conn);
 		rt.conn.busy = false;
 		emitState(rt.conn, "idle", "pi turn idle");
 	});
@@ -1565,4 +1664,5 @@ export default function nervebusExtension(pi: ExtensionAPI) {
 	registerSendTool(pi, rt);
 	registerReplyTool(pi, rt);
 	registerStateTool(pi, rt);
+	registerSelfStatusTool(pi, rt);
 }

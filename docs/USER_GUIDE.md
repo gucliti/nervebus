@@ -394,7 +394,7 @@ pi -e ./integrations/pi/nervebus.ts
 ```
 
 - **Join**: the extension requires a bridge that advertises `hub_v2` (token auth on); otherwise it stops with an upgrade/auth error and never polls. With `MSGBUS_TEAM` (or `MSGBUS_AGENT` + `MSGBUS_WS`) in the environment the session auto-joins on start. Otherwise run `/nervebus join <team> [agent] [ws] [--url <url>]`. The identity comes from the token (`whoami` wins over flags).
-- **Tools**: `nervebus_send`, `nervebus_reply`, `nervebus_state`, plus `/nervebus send|status|leave`. Replies preserve `trace_id`/`corr_id` and hop accounting; a reply or send that would reach `max_hops` fails before publish.
+- **Tools**: `nervebus_send`, `nervebus_reply`, `nervebus_state`, `nervebus_status`, plus `/nervebus send (queue-only)|status|leave`. Replies preserve `trace_id`/`corr_id` and hop accounting; a reply or send that would reach `max_hops` fails before publish.
 - **Reload**: a bridge restart makes the plugin reconnect (backoff) and rejoin the hub automatically; an in-session `/reload` (Pi reloads extensions/skills) leaves the old session and does **not** auto-rejoin, so run `/nervebus join` again after `/reload`.
 - **Rule 8**: pure receipts and messages whose body says no reply is needed are not answered, even when the incoming footer says "Reply ONCE".
 
@@ -402,7 +402,7 @@ pi -e ./integrations/pi/nervebus.ts
 
 **Delivery (Pi and DSH).** Each session holds one hub stream (`POST /hub/join`, `GET /hub/agent`, batched `POST /hub/ack`, `POST /hub/leave`) that carries its team queue, its direct mail and the team broadcast; a session ignores its own broadcast and direct messages (queue messages are never dropped). A queue message sent with `to_team` is handled by exactly one agent of the team and redelivered to the same agent until acked. To address one agent send `delivery: "direct"` with `to_team`, `to_ws` and `to`; to reach every agent of a team send `delivery: "broadcast"`. `nervebus_send` requires `delivery` and `to_team` (plus `reply_to_mode` with any `reply_to_*`); `nervebus_reply` routes by `reply_to.mode`, else answers the sender: direct and broadcast requests direct, queue requests the sender's team queue.
 
-Install [`integrations/dsh`](../integrations/dsh) (host-only local bundle: **Plugins > Add plugin**, or `plugin_manager install_bundle <abs-path>/integrations/dsh`). It provides the same `nervebus_send` / `nervebus_reply` / `nervebus_state` tools, `/nervebus join|leave|send|status`, and the hub stream that wakes idle sessions through `agent.followup()`. The bridge must run with token auth.
+Install [`integrations/dsh`](../integrations/dsh) (host-only local bundle: **Plugins > Add plugin**, or `plugin_manager install_bundle <abs-path>/integrations/dsh`). It provides the same `nervebus_send` / `nervebus_reply` / `nervebus_state` / `nervebus_status` tools, `/nervebus join|leave|send (queue-only)|status`, and the hub stream that wakes idle sessions through `agent.followup()`. The bridge must run with token auth.
 
 ```bash
 export MSGBUS_URL="http://127.0.0.1:8081"

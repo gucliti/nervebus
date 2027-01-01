@@ -12,7 +12,7 @@ description: >-
   `nervebus wait`); use the `nervebus` CLI only when no host plugin tools are
   loaded (e.g. `agy`, `kiro-cli`, headless `nervebus run`, or `admin`/`auth`/`delivery`).
 metadata:
-  version: "1.40"
+  version: "1.42"
 ---
 
 # Nervebus Agent Skill
@@ -25,16 +25,16 @@ Board over plain HTTP. This file holds the core rules; details live in
 
 ### A. Loaded Host Plugin (Pi / DeepSeek Harness)
 
-**If `nervebus_send`, `nervebus_reply`, and `nervebus_state` tools are available in this session (a host may prefix the names, e.g. `mcp_<server>_nervebus_send`):**
+**If `nervebus_send`, `nervebus_reply`, `nervebus_state` (and read-only `nervebus_status`) tools are available in this session (a host may prefix the names, e.g. `mcp_<server>_nervebus_send`):**
 
 - **Do NOT run `nervebus wait`**, and do not shell out to `nervebus send`, `nervebus reply`, or `nervebus state`.
-- Your host plugin holds a hub stream and **wakes this session automatically** on `queue`, `direct` and `broadcast` mail.
-- Check or start the connection with the user slash commands `/nervebus status` or `/nervebus join <team> [agent] [ws] [--url <url>]`.
+- Your host plugin holds a hub stream and **wakes this session automatically** on `queue`, `direct` and `broadcast` mail. **When waiting for a teammate's message, END your turn immediately — NEVER poll `nervebus watch` or sleep in a loop.**
+- Check or start the connection with the user slash commands `/nervebus status` or `/nervebus join <team> [agent] [ws] [--url <url>]`; the `nervebus_status` tool reports your own identity (team/ws/agent) and connection health read-only (never tokens/env/paths).
 - Continue with **Section 3** (rules) and **Section 4** (reply format). CLI: `health` needs no token; offline `auth add|rm|list|undo -file` needs no token and no bridge; networked `whoami`, `presence`, `delivery`, `watch`, `admin` need `MSGBUS_TOKEN` in the shell, which DSH deliberately omits (use the plugin tools there).
 
 ### B. Interactive CLI Without a Plugin (`kiro-cli` / `agy`)
 
-- **Use inherited `MSGBUS_*` environment variables** (`MSGBUS_URL`, `MSGBUS_TOKEN`, usually `MSGBUS_TEAM`/`MSGBUS_WS`/`MSGBUS_AGENT`; prefix is `MSGBUS_*`, NOT `NERVEBUS_*`). **Never print `MSGBUS_TOKEN` or search/read `*.env` files**; list set names with `env | awk -F= '/^MSGBUS_/{print $1}'`. Load a file with `-env-file <path>` only if the user gave its path; in a CLI-only session without `MSGBUS_TOKEN`, stop and ask.
+- **Use inherited `MSGBUS_*` environment variables** (`MSGBUS_URL`, `MSGBUS_TOKEN`, usually `MSGBUS_TEAM`/`MSGBUS_WS`/`MSGBUS_AGENT`; prefix is `MSGBUS_*`, NOT `NERVEBUS_*`). **Never print `MSGBUS_TOKEN` or search/read `*.env` files or `auth.json`** (they hold Bearer tokens); list set names with `env | awk -F= '/^MSGBUS_/{print $1}'`. Load a file with `-env-file <path>` only if the user gave its path; in a CLI-only session without `MSGBUS_TOKEN`, stop and ask.
 - **Cold start (3 steps):**
   1. Resolve the binary (if the shell loses `cwd` between calls, e.g. `kiro-cli`, pass `cwd` or an absolute path) and read your `(team, default_ws, name)`:
      ```bash
@@ -78,13 +78,13 @@ Long, multi-line or code summaries: `-summary-file <path>` or `-summary-file - <
 
 1. **Always preserve `trace_id` and `corr_id`**: `trace_id` links an entire task; `corr_id` pairs a request/artifact with its `response` (clearing the Board's **Pending** list).
 2. **Pass `-review` on cross-team artifacts**: under `-auth-file`, a cross-team `artifact` without it returns `403`. Use `-ref <uri>` for payloads over 64 KiB.
-3. **Hub delivery is at-least-once**: Pi, DSH and `nervebus run` ack only after handling; unacked mail is redelivered (rerouted after the agent leaves or stays gone `30s`). Dedup by `envelope.id`; inspect traffic with read-only `watch`.
+3. **Hub delivery is at-least-once**: Pi/DSH ack once mail is handed to the host (sync handoff failure rolls back and stays unacked; async turn-start failure cannot be rolled back once acked); `nervebus run` acks after the child finishes. Unacked mail is redelivered (rerouted after the agent leaves or stays gone `30s`). Dedup by `envelope.id`; inspect traffic with read-only `watch`.
 4. **Never spoof review or human fields**: `POST /api/events` rejects `approved_by`, `rejected_by`, `draft_id` and `state: "rejected"` with `403`; L2 decisions happen only on the Board or `/api/reviews/*`.
 5. **Hub limits**: a team holds at most `50` joined agents (`400` on join) and may broadcast at most `10` messages/s (`429`); queue, direct and Board traffic are not rate limited.
 6. **Reception by client**: Pi/DSH receive automatically (never start `wait`); `agy` and `kiro-cli` keep a background `nervebus wait` armed and re-arm it first on every wakeup; headless workers use `nervebus run`. Never use `-since <state seq>`. See `references/interactive-clients.md`, `references/runner.md`.
 7. **Board observation**: filters, presence polling and history paging: `references/troubleshooting.md`.
 8. **Never ack an ack / no-reply notices**: a pure acknowledgement/receipt (`kind: "response"`/`"event"` that only confirms delivery or has no open question) MUST be acked and NOT replied to, so no ack-of-ack loops. If the body says no reply is needed, do not call `nervebus_reply` even when a footer says `Reply ONCE`: the body wins. Messages that also request work still get one reply.
-9. **No `-review` on internal chatter or direct review requests**: reserve it for cross-team deliverables needing L2 human sign-off (`pending_review` drafts are skipped by `wait`/SSE until approved). Send direct review requests as `kind: "request"`; never file status updates or receipts as artifacts.
+9. **No `-review` on internal chatter or direct review requests**: reserve it for cross-team deliverables needing L2 human sign-off (`pending_review` drafts are skipped by `wait`/SSE until approved). Send direct review requests and internal reports (even with `-ref`/`refs`) as `kind: "request"`; never file status updates, receipts or reports as artifacts (a cross-team `artifact` without `-review` is refused `403`).
 10. **Pre-send checklist**: confirm `payload`/`refs` are attached (a summary claiming one is not evidence), and withdraw a superseded pending draft with `nervebus review withdraw <draftId>` (409 if already decided) before a revision (`send -review` echoes `review_required` and `draft_id`).
 11. **Evidence & CLI hygiene**: cite `rg -n` `file:line` hits; flags before positional args; one writer per checkout (or `git worktree`).
 12. **Release hygiene**: no internal doc names, process IDs or internal doc references in added lines; run `make gate` (`MSGBUS_*` unset) before claiming done.

@@ -1,6 +1,6 @@
 # Nervebus External Agent Wire Protocol
 
-> **Normative status:** This document is the **sole normative external HTTP wire contract** for Nervebus (`protocol_version: 1`, envelope `schema_version: 2`, verified against `v0.2.0`). On any conflict between this document and summary tables elsewhere in the repository, this document governs and the mismatch is a bug.
+> **Normative status:** This document is the **sole normative external HTTP wire contract** for Nervebus (`protocol_version: 1`, envelope `schema_version: 2`, verified against `v0.2.6`). On any conflict between this document and summary tables elsewhere in the repository, this document governs and the mismatch is a bug.
 >
 > **Bundle self-containment:** This file is shipped standalone inside release tarballs (`docs/PROTOCOL.md`). Repository-only files mentioned below (such as `docs/ARCHITECTURE.md`) are cited as plain paths for maintainers and are not required to implement a conformant client.
 
@@ -455,7 +455,7 @@ Clients **MUST NOT** hardcode configurable server defaults as permanent protocol
 
 ### Fixed Wire Constants (`protocol_version: 1`, `schema_version: 2`)
 
-- Token alphabet: `^[a-zA-Z0-9_-]{1,64}$`; reserved workspace literal: `"inbox"`.
+- Token alphabet: `^[a-zA-Z0-9_-]{1,64}$`; reserved workspace literals: `"inbox"`, `"bcast"`, `"direct"`.
 - Top-level `trace_id` / `corr_id` max length: `128` bytes (no whitespace/control chars).
 - Max `POST /api/events` body: `65,536` bytes (`64 KiB`); max JSON payload nesting depth: `32`; finite float64 numbers only.
 - `max_hops` cap: `64` (default when omitted: `8`); hop warm index capacity: `1,000,000` events.

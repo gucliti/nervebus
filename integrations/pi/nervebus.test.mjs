@@ -944,6 +944,228 @@ async function testPayloadPassthrough() {
 	);
 }
 
+// A JSON-encoded string payload is auto-parsed to an object; a real object, a non-object string
+// and a non-JSON string are left as-is. This pins the wire contract so the stored payload is
+// never a stringified object.
+async function testPayloadNormalization() {
+	await withJoinedFixture(
+		{ messages: [{ seq: 1, ack_token: "pn1", envelope: { id: "evt_pn_src", team: "team-b", ws: "wb", from: "pb", kind: "request", delivery: "direct", to_team: "team-a", to_ws: "ws-a", to: "pi_a", corr_id: "cpn", summary: "payload norm" } }] },
+		async (pi, published) => {
+			const send = (id, params) => pi.tools.get("nervebus_send").execute(id, { to_team: "team-b", ...params });
+
+			// A string that parses to a plain object is auto-parsed to that object.
+			await send("pn-obj", { summary: "stringified object", payload: '{"a":1,"b":"x"}' });
+			const obj = published.find((p) => p.summary === "stringified object");
+			assert.ok(obj, "stringified object must publish");
+			assert.deepEqual(obj.payload, { a: 1, b: "x" }, "a JSON object string must be parsed to an object");
+
+			// A real object passes through unchanged.
+			await send("pn-real", { summary: "real object", payload: { a: 1 } });
+			assert.deepEqual(published.find((p) => p.summary === "real object").payload, { a: 1 });
+
+			// A non-object JSON string (a number) stays a string: it is a legitimate JSON value.
+			await send("pn-num", { summary: "json number string", payload: "42" });
+			assert.equal(published.find((p) => p.summary === "json number string").payload, "42");
+
+			// A non-JSON string stays a string.
+			await send("pn-plain", { summary: "plain string", payload: "hello" });
+			assert.equal(published.find((p) => p.summary === "plain string").payload, "hello");
+
+			// A JSON array string is not a plain object: left as-is.
+			await send("pn-arr", { summary: "array string", payload: "[1,2]" });
+			assert.equal(published.find((p) => p.summary === "array string").payload, "[1,2]");
+
+			// The reply path normalizes too.
+			await pi.tools.get("nervebus_reply").execute("pn-reply", { summary: "reply stringified", payload: '{"verdict":"ok"}' });
+			assert.deepEqual(published.find((p) => p.summary === "reply stringified").payload, { verdict: "ok" });
+
+			console.log("  ok  payload normalization (string object -> object; others as-is)");
+		},
+	);
+}
+
+// A burst of messages arriving while a turn is starting must all queue as followUp after the
+// first: the first triggerTurn marks the session busy synchronously, so frames 2..N never
+// trigger a second turn.
+async function testBurstFollowUp() {
+	const sent = [];
+	const base = { team: "team-x", ws: "wx", from: "px", kind: "request", delivery: "direct" };
+	await withJoinedFixture(
+		{
+			sent,
+			messages: [
+				{ seq: 1, ack_token: "b1", envelope: { ...base, id: "evt_burst_1", summary: "burst one" } },
+				{ seq: 2, ack_token: "b2", envelope: { ...base, id: "evt_burst_2", summary: "burst two" } },
+				{ seq: 3, ack_token: "b3", envelope: { ...base, id: "evt_burst_3", summary: "burst three" } },
+			],
+		},
+		async () => {
+			await waitFor(() => sent.length >= 3);
+			const byId = Object.fromEntries(sent.map((m) => [m.msg.content.match(/id=(evt_\w+)/)?.[1], m]));
+			const first = byId["evt_burst_1"];
+			assert.ok(first, "first burst frame must be delivered");
+			assert.equal(first.opts.deliverAs, undefined, "the first frame triggers a new turn (no followUp)");
+			for (const id of ["evt_burst_2", "evt_burst_3"]) {
+				const m = byId[id];
+				assert.ok(m, `${id} must be delivered`);
+				assert.equal(m.opts.deliverAs, "followUp", `${id} must queue as a followUp, not trigger a second turn`);
+				assert.equal(m.opts.triggerTurn, true);
+			}
+			console.log("  ok  burst frames 2..N queue as followUp (busy set synchronously)");
+		},
+	);
+}
+
+// The synchronous busy set in handleIncomingMessage must self-heal if a triggered turn never
+// reaches agent_start/agent_end (e.g. it fails before the agent loop starts). Without the
+// self-heal, busy would stick true forever and every later message would queue as a followUp
+// instead of starting a new turn. The mock pi stores the agent_start/agent_end handlers but never
+// invokes them, so this is exactly the failure the self-heal guards against.
+async function testBusySelfHeal() {
+	const base = { team: "team-x", ws: "wx", from: "px", kind: "request", delivery: "direct" };
+	const msg1 = { seq: 1, ack_token: "sh1", envelope: { ...base, id: "evt_sh_1", summary: "self heal one" } };
+	const msg2 = { seq: 2, ack_token: "sh2", envelope: { ...base, id: "evt_sh_2", summary: "self heal two" } };
+	const published = [];
+	const acks = [];
+	const start = Date.now();
+	const srv = await serve((req, res) => {
+		if (req.url === "/healthz") return writeJSON(res, 200, { ok: true });
+		if (req.url === "/api/whoami") return writeJSON(res, 200, { team: "team-a", default_ws: "ws-a", name: "pi_sh", protocol_version: 1 });
+		if (req.url === "/api/inbox/ack") {
+			return readJSONBody(req, (parsed) => {
+				if (parsed) acks.push(parsed);
+				writeJSON(res, 200, { ok: true });
+			});
+		}
+		// The team inbox serves msg1 immediately, then msg2 only after the self-heal window has
+		// passed, so msg2 is delivered while busy should already be false.
+		if (req.url?.startsWith("/api/inbox?team=")) {
+			const batch = Date.now() - start < 600 ? [msg1] : [msg2];
+			return writeJSON(res, 200, { messages: batch });
+		}
+		if (req.url?.startsWith("/api/inbox?")) {
+			const t = setTimeout(() => {
+				if (!res.destroyed) writeJSON(res, 200, { messages: [] });
+			}, 100);
+			return res.on("close", () => clearTimeout(t));
+		}
+		if (req.url === "/api/events" && req.method === "POST") {
+			return readJSONBody(req, (parsed) => {
+				published.push(parsed);
+				writeJSON(res, 202, { id: parsed.id, subject: "agents.inbox.team-a.request", seq: published.length });
+			});
+		}
+		res.writeHead(404).end();
+	});
+	const prev = process.env.MSGBUS_BUSY_SELF_HEAL_MS;
+	process.env.MSGBUS_BUSY_SELF_HEAL_MS = "150";
+	const sent = [];
+	const notes = [];
+	const pi = makeMockPi(sent);
+	try {
+		ext(pi);
+		await pi.commands.get("nervebus").handler(`join team-a pi_sh --url=${srv.url}`, makeCtx(notes));
+		// msg1 is delivered and triggers a new turn (busy set synchronously).
+		await waitFor(() => sent.length >= 1);
+		const first = sent.find((m) => m.msg.content.match(/id=(evt_\w+)/)?.[1] === "evt_sh_1");
+		assert.ok(first, "msg1 must be delivered");
+		assert.equal(first.opts.deliverAs, undefined, "msg1 triggers a new turn");
+		// agent_start/agent_end never fire, so the bounded self-heal must clear busy after the window.
+		const getBusy = async () => JSON.parse((await pi.tools.get("nervebus_status").execute("sh", {})).content[0].text).busy;
+		const giveUpAt = Date.now() + 3000;
+		let healed = false;
+		while (Date.now() < giveUpAt) {
+			if (!(await getBusy())) {
+				healed = true;
+				break;
+			}
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		assert.ok(healed, "busy must self-heal to false when agent_start/agent_end never fire");
+		// A message arriving after the self-heal must start a new turn, not queue as a followUp.
+		await waitFor(() => sent.length >= 2);
+		const second = sent.find((m) => m.msg.content.match(/id=(evt_\w+)/)?.[1] === "evt_sh_2");
+		assert.ok(second, "msg2 must be delivered after the self-heal");
+		assert.equal(second.opts.deliverAs, undefined, "msg2 must trigger a new turn (busy self-healed), not queue as a followUp");
+		console.log("  ok  busy self-heals when a triggered turn never reaches agent_start/agent_end");
+	} finally {
+		if (prev === undefined) delete process.env.MSGBUS_BUSY_SELF_HEAL_MS;
+		else process.env.MSGBUS_BUSY_SELF_HEAL_MS = prev;
+		await pi.commands.get("nervebus").handler("leave", makeCtx(notes));
+		srv.server.closeAllConnections?.();
+		srv.server.close();
+	}
+}
+
+async function testBusySelfHealAgentStartCancels() {
+	const base = { team: "team-x", ws: "wx", from: "px", kind: "request", delivery: "direct" };
+	const msg1 = { seq: 1, ack_token: "bs1", envelope: { ...base, id: "evt_bs_1", summary: "busy cancel one" } };
+	const srv = await serveHubFixture();
+	const prev = process.env.MSGBUS_BUSY_SELF_HEAL_MS;
+	process.env.MSGBUS_BUSY_SELF_HEAL_MS = "150";
+	const sent = [];
+	const notes = [];
+	const pi = makeMockPi(sent);
+	ext(pi);
+	try {
+		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx(notes));
+		await waitFor(() => srv.state.streamCount >= 1);
+		srv.state.write([hubFrame("evt_bs_1")]);
+		await waitFor(() => sent.length >= 1);
+		// Triggered turn armed busy + timer; now invoke agent_start inside the window.
+		await new Promise((r) => setTimeout(r, 30));
+		const agentStart = pi.handlers.get("agent_start");
+		assert.ok(agentStart, "agent_start handler must be registered");
+		await agentStart({}, makeCtx(notes));
+		// Sleep past the self-heal window; busy must still be true (timer was cancelled).
+		await new Promise((r) => setTimeout(r, 260));
+		const getBusy = async () => JSON.parse((await pi.tools.get("nervebus_status").execute("bs", {})).content[0].text).busy;
+		assert.equal(await getBusy(), true, "busy must stay true after agent_start cancelled the self-heal timer");
+		const agentEnd = pi.handlers.get("agent_end");
+		assert.ok(agentEnd, "agent_end handler must be registered");
+		await agentEnd({}, makeCtx(notes));
+		assert.equal(await getBusy(), false, "busy must become false after agent_end");
+		console.log("  ok  busy self-heal cancelled by agent_start, cleared by agent_end");
+	} finally {
+		if (prev === undefined) delete process.env.MSGBUS_BUSY_SELF_HEAL_MS;
+		else process.env.MSGBUS_BUSY_SELF_HEAL_MS = prev;
+		await pi.commands.get("nervebus").handler("leave", makeCtx(notes));
+		await srv.close();
+	}
+}
+
+// nervebus_status is a read-only self-status: it reports identity and connection health, and
+// never leaks a token, env value or file path.
+async function testStatusTool() {
+	const srv = await serveInboxFixture({ messages: [] });
+	try {
+		const pi = makeMockPi();
+		ext(pi);
+		assert.ok(pi.tools.has("nervebus_status"), "nervebus_status must be registered");
+		// Not joined: connected false.
+		const before = JSON.parse((await pi.tools.get("nervebus_status").execute("s0", {})).content[0].text);
+		assert.deepEqual(before, { connected: false });
+
+		await pi.commands.get("nervebus").handler(`join team-a pi_a --url=${srv.url}`, makeCtx([]));
+		const after = JSON.parse((await pi.tools.get("nervebus_status").execute("s1", {})).content[0].text);
+		assert.equal(after.connected, true);
+		assert.equal(after.team, "team-a");
+		assert.equal(after.ws, "ws-a");
+		assert.equal(after.agent, "pi_a");
+		assert.equal(after.url, srv.url);
+		assert.equal(after.healthy, true);
+		assert.equal(typeof after.busy, "boolean");
+		// No secret or path leakage.
+		const text = JSON.stringify(after);
+		assert.doesNotMatch(text, /token|Bearer|MSGBUS_|auth\.json|\/home\/|\/tmp\//i, "status must not leak tokens, env or paths");
+		await pi.commands.get("nervebus").handler("leave", makeCtx([]));
+		console.log("  ok  nervebus_status read-only self-status (no token/env/path leak)");
+	} finally {
+		srv.server.closeAllConnections?.();
+		srv.server.close();
+	}
+}
+
 async function testSendHopPropagation() {
 	await withJoinedFixture(
 		{
@@ -1918,6 +2140,11 @@ await testSharedContractFixtures();
 await testReplyGuardrails();
 await testConcurrentReplyGuard();
 await testPayloadPassthrough();
+await testPayloadNormalization();
+await testBurstFollowUp();
+await testBusySelfHeal();
+await testBusySelfHealAgentStartCancels();
+await testStatusTool();
 await testSendHopPropagation();
 await testExpiredMessageSkipped();
 await testStartupAutoJoinBackoff();

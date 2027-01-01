@@ -281,6 +281,25 @@ function formatPayloadBlock(payload) {
   return ['[received envelope.payload (structured data; do NOT paste it into your summary)]', JSON.stringify(payload), '[end envelope.payload]']
 }
 
+// normalizePayload pins the wire contract for the `payload` argument to a JSON value that is
+// not a string. Models sometimes pass a JSON-encoded string ("{\"a\":1}") instead of the object
+// {a:1}; the bridge accepts both, so the stored payload would be inconsistent. A string that
+// parses to a plain object ({...}) is parsed to that object before publish. A string that is
+// not a JSON object (a number, a bare string, an array, or invalid JSON) is left as-is: it is
+// a legitimate JSON value, not a mis-encoded object. Mirrors the Pi plugin.
+function normalizePayload(payload) {
+  if (typeof payload !== 'string') return payload
+  const trimmed = payload.trim()
+  if (!trimmed.startsWith('{')) return payload
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+  } catch {
+    // Not valid JSON: keep the string as a literal JSON value.
+  }
+  return payload
+}
+
 const REPLY_GUIDANCE =
   "Reply ONCE via the nervebus_reply tool (auto-routes reply_to). Pass reply_to_id=<the id= value above, evt_...> when several messages are pending. Put structured JSON in the tool's payload argument, never inside summary. If the body says no reply is needed (or is a pure receipt, Rule 8), do NOT reply (the body wins over this footer). If forwarding/delegating a relay via nervebus_send, pass parent_id=<this id> with inherit_reply_to=true (keeps the original reply_to) and do NOT also call nervebus_reply — let the final agent reply."
 
@@ -1134,6 +1153,41 @@ function publishResult(output) {
   return { content: [{ type: 'text', text: JSON.stringify(output) }] }
 }
 
+// statusResultSchema is the nervebus_status result. Every key is optional because a
+// disconnected session answers {connected:false} only.
+const statusResultSchema = {
+  type: 'object',
+  required: ['connected'],
+  properties: {
+    connected: { type: 'boolean' },
+    team: { type: 'string' },
+    ws: { type: 'string' },
+    agent: { type: 'string' },
+    url: { type: 'string' },
+    healthy: { type: 'boolean' },
+    busy: { type: 'boolean' },
+    last_error: { type: 'string' },
+  },
+}
+
+// statusOf renders the non-secret view of a connection. A missing connection answers
+// {connected:false}; nothing here can leak a token, an env value or a file path (url is the
+// normalized bridge origin, dedup paths and reply state stay internal).
+function statusOf(conn) {
+  if (!conn?.alive) return { connected: false }
+  const status = {
+    connected: true,
+    team: conn.team,
+    ws: conn.ws,
+    agent: conn.agentName,
+    url: conn.url,
+    healthy: conn.healthy,
+    busy: conn.busy,
+  }
+  if (conn.lastError) status.last_error = conn.lastError
+  return status
+}
+
 const output = {
   schema: publishResultSchema,
   render: (_args, value) => publishResult(value).content,
@@ -1284,7 +1338,7 @@ function buildSendEnvelope(conn, args) {
     artifact_type: args.artifact_type,
     state: args.review ? 'pending_review' : undefined,
     refs: args.ref ? [{ uri: args.ref }] : undefined,
-    payload: args.payload,
+    payload: normalizePayload(args.payload),
     trace_id: args.trace_id ?? inherited?.trace_id,
     corr_id: args.corr_id ?? inherited?.corr_id,
     parent_id,
@@ -1317,11 +1371,11 @@ function makeTools(ctx, connections) {
           to_team: { type: 'string', description: 'Target team (your own team for intra-team messages)' },
           to: { type: 'string', description: 'Target agent (delivery=direct only)' },
           to_ws: { type: 'string', description: 'Target workspace (delivery=direct only)' },
-          kind: { type: 'string', enum: ['request', 'artifact'], description: 'Message kind; defaults to artifact when artifact_type or review is set, else request (ref alone stays request)' },
+          kind: { type: 'string', enum: ['request', 'artifact'], description: 'Message kind; defaults to artifact when artifact_type or review is set, else request (ref alone stays request). request: any request, report, status update or discussion (even with a ref). artifact: only cross-team deliverables held in the L2 review gate (with review); an agent\'s cross-team artifact without it is refused 403' },
           artifact_type: { type: 'string', description: 'Sub-topic for kind=artifact' },
           review: { type: 'boolean', description: 'Set true to send a cross-team artifact to the L2 review gate' },
           ref: { type: 'string', description: 'External artifact URI (for payloads >64 KiB)' },
-          payload: { description: 'Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit.' },
+          payload: { description: 'Optional JSON payload: pass a JSON object (or other JSON value), NOT a JSON-encoded string. A string that parses to a plain object is auto-parsed before publish. Bridge enforces the 64 KiB envelope limit.' },
           trace_id: { type: 'string' },
           corr_id: { type: 'string' },
           reply_to_team: { type: 'string', description: 'Where the final reply goes: team' },
@@ -1361,7 +1415,7 @@ function makeTools(ctx, connections) {
           to_team: { type: 'string', description: 'Override target team' },
           to_ws: { type: 'string', description: 'Override target workspace (delivery=direct, with to_team and to)' },
           to: { type: 'string', description: 'Override target agent (delivery=direct, with to_team and to_ws)' },
-          payload: { description: 'Optional structured JSON payload (inline; omitted when unset). Bridge enforces the 64 KiB envelope limit.' },
+          payload: { description: 'Optional JSON payload: pass a JSON object (or other JSON value), NOT a JSON-encoded string. A string that parses to a plain object is auto-parsed before publish. Bridge enforces the 64 KiB envelope limit.' },
           trace_id: { type: 'string' },
           corr_id: { type: 'string' },
         },
@@ -1395,7 +1449,7 @@ function makeTools(ctx, connections) {
             hop: replyHop,
             max_hops: original?.max_hops,
             summary: args.summary,
-            payload: args.payload,
+            payload: normalizePayload(args.payload),
           }
           const result = echoPublished(await publishEvent(conn, sent, exec?.signal), sent)
           if (original) commitReplyTarget(conn, original)
@@ -1432,6 +1486,22 @@ function makeTools(ctx, connections) {
           summary: args.summary ?? '',
           trace_id: args.trace_id,
         }, exec?.signal)
+      },
+    },
+    {
+      // Read-only self-status: the agent's own identity and connection health, so it never has
+      // to read auth.json or env files to learn who it is. Only non-secret fields are returned
+      // (never a token, env value or file path).
+      name: 'nervebus_status',
+      description: 'Read-only self-status: this session\'s Nervebus identity (team/ws/agent), bridge URL, connection health and busy flag. Use it to confirm you are joined and who you are; it never returns tokens, env values or file paths. A subagent reports the session connection it inherits from its parent.',
+      parameters: { type: 'object', additionalProperties: false, properties: {} },
+      output: {
+        schema: statusResultSchema,
+        render: (_args, value) => publishResult(value).content,
+      },
+      host: 'independent',
+      async execute(_args, exec) {
+        return statusOf(connectionForAgent(ctx, connections, exec?.agent))
       },
     },
   ]

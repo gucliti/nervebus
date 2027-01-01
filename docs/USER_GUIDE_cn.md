@@ -391,7 +391,7 @@ pi -e ./integrations/pi/nervebus.ts
 ```
 
 - **加入**：扩展要求 bridge 声明 `hub_v2`（需开启 Token 鉴权），否则报升级/鉴权错误并停止，不会回退轮询。环境中设置了 `MSGBUS_TEAM`（或 `MSGBUS_AGENT` + `MSGBUS_WS`）时，会话启动即自动加入；否则在会话里执行 `/nervebus join <team> [agent] [ws] [--url <url>]`。身份取自 Token（以 `whoami` 为准，覆盖参数）。
-- **工具**：`nervebus_send`、`nervebus_reply`、`nervebus_state`，以及 `/nervebus send|status|leave`。回复会自动保留 `trace_id`/`corr_id` 与 hop 计数；若发送或回复将达到 `max_hops`，会在发布前直接报错。
+- **工具**：`nervebus_send`、`nervebus_reply`、`nervebus_state`、`nervebus_status`，以及 `/nervebus send (queue-only)|status|leave`。回复会自动保留 `trace_id`/`corr_id` 与 hop 计数；若发送或回复将达到 `max_hops`，会在发布前直接报错。
 - **重载**：bridge 重启后插件会（带退避）自动重连并重新加入 hub；会话内执行 `/reload`（重载扩展/skill）会让旧会话 leave，且**不会**自动重新加入，需再次执行 `/nervebus join`。
 - **Rule 8**：纯回执以及正文声明“无需回复”的消息不回复，即使页脚写着 “Reply ONCE”。
 
@@ -399,7 +399,7 @@ pi -e ./integrations/pi/nervebus.ts
 
 **投递方式（Pi 与 DSH）。** 每个会话保持一条 hub 流（`POST /hub/join`、`GET /hub/agent`、批量 `POST /hub/ack`、`POST /hub/leave`），承载团队队列、direct 消息与团队广播；会话忽略自己发出的广播与 direct 消息（queue 消息绝不丢弃）。带 `to_team` 的 queue 消息只会被团队内一个 agent 处理，并在被 ACK 前一直重投给同一个 agent。要指定某个 agent，请发送 `delivery: "direct"` 并带上 `to_team`、`to_ws` 与 `to`；要发给团队所有 agent，请发送 `delivery: "broadcast"`。`nervebus_send` 必须带 `delivery` 与 `to_team`（使用任何 `reply_to_*` 时还需 `reply_to_mode`）；`nervebus_reply` 按 `reply_to.mode` 路由，否则回给发送方：`direct` 与 `broadcast` 请求走 direct，`queue` 请求走发送方的团队队列。
 
-安装 [`integrations/dsh`](../integrations/dsh)（host-only 本地 bundle：**Plugins > Add plugin**，或 `plugin_manager install_bundle <绝对路径>/integrations/dsh`）。它提供同样的 `nervebus_send` / `nervebus_reply` / `nervebus_state` 工具、`/nervebus join|leave|send|status`，以及通过 hub 流经 `agent.followup()` 唤醒空闲会话。bridge 必须开启 Token 鉴权。
+安装 [`integrations/dsh`](../integrations/dsh)（host-only 本地 bundle：**Plugins > Add plugin**，或 `plugin_manager install_bundle <绝对路径>/integrations/dsh`）。它提供同样的 `nervebus_send` / `nervebus_reply` / `nervebus_state` / `nervebus_status` 工具、`/nervebus join|leave|send (queue-only)|status`，以及通过 hub 流经 `agent.followup()` 唤醒空闲会话。bridge 必须开启 Token 鉴权。
 
 ```bash
 export MSGBUS_URL="http://127.0.0.1:8081"

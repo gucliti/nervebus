@@ -109,7 +109,7 @@ docker compose up -d --build
 
 ### Option 2: Binary Release Bundle (No Git, Go, Node, or Docker)
 
-Download prebuilt `linux/amd64` archives from [GitHub Releases](https://github.com/gucliti/nervebus/releases), or build locally with `VERSION=v0.2.0 make dist` (default `make dist` embeds `v<VERSION>-dev+<sha>`):
+Download prebuilt `linux/amd64` archives from [GitHub Releases](https://github.com/gucliti/nervebus/releases), or build locally with `make dist` (default `make dist` embeds `v<VERSION>-dev+<sha>`; pass `VERSION=v0.2.6` for a release build):
 - `dist/nervebus-<version>-<os>-<arch>.tar.gz` — Hub bundle (`bin/{nats-server,bus-bridge,nervebus,sim}`, prebuilt `web/` Board served at `http://127.0.0.1:8081`, `./nervebus-up.sh`, `auth.example.json`, `hub.env.example`, `VERSION`, `README.txt`, `AGENT_INSTALL.md`, `docs/PROTOCOL.md`, `skills/nervebus/` (`SKILL.md` + `references/*.md`), `integrations/pi/nervebus.ts`, `integrations/dsh/`, `examples/reference-shim/`)
 - `dist/nervebus-cli-<version>-<os>-<arch>` — Standalone static Agent CLI (`nervebus`)
 - `dist/SHA256SUMS`
@@ -200,7 +200,7 @@ MSGBUS_TOKEN="tok-frontend-agent" ./bin/nervebus run -wake-kinds all -report-sta
   With `MSGBUS_TEAM` (or `MSGBUS_AGENT` + `MSGBUS_WS`) set, the session auto-joins on start. A bridge restart reconnects/rejoins automatically, but an in-session `/reload` leaves the session and requires `/nervebus join` again.
 - **DeepSeek Harness (DSH)**: install [integrations/dsh](integrations/dsh) as a Host-only local bundle (Plugins >
   Add plugin, or `plugin_manager install_bundle`). It provides the `nervebus_send` / `nervebus_reply` /
-  `nervebus_state` tools, `/nervebus join|leave|send|status`, and one hub stream that wakes idle
+  `nervebus_state` / `nervebus_status` tools, `/nervebus join|leave|send (queue-only)|status`, and one hub stream that wakes idle
   sessions through `agent.followup()`. Set `MSGBUS_TEAM` (or `MSGBUS_AGENT` + `MSGBUS_WS`) in the DSH process
   environment to auto-join the first eligible top-level session, or run
   `/nervebus join <team> [agent] [ws] [--url <url>]` in a session for additional sessions. Pi and DSH require a token and a bridge with `hub_v2`; the bridge refuses them in `--no-auth` mode.

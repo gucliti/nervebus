@@ -48,9 +48,9 @@ func printBridgeCall[T any](ctx context.Context, call func(context.Context) (T, 
 	return printJSON(res)
 }
 
-func cmdQuery(ctx context.Context, name string, args []string, fetch func(context.Context, *client.Client) (int, error)) error {
+func cmdQuery(ctx context.Context, name string, args []string, bind func(*flag.FlagSet) *commonOpts, fetch func(context.Context, *client.Client) (int, error)) error {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	opts := bindCommonFlags(fs)
+	opts := bind(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -81,17 +81,17 @@ func protocolWarning(pv int) string {
 }
 
 func cmdHealth(ctx context.Context, args []string) error {
-	return cmdQuery(ctx, "health", args, func(ctx context.Context, cli *client.Client) (int, error) {
+	return cmdQuery(ctx, "health", args, bindHealthFlags, func(ctx context.Context, cli *client.Client) (int, error) {
 		res, err := cli.Health(ctx)
 		return res.ProtocolVersion, err
 	})
 }
-
 // cmdDelivery prints the bridge's delivery receipt for one event id. It is a single read-only
 // GET: it reads no local file and never joins, acks or opens a stream.
 func cmdDelivery(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("delivery", flag.ContinueOnError)
-	opts := bindCommonFlags(fs)
+	opts := bindQueryFlags(fs)
+	setUsageHeader(fs, "delivery")
 	return runByID(ctx, fs, opts, args, "usage: nervebus delivery [flags] <event-id>", 10*time.Second,
 		func(ctx context.Context, cli *client.Client, id string) error {
 			_, err := cli.Delivery(ctx, id)
@@ -121,14 +121,14 @@ func runByID(ctx context.Context, fs *flag.FlagSet, opts *commonOpts, args []str
 }
 
 func cmdWhoAmI(ctx context.Context, args []string) error {
-	return cmdQuery(ctx, "whoami", args, func(ctx context.Context, cli *client.Client) (int, error) {
+	return cmdQuery(ctx, "whoami", args, bindQueryFlags, func(ctx context.Context, cli *client.Client) (int, error) {
 		res, err := cli.WhoAmI(ctx)
 		return res.ProtocolVersion, err
 	})
 }
 
 func cmdPresence(ctx context.Context, args []string) error {
-	return cmdQuery(ctx, "presence", args, fetchPresence)
+	return cmdQuery(ctx, "presence", args, bindQueryFlags, fetchPresence)
 }
 
 // fetchPresence reports no protocol version: the presence snapshot does not carry one.
@@ -173,6 +173,7 @@ func parseStateFlags(name string, args []string) (*commonOpts, string, []string,
 func parseStateFlagsGen(name string, args []string, withGen bool) (*commonOpts, string, uint64, []string, error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
+	setUsageHeader(fs, name)
 	traceID := fs.String("trace", "", "Optional trace_id")
 	var gen *uint64
 	if withGen {
@@ -512,6 +513,7 @@ func cmdSend(ctx context.Context, args []string) error {
 func cmdSendFrom(ctx context.Context, args []string, stdin io.Reader) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
+	setUsageHeader(fs, "send")
 	var f sendFlags
 	var summaryFile string
 	fs.StringVar(&summaryFile, "summary-file", "", "Read the summary from this UTF-8 file (max 64 KiB, one trailing newline dropped; - reads stdin) instead of a positional summary")
@@ -899,6 +901,7 @@ func cmdReply(ctx context.Context, args []string) error {
 func cmdReplyFrom(ctx context.Context, args []string, stdin io.Reader) error {
 	fs := flag.NewFlagSet("reply", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
+	setUsageHeader(fs, "reply")
 	var f replyFlags
 	var summaryFile string
 	fs.StringVar(&summaryFile, "summary-file", "", "Read the reply summary from this UTF-8 file (max 64 KiB, one trailing newline dropped; - reads stdin, so not with -stdin) instead of a positional summary")
@@ -1582,6 +1585,7 @@ func cmdWait(ctx context.Context, args []string) error {
 func parseRunFlags(args []string) (*commonOpts, runner.Config, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	opts := bindCommonFlags(fs)
+	setUsageHeader(fs, "run")
 	cfg := runner.Config{
 		MaxConcurrency:        runner.DefaultMaxConcurrency,
 		MaxRetries:            runner.DefaultMaxRetries,

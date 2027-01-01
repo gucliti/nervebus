@@ -63,7 +63,7 @@ A self-contained technical reference for Nervebus: NATS JetStream persistence, t
   "team": "frontend-squad",          // sender team (required for cross-team delivery & auth; defaults to ws in local --no-auth mode)
   "delivery": "queue",               // required for request|response|artifact (incl. drafts): queue | broadcast | direct; forbidden on event
   "to_team": "platform-team",        // required with delivery; your own team for intra-team messages
-  "ws": "web_ui",                    // sender workspace (required token; "inbox" reserved)
+  "ws": "web_ui",                    // sender workspace (required token; "inbox"/"bcast"/"direct" reserved)
   "to_ws": "core_api",               // delivery=direct only (target identity is to_team + to_ws + to)
   "from": "pi_frontend",             // required token (e.g. "human*" reserved for operator callers in auth mode)
   "to": "pi_api",                    // delivery=direct only; forbidden for queue and broadcast
@@ -95,7 +95,7 @@ A self-contained technical reference for Nervebus: NATS JetStream persistence, t
 
 **Validation (`POST /api/events`, `Content-Type: application/json`, max body `64 KiB`):**
 - Subject tokens (`team`, `to_team`, `ws`, `to_ws`, `from`, `to` except `"*"`, `artifact_type`, `state` when present) must match `^[a-zA-Z0-9_-]{1,64}$`.
-- `ws` and `to_ws` cannot be the reserved literal `"inbox"`.
+- `ws` and `to_ws` cannot be the reserved literals `"inbox"`, `"bcast"`, or `"direct"`.
 - Every non-event envelope (including `pending_review` drafts) requires `delivery` and `to_team`: `queue` and `broadcast` forbid `to` and `to_ws`; `direct` requires `to_ws` and a concrete `to` (not `"*"`). `kind == "event"` must not set `delivery`. There is no inference from `to`/`to_team`.
 - `ts`, when supplied, must be valid RFC3339.
 - `kind` must be one of `request | response | event | artifact`.
